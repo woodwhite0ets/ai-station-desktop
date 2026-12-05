@@ -1,0 +1,76 @@
+# ai-stationd 配置
+
+> 一台机器一份配置。源码里**不含**任何个人路径、真实域名、IP 或 Token；
+> 每台机器不同的东西（服务清单、自检命令、Token）一律从配置读。
+
+## 1. 三步上手
+
+```bash
+ai-stationd --init                       # 生成 ~/.config/ai-station/{config.json,links.json}
+$EDITOR ~/.config/ai-station/config.json # 填 servicesPath / selftestBin / token
+ai-stationd                              # 前台启动，默认 127.0.0.1:7777
+curl -s 127.0.0.1:7777/api/health
+```
+
+`--init` 不会覆盖已存在的文件（可安全重复执行）。配置里可能写 Token，文件权限固定 `0600`。
+
+**配置位置**：`$AI_STATION_CONFIG` → `$XDG_CONFIG_HOME/ai-station/config.json` → `~/.config/ai-station/config.json`。
+`--config <path>` 可临时指定。
+
+## 2. 加载优先级
+
+```
+内置默认值  <  配置文件 JSON  <  环境变量
+```
+
+内置默认值只有通用值：`addr=127.0.0.1:7777`、`wgInterface=wg0`、`diskMounts=["/"]`、`selftestTimeout=180s`。
+`servicesPath` / `selftestBin` / `token` / `allowedOrigins` 默认为空——**能力不存在就如实说没有**，不会崩、不会编。
+
+## 3. 配置项
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `addr` | `127.0.0.1:7777` | 监听地址。对外由本机反向代理暴露时保持回环 |
+| `token` | 空 | 设置后除 `/api/health` 外都要 `Authorization: Bearer <token>`；为空时**只允许回环访问** |
+| `servicesPath` | 空 | 服务清单 JSON（结构见 `docs/API-CONTRACT.md`，模板见 `config/services.example.json`） |
+| `linksPath` | `~/.config/ai-station/links.json` | 快捷链接用户配置；文件不存在时回落到内置样例 |
+| `wgInterface` | `wg0` | `wg show <if> dump`，需要 root 或 `CAP_NET_ADMIN` |
+| `wgPeerNames` | `{}` | 公钥→设备名映射，如 `{"aB3...=":"ipad"}` |
+| `selftestBin` | 空 | 自检命令（须支持 `--json`）；留空则 `/api/selftest` 返回「未配置」 |
+| `selftestArgs` | `["--json"]` | 自检参数 |
+| `selftestTimeout` | `180s` | 单次自检超时，Go duration 语法 |
+| `diskMounts` | `["/"]` | 要展示水位的挂载点，不存在的会被跳过 |
+| `allowedOrigins` | `[]` | CORS 白名单。**同源反代部署时保持为空**；只有前端跨域直连才需要 |
+
+## 4. 环境变量（覆盖配置文件，便于 systemd / 容器）
+
+`AI_STATION_CONFIG`、`AI_STATION_ADDR`、`AI_STATION_TOKEN`、`SERVICES_JSON_PATH`、`LINKS_JSON_PATH`、
+`WG_INTERFACE`、`WG_PEER_NAMES`（JSON）、`SELFTEST_BIN`、`SELFTEST_ARGS`、`SELFTEST_TIMEOUT`、
+`DISK_MOUNTS`（逗号分隔）、`AI_STATION_ALLOWED_ORIGINS`（逗号分隔）。
+
+## 5. 部署形态
+
+### 本机反向代理（推荐）
+
+前端默认按**同源 `/api`** 请求，所以只要让反代把 `/api/` 转给 daemon 即可，不需要 CORS、不需要改前端配置：
+
+```nginx
+location /api/ { proxy_pass http://127.0.0.1:7777; proxy_set_header Host $host; }
+location /     { proxy_pass http://127.0.0.1:4190; proxy_set_header Host $host; }  # 前端静态站
+```
+
+`servicesPath` 指向你自己的清单，`token` 建议设置（反代之后来源 IP 都是回环，Token 才是第二道门）。
+
+### systemd
+
+见 `packaging/ai-stationd.service`：`User=` 改成实际用户；读 `wg` 状态需要 root 或 `CAP_NET_ADMIN`。
+
+## 6. 常见问题
+
+| 现象 | 原因 / 处理 |
+|---|---|
+| `/api/services` 返回空列表 | `servicesPath` 没配或文件读不到——启动日志会打印提示 |
+| `/api/selftest` 返回「未配置自检命令」 | `selftestBin` 为空，或服务里 PATH 找不到它（用绝对路径） |
+| `/api/wireguard` 带 `error` | 非 root 读不到 wg 状态；给 `CAP_NET_ADMIN` 或用 root 跑 |
+| 界面显示 MOCK | 前端没连上 daemon：同源部署检查反代，直连检查地址与 Token |
+| 改了 `config/*.example.json` 后二进制模板没变 | 跑 `just sync-assets`（内嵌样例由 `just check` 校验一致性） |

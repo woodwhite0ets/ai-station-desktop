@@ -7,21 +7,54 @@ Windows 11 原生 AI 工作站控制中心（**Tauri 2 + React + Tailwind + Linu
 - **一键直达网页启动台（Quick Links）**：把工作站常用 Web 入口（Orca、Magpie、硬件监控、项目预览、云控制台、自定义书签）收拢成可配置卡片，支持分组、一键默认浏览器打开、状态绿点探活与快捷键。
 - **实时工作站驾驶舱**：硬件水位（CPU/内存/显存/磁盘）、核心服务探活、WireGuard 在线设备与二维码、代理节点测速切换、`selftest` 一键自检。
 
-## 上手（M1 已落地，M2 纯 Web 可预览）
+## 上手
+
+### 1. 守护进程（任意 Linux 主机）
 
 ```bash
-# Linux 守护进程
-cd daemon && go build -o ai-stationd . && AI_STATION_TOKEN=your-token ./ai-stationd --addr 127.0.0.1:7777
-
-# 桌面端（浏览器先跑通；未连 daemon 自动进入离线 Mock 预览）
-cd desktop && npm install && npm run dev      # http://localhost:5173
-cd desktop && npm run build                   # tsc + vite build
+cd daemon && go build -o ai-stationd .            # Go 1.22+；仓库根 .mise.toml 已 pin
+./ai-stationd --init                              # 生成 ~/.config/ai-station/{config.json,links.json}
+$EDITOR ~/.config/ai-station/config.json          # 填 servicesPath / selftestBin / token
+./ai-stationd                                     # 默认 127.0.0.1:7777
+curl -s 127.0.0.1:7777/api/health
 ```
 
-- 打开即播**像素企业标开机动画**：自上而下的噪声扫描把 60×42 像素标「解析」出来，随后对角线扫光提亮，结束后淡出进入驾驶舱（`?noboot` 可跳过；`prefers-reduced-motion` 只显示终态静帧）。
-- 视觉令牌对齐木白官网深色版：墨黑底 `#0d0f11`、银灰强调 `#a9bcc3`、青绿信号色 `#7fcbb9`、零圆角、1px 线、mono 元数据（详见 `docs/ARCHITECTURE.md` 第 4.1 节）。
-- 快捷启动台支持分组卡片、`Ctrl+1..9` 直达、增删改与拖拽排序；离线时改动存本机，连上 daemon 后原子写回。
-- **地址口径**：前端默认按**同源 `/api`** 请求（不写死任何 `host:port`）——本机 dev 由 vite 代理（`AI_STATION_API` 可覆盖目标），部署由 nginx 反代；Tauri 外壳/跨机直连时才在设置里填完整地址。默认快捷链接直接读仓库里的 `config/links.example.json`，前端不另抄一份。
+**一切按机器配置，源码里没有任何个人路径 / 域名 / IP / Token**：
+
+- 服务清单：`config/services.example.json` 是模板，复制到你自己的位置并改 `servicesPath`
+- 自检命令：`selftestBin` 留空则 `/api/selftest` 如实返回「未配置」，不会假装跑了
+- 未配置项一律返回空列表 + `error` 说明，不崩、不编
+- 配置优先级：内置默认值 < 配置文件 < 环境变量（完整说明见 [`docs/CONFIG.md`](docs/CONFIG.md)）
+
+生产常驻：`packaging/ai-stationd.service`（systemd 模板）。
+
+### 2. 前端（浏览器先跑通，M2）
+
+```bash
+cd desktop && npm install
+npm run dev        # http://127.0.0.1:4190，/api 由 vite 代理到 daemon
+npm run build      # tsc --noEmit + vite build
+```
+
+打开即播**像素企业标开机动画**：自上而下的噪声扫描把 60×42 像素标「解析」出来，随后对角线扫光提亮，结束后淡出进入驾驶舱（`?noboot` 跳过；`prefers-reduced-motion` 只显示终态静帧）。
+
+### 3. 对外访问（同源反代，免 CORS）
+
+前端默认按**同源 `/api`** 请求，不写死任何 `host:port`：
+
+```nginx
+location /api/ { proxy_pass http://127.0.0.1:7777; proxy_set_header Host $host; }
+location /     { proxy_pass http://127.0.0.1:4190; proxy_set_header Host $host; }   # 前端静态站
+```
+
+本机开发时 `/api` 由 vite 代理（目标可用 `AI_STATION_API` 覆盖）；Tauri 外壳或跨机直连时在设置页填完整地址。
+
+### 4. 界面
+
+- 5 个页面：驾驶舱 / 网络 / 项目 / 自检与备份 / 设置；左侧栏显示连接状态（LIVE / MOCK）
+- **常用网页启动台**：分组卡片、`Ctrl+1..9` 直达、增删改、拖拽排序；离线改动存本机，连上 daemon 后原子写回
+- 默认链接直接读 `config/links.example.json`（编译进 daemon 的样例同源，`just check` 校验一致），前端不另抄一份
+- 视觉令牌对齐木白官网深色版：墨黑底 `#0d0f11`、银灰强调 `#a9bcc3`、青绿信号色 `#7fcbb9`、零圆角、1px 线、mono 元数据（见 `docs/ARCHITECTURE.md` 第 4.1 节）
 
 ## 给实现模型（DeepSeek 等）的入口
 动手前按顺序读：

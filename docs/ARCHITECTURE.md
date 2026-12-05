@@ -47,8 +47,9 @@ ai-station-desktop/
 │       ├── sysinfo/             # CPU、内存、GPU、磁盘水位采集
 │       ├── services/            # 读 services.json + systemd/docker 状态探测
 │       ├── wireguard/           # 解析 wg show 握手时间与流量
-│       ├── selftest/            # 异步/同步跑 selftest --json
-│       └── links/               # 读写用户自定义快捷网页链接 JSON
+│       ├── selftest/            # 异步/同步跑自检命令（--json）
+│       ├── links/               # 读写用户自定义快捷网页链接 JSON
+│       └── settings/            # 配置加载（默认值 → 配置文件 → 环境变量）+ --init 模板
 ├── desktop/                     # Windows Tauri 2 客户端 (M2-M4)
 │   ├── package.json
 │   ├── src/
@@ -109,7 +110,8 @@ ai-station-desktop/
 ### M1：Linux 守护进程 `daemon/`
 - 实现 `docs/API-CONTRACT.md` 中全部只读接口（`/api/health`、`/api/overview`、`/api/services`、`/api/wireguard`、`/api/selftest`、`/api/links`）。
 - 带 `AI_STATION_TOKEN` Bearer 鉴权（未配置时仅允许 `127.0.0.1` 访问），带单测（`go test ./...` 必须通过）。
-- **验收**：本地启动 `ai-stationd`，`curl` 全部接口返回符合契约的真实 JSON。
+- **配置按机器来**：`--init` 生成 `~/.config/ai-station/config.json`；加载顺序「默认值 → 配置文件 → 环境变量」；源码里不得出现个人路径/真实域名/IP/Token（见 `docs/CONFIG.md`）。
+- **验收**：全新机器上 `--init` → 改配置 → 启动，`curl` 全部接口返回符合契约的 JSON；未配置项返回空结果 + `error` 说明而不是报错。
 
 ### M2：Windows 前端 UI + 网页启动台 `desktop/`（纯 Web 先跑通）
 - 初始化 Vite + React + TypeScript + Tailwind v4。

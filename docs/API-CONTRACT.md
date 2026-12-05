@@ -33,7 +33,7 @@
 ```
 
 ## 3. `GET /api/services`
-读取 `SERVICES_JSON_PATH`（默认 `/opt/ai-station/services.json`）并探测实时状态。
+读取配置项 `servicesPath`（或环境变量 `SERVICES_JSON_PATH`）指向的清单并探测实时状态。未配置时返回空 `items` 数组，不报错。
 ```json
 {
   "items": [
@@ -71,7 +71,8 @@
 ```
 
 ## 5. `GET /api/selftest` & `POST /api/selftest/run`
-读取最近一次或触发重新执行 `selftest --json`。
+读取最近一次或触发重新执行配置项 `selftestBin`（默认参数 `--json`）。
+未配置命令时返回 200 且带 `error` 字段说明「未配置」，不返回 5xx。
 ```json
 {
   "ranAt": "2026-12-05T22:37:00+08:00",
@@ -86,5 +87,5 @@
 
 ## 6. `GET /api/links` & `PUT /api/links`
 读写用户自定义的「常用网页快捷启动台」配置（格式与 `config/links.example.json` 完全一致）。
-- `GET /api/links`：返回 `{ "groups": [...] }`，若配置不存在则返回 `config/links.example.json`。
+- `GET /api/links`：返回 `{ "groups": [...] }`，用户配置（`linksPath`）不存在时返回编译进二进制的内置样例（与 `config/links.example.json` 一致，由 `just check` 校验）。
 - `PUT /api/links`：校验 JSON 结构合法后原子写盘并返回更新后的内容。

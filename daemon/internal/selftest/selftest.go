@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"strings"
 	"sync"
 	"time"
 )
@@ -47,12 +48,7 @@ type Runner struct {
 	running chan struct{}
 }
 
-func (r *Runner) bin() string {
-	if r.Bin == "" {
-		return "selftest"
-	}
-	return r.Bin
-}
+func (r *Runner) bin() string { return strings.TrimSpace(r.Bin) }
 
 func (r *Runner) args() []string {
 	if len(r.Args) > 0 {
@@ -117,6 +113,10 @@ func (r *Runner) Run(ctx context.Context) Result {
 }
 
 func (r *Runner) execute(ctx context.Context) Result {
+	// 没配置自检命令时如实说明，不要假装跑了或者报一个找不到文件的错。
+	if r.bin() == "" {
+		return Result{Cases: []Case{}, Error: "未配置自检命令（config.selftestBin），本机不提供自检能力"}
+	}
 	ctx, cancel := context.WithTimeout(ctx, r.timeout())
 	defer cancel()
 

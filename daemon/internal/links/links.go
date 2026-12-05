@@ -35,21 +35,25 @@ type File struct {
 	Groups []Group `json:"groups"`
 }
 
-// Store 绑定「用户配置」与「示例配置」两个路径。
+// Store 绑定用户配置路径与内置回退样例。
 type Store struct {
-	Path        string // 用户配置：默认 config/links.local.json（已在 .gitignore）
-	ExamplePath string // 回退样例：config/links.example.json
+	// Path 用户配置：默认 ~/.config/ai-station/links.json（由 ai-stationd --init 生成）。
+	Path string
+	// Example 内置样例（编译进二进制），用户配置不存在时回退使用。
+	Example []byte
 }
 
-// Get 读取用户配置；不存在时回退示例；两者都缺失返回空分组（不报错）。
+// Get 读取用户配置；不存在时回退内置样例；都没有则返回空分组（不报错）。
 func (s *Store) Get() (File, error) {
 	if f, err := readFile(s.Path); err == nil {
 		return f, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return File{Groups: []Group{}}, nil
 	}
-	if f, err := readFile(s.ExamplePath); err == nil {
-		return f, nil
+	if len(s.Example) > 0 {
+		if f, err := parse(s.Example); err == nil {
+			return f, nil
+		}
 	}
 	return File{Groups: []Group{}}, nil
 }
@@ -62,6 +66,10 @@ func readFile(path string) (File, error) {
 	if err != nil {
 		return File{}, err
 	}
+	return parse(b)
+}
+
+func parse(b []byte) (File, error) {
 	var f File
 	if err := json.Unmarshal(b, &f); err != nil {
 		return File{}, fmt.Errorf("配置不是合法 JSON: %w", err)

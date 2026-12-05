@@ -23,11 +23,7 @@ const exampleJSON = `{
 func newStore(t *testing.T) *Store {
 	t.Helper()
 	dir := t.TempDir()
-	ex := filepath.Join(dir, "links.example.json")
-	if err := os.WriteFile(ex, []byte(exampleJSON), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	return &Store{Path: filepath.Join(dir, "links.local.json"), ExamplePath: ex}
+	return &Store{Path: filepath.Join(dir, "links.local.json"), Example: []byte(exampleJSON)}
 }
 
 func TestGetFallsBackToExample(t *testing.T) {
@@ -45,7 +41,7 @@ func TestGetFallsBackToExample(t *testing.T) {
 }
 
 func TestGetEmptyWhenNothingExists(t *testing.T) {
-	s := &Store{Path: filepath.Join(t.TempDir(), "none.json"), ExamplePath: filepath.Join(t.TempDir(), "none-example.json")}
+	s := &Store{Path: filepath.Join(t.TempDir(), "none.json")}
 	f, err := s.Get()
 	if err != nil {
 		t.Fatalf("缺失文件不应报错: %v", err)

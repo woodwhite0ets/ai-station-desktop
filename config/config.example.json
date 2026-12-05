@@ -1,0 +1,14 @@
+{
+  "_comment": "ai-stationd 运行时配置模板：复制到 ~/.config/ai-station/config.json 再改（或直接跑 ai-stationd --init）。留空的项表示「本机没有这个能力」，对应接口会如实返回空结果而不是报错。",
+  "addr": "127.0.0.1:7777",
+  "token": "",
+  "servicesPath": "/etc/ai-station/services.json",
+  "linksPath": "",
+  "wgInterface": "wg0",
+  "wgPeerNames": {},
+  "selftestBin": "",
+  "selftestArgs": ["--json"],
+  "selftestTimeout": "180s",
+  "diskMounts": ["/"],
+  "allowedOrigins": []
+}

@@ -3,6 +3,7 @@ package selftest
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -113,7 +114,7 @@ func TestRunnerExecFailure(t *testing.T) {
 	}
 
 	// 缺省参数应为 --json
-	r2 := &Runner{Timeout: time.Second, Exec: func(ctx context.Context, bin string, args []string) ([]byte, error) {
+	r2 := &Runner{Bin: "selftest", Timeout: time.Second, Exec: func(ctx context.Context, bin string, args []string) ([]byte, error) {
 		if bin != "selftest" || len(args) != 1 || args[0] != "--json" {
 			return nil, errors.New("缺省参数错误")
 		}
@@ -121,5 +122,20 @@ func TestRunnerExecFailure(t *testing.T) {
 	}}
 	if res := r2.Get(context.Background()); res.Error != "" {
 		t.Fatalf("缺省参数路径失败: %+v", res)
+	}
+}
+
+func TestRunnerWithoutConfiguredCommand(t *testing.T) {
+	called := false
+	r := &Runner{Timeout: time.Second, Exec: func(ctx context.Context, bin string, args []string) ([]byte, error) {
+		called = true
+		return nil, nil
+	}}
+	res := r.Get(context.Background())
+	if called {
+		t.Fatal("未配置命令时不应执行任何子进程")
+	}
+	if res.Error == "" || !strings.Contains(res.Error, "未配置") {
+		t.Fatalf("应如实说明未配置: %+v", res)
 	}
 }

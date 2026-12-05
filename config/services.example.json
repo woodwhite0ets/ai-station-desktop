@@ -1,0 +1,40 @@
+{
+  "_comment": "服务清单模板：把你自己的服务写进来（systemd 单元名或 docker 容器名），daemon 只做只读探活，不执行任何 shell。ports 用对象数组便于以后加 bind 语义。",
+  "services": [
+    {
+      "id": "ssh",
+      "kind": "system",
+      "unit": "sshd",
+      "ports": [{ "port": 22, "bind": "lan" }],
+      "desc": "SSH 服务端"
+    },
+    {
+      "id": "wireguard",
+      "kind": "system",
+      "unit": "wg-quick@wg0",
+      "ports": [],
+      "desc": "私有网络入口（UDP，无 TCP 端口可探测）"
+    },
+    {
+      "id": "reverse-proxy",
+      "kind": "system",
+      "unit": "caddy",
+      "ports": [{ "port": 443, "bind": "lan" }],
+      "desc": "反向代理 / 泛域名 HTTPS"
+    },
+    {
+      "id": "docker",
+      "kind": "system",
+      "unit": "docker",
+      "ports": [],
+      "desc": "容器运行时"
+    },
+    {
+      "id": "agent-workbench",
+      "kind": "user",
+      "unit": "agent-workbench",
+      "ports": [{ "port": 6768, "bind": "local" }],
+      "desc": "你自己的 Agent 工作台（替换成本机真实的用户单元）"
+    }
+  ]
+}

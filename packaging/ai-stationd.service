@@ -1,0 +1,33 @@
+# ai-stationd — AI Station Desktop 的 Linux 守护进程
+# 安装：
+#   sudo install -m 0755 ai-stationd /usr/local/bin/ai-stationd
+#   sudo install -d -m 0755 /etc/ai-station
+#   sudo install -m 0600 config/config.example.json /etc/ai-station/config.json
+#   sudoedit /etc/ai-station/config.json      # 填 servicesPath / selftestBin / token
+#   sudo cp packaging/ai-stationd.service /etc/systemd/system/
+#   sudo systemctl enable --now ai-stationd
+[Unit]
+Description=AI Station daemon (read-only workstation control plane)
+Documentation=https://github.com/woodwhite0ets/ai-station-desktop
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 读 `wg show` 需要 root：要么这里用 root，要么给二进制 CAP_NET_ADMIN 并改用非特权用户
+User=root
+ExecStart=/usr/local/bin/ai-stationd --config /etc/ai-station/config.json
+Restart=on-failure
+RestartSec=3
+# 只读采集：禁掉写入类系统调用会给 wg/systemctl 调用添麻烦，这里只做基本收紧
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+# 需要读 /proc 与 netlink，不做 RestrictAddressFamilies 收窄
+ReadWritePaths=/etc/ai-station
+
+[Install]
+WantedBy=multi-user.target

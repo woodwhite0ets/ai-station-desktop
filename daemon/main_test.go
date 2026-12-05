@@ -14,41 +14,42 @@ import (
 	"ai-station-desktop/daemon/internal/links"
 	"ai-station-desktop/daemon/internal/selftest"
 	"ai-station-desktop/daemon/internal/services"
+	"ai-station-desktop/daemon/internal/settings"
 	"ai-station-desktop/daemon/internal/wireguard"
 )
 
 const selftestJSON = `{"results":[{"name":"用例一","why":"理由","ok":true,"detail":"ok"}],"failed":0,"skipped":0,"at":"2026-12-05 22:37"}`
 
-func testConfig(t *testing.T) config {
+func testConfig(t *testing.T) settings.Config {
 	t.Helper()
 	dir := t.TempDir()
 	svcPath := filepath.Join(dir, "services.json")
 	if err := os.WriteFile(svcPath, []byte(`{"services":[{"id":"demo","kind":"cmd","unit":"","ports":[],"desc":"演示"}]}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	return config{
-		Addr:            "127.0.0.1:0",
-		ServicesPath:    svcPath,
-		LinksPath:       filepath.Join(dir, "links.local.json"),
-		LinksExample:    filepath.Join(dir, "links.example.json"),
-		WGInterface:     "wg0",
-		SelftestTimeout: 5 * time.Second,
-		DiskMounts:      []string{"/"},
-		AllowedOrigins:  []string{"http://localhost:5173"},
+	cfg := settings.Defaults()
+	cfg.ServicesPath = svcPath
+	cfg.LinksPath = filepath.Join(dir, "links.json")
+	cfg.SelftestBin = "selftest"
+	cfg.SelftestTimeout = "5s"
+	cfg.AllowedOrigins = []string{"http://localhost:4190"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
 	}
+	return cfg
 }
 
 // newTestServer 装配 handler，并把外部依赖替换成确定性替身。
-func newTestServer(t *testing.T, cfg config) *server {
+func newTestServer(t *testing.T, cfg settings.Config) *server {
 	t.Helper()
 	s := newServer(cfg)
 	t.Cleanup(s.Close)
 	s.svc = &services.Loader{Path: cfg.ServicesPath, Runner: fakeUnitActive{}, CacheTTL: time.Minute}
 	s.wg = &wireguard.Reader{Iface: cfg.WGInterface, Dumper: fakeDumper{}}
-	s.selfTest = &selftest.Runner{Timeout: 5 * time.Second, Exec: func(ctx context.Context, bin string, args []string) ([]byte, error) {
+	s.selfTest = &selftest.Runner{Bin: "selftest", Timeout: 5 * time.Second, Exec: func(ctx context.Context, bin string, args []string) ([]byte, error) {
 		return []byte(selftestJSON), nil
 	}}
-	s.links = &links.Store{Path: cfg.LinksPath, ExamplePath: cfg.LinksExample}
+	s.links = &links.Store{Path: cfg.LinksPath, Example: settings.ExampleLinks()}
 	return s
 }
 
@@ -237,10 +238,10 @@ func TestLinksHTTPRoundTrip(t *testing.T) {
 	s := newTestServer(t, cfg)
 	h := s.routes()
 
-	// 无本地配置、无示例时返回空 groups 数组。
+	// 用户配置不存在时回退内置样例（编译进二进制，产品安装后开箱可见）。
 	w := do(t, h, "GET", "/api/links", "127.0.0.1:1", nil, "")
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"groups":[]`) {
-		t.Fatalf("GET 空配置异常: %d %s", w.Code, w.Body.String())
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"groups"`) {
+		t.Fatalf("GET 回退样例异常: %d %s", w.Code, w.Body.String())
 	}
 
 	body := `{"groups":[{"id":"workstation","title":"工作站核心","items":[{"id":"orca","name":"Orca","url":"https://orca.example.com","icon":"terminal","desc":"编排","shortcut":"Ctrl+1"}]}]}`
@@ -267,11 +268,12 @@ func TestCORSAllowlist(t *testing.T) {
 	s := newTestServer(t, cfg)
 	h := s.routes()
 
-	w := do(t, h, "OPTIONS", "/api/overview", "127.0.0.1:1", map[string]string{"Origin": "http://localhost:5173"}, "")
+	// 配置里显式列出的 Origin 才放行
+	w := do(t, h, "OPTIONS", "/api/overview", "127.0.0.1:1", map[string]string{"Origin": "http://localhost:4190"}, "")
 	if w.Code != http.StatusNoContent {
 		t.Fatalf("预检 status=%d", w.Code)
 	}
-	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "http://localhost:5173" {
+	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "http://localhost:4190" {
 		t.Fatalf("ACAO=%q", got)
 	}
 

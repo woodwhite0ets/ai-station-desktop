@@ -40,7 +40,7 @@ export function ProjectsPage() {
         }
       />
 
-      <Panel index="01" title="标准四件" unit="BASELINE" bodyClassName="p-0">
+      <Panel index="01" title="项目约定（建议基线，不是本机数据）" unit="CONVENTIONS" bodyClassName="p-0">
         <table className="w-full">
           <thead>
             <tr className="border-b border-line">
@@ -82,7 +82,7 @@ export function ProjectsPage() {
       </div>
 
       <p className="meta text-line-3">
-        M3 起这里会列出 daemon 上报的真实项目与本机 check 结果；当前版本不提供项目接口，避免界面出现假数据。
+        上表是产品约定的**建议基线**，不代表任何真实项目。M3 接入项目接口后，这里会列出本机真实项目与 `just check` 结果；在那之前界面不显示任何编造的项目数据。
       </p>
     </div>
   )

@@ -1,7 +1,7 @@
 // ai-stationd — AI Station Desktop 的 Linux 轻量守护进程。
 //
 // 只做只读采集与白名单探活：不暴露任意 shell 执行。
-// 接口契约见 docs/API-CONTRACT.md；本文件只负责配置、中间件与路由装配。
+// 接口契约见 docs/API-CONTRACT.md；配置见 docs/CONFIG.md，或跑 `ai-stationd --init` 生成模板。
 package main
 
 import (
@@ -10,13 +10,13 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -24,35 +24,71 @@ import (
 	"ai-station-desktop/daemon/internal/links"
 	"ai-station-desktop/daemon/internal/selftest"
 	"ai-station-desktop/daemon/internal/services"
+	"ai-station-desktop/daemon/internal/settings"
 	"ai-station-desktop/daemon/internal/sysinfo"
 	"ai-station-desktop/daemon/internal/wireguard"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 func main() {
-	addrFlag := flag.String("addr", "", "监听地址，默认 $AI_STATION_ADDR 或 127.0.0.1:7777")
-	printVersion := flag.Bool("version", false, "输出版本号后退出")
+	var (
+		addrFlag    = flag.String("addr", "", "监听地址，覆盖配置文件（默认 127.0.0.1:7777）")
+		configFlag  = flag.String("config", "", "配置文件路径（默认 $AI_STATION_CONFIG 或 ~/.config/ai-station/config.json）")
+		initFlag    = flag.Bool("init", false, "生成配置文件模板后退出")
+		printVer    = flag.Bool("version", false, "输出版本号后退出")
+		printConfig = flag.Bool("print-config", false, "打印生效配置（token 打码）后退出")
+	)
 	flag.Parse()
 
-	if *printVersion {
-		os.Stdout.WriteString("ai-stationd " + version + "\n")
+	if *printVer {
+		fmt.Fprintf(os.Stdout, "ai-stationd %s\n", version)
 		return
 	}
 
-	cfg := loadConfig()
+	if *initFlag {
+		dir := ""
+		if *configFlag != "" {
+			dir = dirOf(*configFlag)
+		}
+		cfgPath, linksPath, created, err := settings.Init(dir)
+		if err != nil {
+			log.Fatalf("生成配置失败: %v", err)
+		}
+		if len(created) == 0 {
+			fmt.Fprintf(os.Stdout, "配置已存在，未覆盖：\n  %s\n  %s\n", cfgPath, linksPath)
+			return
+		}
+		fmt.Fprintf(os.Stdout, "已生成：\n  %s\n  %s\n\n下一步：\n"+
+			"  1. 编辑上面的 config.json：填 servicesPath / selftestBin / token\n"+
+			"  2. 启动：ai-stationd --config %s\n"+
+			"  3. 探活：curl -s 127.0.0.1:7777/api/health\n", cfgPath, linksPath, cfgPath)
+		return
+	}
+
+	cfg, err := settings.Load(*configFlag)
+	if err != nil {
+		log.Fatalf("配置错误: %v", err)
+	}
 	if *addrFlag != "" {
 		cfg.Addr = *addrFlag
 	}
-
-	// 配置路径解析错了会安静地返回空列表，启动时就把结论打在日志里。
-	for _, item := range []struct{ what, path string }{
-		{"服务清单", cfg.ServicesPath},
-		{"链接样例", cfg.LinksExample},
-	} {
-		if _, err := os.Stat(item.path); err != nil {
-			log.Printf("⚠️ %s读不到：%s（建议在仓库根启动，或用环境变量指定绝对路径）", item.what, item.path)
-		}
+	for _, w := range cfg.Warnings {
+		log.Printf("提示：%s", w)
+	}
+	if cfg.ServicesPath == "" {
+		log.Printf("提示：未配置 servicesPath，/api/services 会返回空列表（模板见 config/services.example.json）")
+	}
+	if !cfg.HasSelftest() {
+		log.Printf("提示：未配置 selftestBin，/api/selftest 会返回「未配置」而不是报错")
+	}
+	if *printConfig {
+		masked := cfg
+		masked.Token = maskToken(cfg.Token)
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(masked)
+		return
 	}
 
 	srv := newServer(cfg)
@@ -64,8 +100,7 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	log.Printf("ai-stationd %s 监听 %s（token=%s）", version, cfg.Addr, maskToken(cfg.Token))
-	log.Printf("配置：服务清单=%s 链接=%s 样例=%s", cfg.ServicesPath, cfg.LinksPath, cfg.LinksExample)
+	log.Printf("ai-stationd %s 监听 %s（token=%s，配置=%s）", version, cfg.Addr, maskToken(cfg.Token), displayPath(cfg.Path))
 
 	go func() {
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -84,93 +119,18 @@ func main() {
 	srv.Close()
 }
 
-// config 全部来自环境变量或命令行，源码里不留任何真实地址/凭据。
-type config struct {
-	Addr            string
-	Token           string
-	ServicesPath    string
-	LinksPath       string
-	LinksExample    string
-	WGInterface     string
-	WGPeerNames     map[string]string
-	SelftestBin     string
-	SelftestArgs    []string
-	SelftestTimeout time.Duration
-	DiskMounts      []string
-	AllowedOrigins  []string
+func dirOf(path string) string {
+	if i := strings.LastIndexByte(path, '/'); i > 0 {
+		return path[:i]
+	}
+	return "."
 }
 
-// resolveRepoPath 把相对的配置路径解析成真实文件：
-// 先看当前工作目录，再从可执行文件所在目录向上最多 3 层找同名文件。
-// 这样从 daemon/ 或仓库根启动都能读到 config/links.example.json，不会静默返回空分组。
-func resolveRepoPath(rel string) string {
-	if rel == "" || filepath.IsAbs(rel) {
-		return rel
+func displayPath(p string) string {
+	if p == "" {
+		return "内置默认值"
 	}
-	if _, err := os.Stat(rel); err == nil {
-		return rel
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		return rel
-	}
-	dir := filepath.Dir(exe)
-	for i := 0; i < 4; i++ {
-		candidate := filepath.Join(dir, rel)
-		if _, err := os.Stat(candidate); err == nil {
-			return candidate
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			break
-		}
-		dir = parent
-	}
-	return rel
-}
-
-func loadConfig() config {
-	return config{
-		Addr:            env("AI_STATION_ADDR", "127.0.0.1:7777"),
-		Token:           os.Getenv("AI_STATION_TOKEN"),
-		ServicesPath:    env("SERVICES_JSON_PATH", "/opt/ai-station/services.json"),
-		LinksPath:       env("LINKS_JSON_PATH", "config/links.local.json"),
-		LinksExample:    env("LINKS_EXAMPLE_PATH", "config/links.example.json"),
-		WGInterface:     env("WG_INTERFACE", "wg0"),
-		WGPeerNames:     wireguard.NamesFromEnv(os.Getenv("WG_PEER_NAMES")),
-		SelftestBin:     env("SELFTEST_BIN", "selftest"),
-		SelftestArgs:    strings.Fields(env("SELFTEST_ARGS", "--json")),
-		SelftestTimeout: durEnv("SELFTEST_TIMEOUT", 180*time.Second),
-		DiskMounts:      splitCSV(env("DISK_MOUNTS", "/,/data")),
-		AllowedOrigins: splitCSV(env("AI_STATION_ALLOWED_ORIGINS",
-			"http://localhost:4190,http://127.0.0.1:4190,tauri://localhost,http://tauri.localhost")),
-	}
-}
-
-func env(key, def string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
-	}
-	return def
-}
-
-func durEnv(key string, def time.Duration) time.Duration {
-	if v := os.Getenv(key); v != "" {
-		if d, err := time.ParseDuration(v); err == nil && d > 0 {
-			return d
-		}
-	}
-	return def
-}
-
-func splitCSV(s string) []string {
-	out := []string{}
-	for _, p := range strings.Split(s, ",") {
-		if p = strings.TrimSpace(p); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
+	return p
 }
 
 func maskToken(t string) string {
@@ -185,7 +145,7 @@ func maskToken(t string) string {
 
 // server 持有所有采集器，handler 只是薄薄一层。
 type server struct {
-	cfg      config
+	cfg      settings.Config
 	sampler  *sysinfo.Sampler
 	svc      *services.Loader
 	wg       *wireguard.Reader
@@ -193,10 +153,9 @@ type server struct {
 	links    *links.Store
 }
 
-func newServer(cfg config) *server {
+func newServer(cfg settings.Config) *server {
 	sampler := sysinfo.NewSampler()
 	sampler.Start()
-	st := &selftest.Runner{Bin: cfg.SelftestBin, Args: cfg.SelftestArgs, Timeout: cfg.SelftestTimeout}
 	return &server{
 		cfg:     cfg,
 		sampler: sampler,
@@ -207,8 +166,8 @@ func newServer(cfg config) *server {
 			CacheTTL:     3 * time.Second,
 		},
 		wg:       &wireguard.Reader{Iface: cfg.WGInterface, Dumper: wireguard.ExecDumper{}, Names: cfg.WGPeerNames},
-		selfTest: st,
-		links:    &links.Store{Path: cfg.LinksPath, ExamplePath: cfg.LinksExample},
+		selfTest: &selftest.Runner{Bin: cfg.SelftestBin, Args: cfg.SelftestArgs, Timeout: cfg.SelftestTimeoutDuration()},
+		links:    &links.Store{Path: cfg.LinksPath, Example: settings.ExampleLinks()},
 	}
 }
 
@@ -239,7 +198,7 @@ func (s *server) auth(next http.Handler) http.Handler {
 		}
 		if s.cfg.Token == "" {
 			if !isLoopback(r.RemoteAddr) {
-				writeErr(w, http.StatusForbidden, "未设置 AI_STATION_TOKEN，只允许本机回环访问")
+				writeErr(w, http.StatusForbidden, "未设置 token，只允许本机回环访问；请编辑配置文件并重启")
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -254,7 +213,8 @@ func (s *server) auth(next http.Handler) http.Handler {
 	})
 }
 
-// cors：只放行白名单 Origin（Vite dev / Tauri），预检直接 204。
+// cors：默认不开放任何跨域来源（同源反代部署不需要 CORS）。
+// 只有配置里显式列出的 Origin 才会拿到 CORS 头。
 func (s *server) cors(next http.Handler) http.Handler {
 	allowed := map[string]bool{}
 	for _, o := range s.cfg.AllowedOrigins {
@@ -335,22 +295,15 @@ func (s *server) handleWireguard(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleSelftestGet(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), s.selfTestTimeout())
+	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.SelftestTimeoutDuration())
 	defer cancel()
 	writeJSON(w, http.StatusOK, s.selfTest.Get(ctx))
 }
 
 func (s *server) handleSelftestRun(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), s.selfTestTimeout())
+	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.SelftestTimeoutDuration())
 	defer cancel()
 	writeJSON(w, http.StatusOK, s.selfTest.Run(ctx))
-}
-
-func (s *server) selfTestTimeout() time.Duration {
-	if s.cfg.SelftestTimeout > 0 {
-		return s.cfg.SelftestTimeout
-	}
-	return 180 * time.Second
 }
 
 func (s *server) handleLinksGet(w http.ResponseWriter, r *http.Request) {
@@ -377,8 +330,7 @@ func (s *server) handleLinksPut(w http.ResponseWriter, r *http.Request) {
 }
 
 func readLimited(r *http.Request, max int64) ([]byte, error) {
-	lr := io.LimitReader(r.Body, max+1)
-	buf, err := io.ReadAll(lr)
+	buf, err := io.ReadAll(io.LimitReader(r.Body, max+1))
 	if err != nil {
 		return nil, err
 	}
