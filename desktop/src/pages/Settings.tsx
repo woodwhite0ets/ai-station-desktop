@@ -94,6 +94,12 @@ export function SettingsPage({
 
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1.2fr_1fr]">
         <Panel index="01" title="守护进程连接" unit="DAEMON">
+          {isTauri && !form.baseUrl.trim() ? (
+            <p className="mb-3 border border-warn/40 bg-warn-dim px-3 py-2 text-[12px] leading-relaxed text-warn">
+              安装版必须填工作站地址（页面 origin 是 <span className="mono">tauri://localhost</span>，没有同源接口）。
+              例：<span className="mono">https://station.你的域名</span> 或 <span className="mono">http://内网IP:端口</span>。
+            </p>
+          ) : null}
           <div className="space-y-3">
             <Field label="工作站地址（仅 Tauri 外壳 / 跨机直连时需要）">
               <input

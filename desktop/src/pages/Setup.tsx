@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Check, ChevronRight, Loader2, PlugZap, X } from 'lucide-react'
 import { PixelMark } from '../boot/PixelMark'
-import { StationClient, saveSettings, type Settings } from '../api/client'
+import { StationClient, loadSettings, saveSettings, type Settings } from '../api/client'
+import { isTauri } from '../lib/tauri'
 import type { Health, LinksFile, ServiceItem } from '../api/types'
 
 /* ============================================================
@@ -62,8 +63,9 @@ function urlFor(host: string, port: number): string {
 export function SetupWizard({ onFinish }: { onFinish: () => void }) {
   const origin = typeof window !== 'undefined' ? window.location.origin : ''
   const [step, setStep] = useState<Step>('connect')
-  const [mode, setMode] = useState<'same-origin' | 'custom'>('same-origin')
-  const [customUrl, setCustomUrl] = useState('')
+  // 安装版页面 origin 是 tauri://localhost，没有同源 /api —— 默认就必须填地址。
+  const [mode, setMode] = useState<'same-origin' | 'custom'>(isTauri ? 'custom' : 'same-origin')
+  const [customUrl, setCustomUrl] = useState(() => loadSettings().baseUrl || '')
   const [token, setToken] = useState('')
   const [testing, setTesting] = useState(false)
   const [health, setHealth] = useState<Health | null>(null)
@@ -129,9 +131,9 @@ export function SetupWizard({ onFinish }: { onFinish: () => void }) {
     }
   }
 
-  // 同源模式进来就先替他试一次，通了他只要点「下一步」
+  // 浏览器预览下同源通常直接能连，进来先替他试一次；安装版必须等他填地址
   useEffect(() => {
-    if (mode === 'same-origin' && !health && !testing) void test()
+    if (!isTauri && mode === 'same-origin' && !health && !testing) void test()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode])
 
@@ -227,18 +229,29 @@ export function SetupWizard({ onFinish }: { onFinish: () => void }) {
             </p>
 
             <div className="mt-5 space-y-3">
-              <label className={`block border px-3 py-2.5 ${mode === 'same-origin' ? 'border-ok-line bg-ok-dim/40' : 'border-line'}`}>
+              <label
+                className={`block border px-3 py-2.5 ${
+                  isTauri
+                    ? 'border-line opacity-50'
+                    : mode === 'same-origin'
+                      ? 'border-ok-line bg-ok-dim/40'
+                      : 'border-line'
+                }`}
+              >
                 <span className="flex items-center gap-2">
                   <input
                     type="radio"
                     checked={mode === 'same-origin'}
+                    disabled={isTauri}
                     onChange={() => setMode('same-origin')}
                     className="accent-[#a9bcc3]"
                   />
-                  <span className="text-[13px] text-ink">同源 /api（推荐）</span>
+                  <span className="text-[13px] text-ink">同源 /api（仅浏览器预览）</span>
                 </span>
                 <span className="mono mt-1 block pl-5 text-[10.5px] text-faint">
-                  {origin || '当前页面'} → /api/*（由本机反代或开发代理转发）
+                  {isTauri
+                    ? '安装版页面 origin 是 tauri://localhost，没有同源接口，必须填下面的地址'
+                    : `${origin || '当前页面'} → /api/*（由本机反代或开发代理转发）`}
                 </span>
               </label>
 
@@ -250,13 +263,15 @@ export function SetupWizard({ onFinish }: { onFinish: () => void }) {
                     onChange={() => setMode('custom')}
                     className="accent-[#a9bcc3]"
                   />
-                  <span className="text-[13px] text-ink">填完整地址</span>
+                  <span className="text-[13px] text-ink">
+                    填工作站地址{isTauri ? '（安装版必填）' : ''}
+                  </span>
                 </span>
                 <input
                   value={customUrl}
                   onChange={(e) => setCustomUrl(e.target.value)}
                   onFocus={() => setMode('custom')}
-                  placeholder="http://10.0.0.10:7777 或 https://station.你的域名"
+                  placeholder="https://station.你的域名 或 http://内网IP:端口"
                   spellCheck={false}
                   className="mono mt-2 w-full border border-line bg-ground px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-line-3"
                 />

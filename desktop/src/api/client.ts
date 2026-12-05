@@ -67,6 +67,9 @@ export class StationClient {
     try {
       // baseUrl 留空时按同源相对路径请求：nginx 反代 /api 到 daemon 的部署形态因此不需要 CORS。
       const base = this.settings.baseUrl.trim().replace(/\/$/, '')
+      if (!base && isTauri) {
+        throw new ApiError('安装版还没填工作站地址：设置里填 https://你的域名 或 http://内网IP:端口', 0)
+      }
       // Tauri 外壳里用 Rust 侧请求（http 插件）：daemon 不需要为桌面端开放任何 Origin。
       const res = isTauri
         ? await Promise.race([
