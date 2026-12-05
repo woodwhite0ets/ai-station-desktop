@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { PageHead, Panel } from '../components/Panel'
 import { StatusDot, type DotState } from '../components/StatusDot'
-import { defaultSettings, loadSettings, saveSettings, StationClient, type Settings } from '../api/client'
+import { loadSettings, saveSettings, StationClient, type Settings } from '../api/client'
 
 export function SettingsPage({ onSaved }: { onSaved: () => void }) {
   const [form, setForm] = useState<Settings>(loadSettings())
@@ -43,12 +43,12 @@ export function SettingsPage({ onSaved }: { onSaved: () => void }) {
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1.2fr_1fr]">
         <Panel index="01" title="守护进程连接" unit="DAEMON">
           <div className="space-y-3">
-            <Field label="工作站地址">
+            <Field label="工作站地址（仅 Tauri 外壳 / 跨机直连时需要）">
               <input
                 className="mono w-full border border-line bg-ground px-2.5 py-1.5 text-[12.5px] text-ink outline-none focus:border-line-3"
                 value={form.baseUrl}
                 onChange={(e) => setForm((f) => ({ ...f, baseUrl: e.target.value }))}
-                placeholder={`${defaultSettings.baseUrl}（留空 = 同源，走反代 /api）`}
+                placeholder="留空 = 同源 /api（推荐：本机 dev 走 vite 代理，部署走 nginx 反代）"
                 spellCheck={false}
               />
             </Field>

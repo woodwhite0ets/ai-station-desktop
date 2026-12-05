@@ -6,9 +6,14 @@ import type {
   ServicesResponse,
   WireguardStatus,
 } from './types'
+// 快捷链接的唯一真源是 config/links.example.json —— 前端不再抄一份，
+// 否则界面上的默认链接会和仓库里的配置悄悄分叉。
+import linksExample from '../../../config/links.example.json'
 
 /* 离线 Mock 数据 —— 没连上 daemon 也能看到完整界面。
-   数字全部是虚构样例，不要当成真实主机指标。 */
+   这里只有「主机指标 + 服务 + 设备 + 自检」的虚构样例（预览用），
+   地址/网段一律用 RFC 5737 文档地址，不含任何真实域名或 IP；
+   快捷链接不在此处定义，直接引用 config/links.example.json。 */
 
 const now = () => Date.now()
 const STARTED = now() - 1000 * 60 * 60 * 51 + 1000 * 60 * 13
@@ -79,25 +84,4 @@ export const mockSelftest: SelftestResult = {
   ],
 }
 
-export const mockLinks: LinksFile = {
-  groups: [
-    {
-      id: 'workstation',
-      title: '工作站核心',
-      items: [
-        { id: 'workbench', name: 'Agent 工作台', url: 'https://workbench.home.example.com', icon: 'terminal', desc: '多 Agent 编排与项目管理', healthUrl: 'https://workbench.home.example.com/health', shortcut: 'Ctrl+1' },
-        { id: 'gateway', name: '模型网关', url: 'https://gateway.home.example.com', icon: 'cpu', desc: '模型路由、配额与费用面板', healthUrl: 'https://gateway.home.example.com/', shortcut: 'Ctrl+2' },
-        { id: 'hwmon', name: '硬件监控', url: 'https://hwmon.home.example.com', icon: 'activity', desc: 'CPU / 内存 / GPU 温度与负载', healthUrl: 'https://hwmon.home.example.com/', shortcut: 'Ctrl+3' },
-        { id: 'preview', name: '开发预览', url: 'https://preview.home.example.com', icon: 'globe', desc: '当前项目按需前端预览', shortcut: 'Ctrl+4' },
-      ],
-    },
-    {
-      id: 'external',
-      title: '常用外部站点',
-      items: [
-        { id: 'github', name: 'GitHub', url: 'https://github.com', icon: 'git-branch', desc: '代码仓库与 Actions' },
-        { id: 'dns', name: '云 DNS 控制台', url: 'https://console.cloud.tencent.com/cns', icon: 'shield', desc: '域名解析管理' },
-      ],
-    },
-  ],
-}
+export const mockLinks: LinksFile = linksExample as LinksFile

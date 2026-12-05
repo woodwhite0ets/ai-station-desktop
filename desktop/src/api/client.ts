@@ -13,14 +13,11 @@ const SETTINGS_KEY = 'ai-station.settings'
 
 export type Settings = { baseUrl: string; token: string; forceMock: boolean }
 
-const isRemoteWeb =
-  typeof window !== 'undefined' &&
-  (window.location.protocol === 'http:' || window.location.protocol === 'https:') &&
-  window.location.hostname !== '127.0.0.1' &&
-  window.location.hostname !== 'localhost'
-
+/* 默认永远是同源（空字符串）：所有环境都按 /api/... 请求。
+   本机开发由 vite 的 /api 代理转到 daemon；部署由 nginx 反代；
+   Tauri 外壳或跨机直连时，由用户在设置里填完整地址（源码不写死任何 host:port）。 */
 export const defaultSettings: Settings = {
-  baseUrl: isRemoteWeb ? '' : 'http://127.0.0.1:7777',
+  baseUrl: '',
   token: '',
   forceMock: false,
 }
