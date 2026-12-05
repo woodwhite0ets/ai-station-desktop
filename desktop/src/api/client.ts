@@ -13,8 +13,14 @@ const SETTINGS_KEY = 'ai-station.settings'
 
 export type Settings = { baseUrl: string; token: string; forceMock: boolean }
 
+const isRemoteWeb =
+  typeof window !== 'undefined' &&
+  (window.location.protocol === 'http:' || window.location.protocol === 'https:') &&
+  window.location.hostname !== '127.0.0.1' &&
+  window.location.hostname !== 'localhost'
+
 export const defaultSettings: Settings = {
-  baseUrl: 'http://127.0.0.1:7777',
+  baseUrl: isRemoteWeb ? '' : 'http://127.0.0.1:7777',
   token: '',
   forceMock: false,
 }
