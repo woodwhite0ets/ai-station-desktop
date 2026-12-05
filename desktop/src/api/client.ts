@@ -1,0 +1,117 @@
+import type {
+  Health,
+  LinksFile,
+  Overview,
+  SelftestResult,
+  ServicesResponse,
+  WireguardStatus,
+} from './types'
+
+/* 与 daemon 的唯一通道。地址/令牌只从本地设置读取，源码里没有任何真实地址。 */
+
+const SETTINGS_KEY = 'ai-station.settings'
+
+export type Settings = { baseUrl: string; token: string; forceMock: boolean }
+
+export const defaultSettings: Settings = {
+  baseUrl: 'http://127.0.0.1:7777',
+  token: '',
+  forceMock: false,
+}
+
+export function loadSettings(): Settings {
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY)
+    if (!raw) return { ...defaultSettings }
+    const parsed = JSON.parse(raw) as Partial<Settings>
+    return {
+      baseUrl: typeof parsed.baseUrl === 'string' && parsed.baseUrl ? parsed.baseUrl : defaultSettings.baseUrl,
+      token: typeof parsed.token === 'string' ? parsed.token : '',
+      forceMock: parsed.forceMock === true,
+    }
+  } catch {
+    return { ...defaultSettings }
+  }
+}
+
+export function saveSettings(s: Settings) {
+  localStorage.setItem(SETTINGS_KEY, JSON.stringify(s))
+}
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message)
+    this.name = 'ApiError'
+  }
+}
+
+export class StationClient {
+  constructor(private readonly settings: Settings) {}
+
+  private async request<T>(path: string, init?: RequestInit): Promise<T> {
+    const headers = new Headers(init?.headers)
+    if (this.settings.token) headers.set('Authorization', `Bearer ${this.settings.token}`)
+    if (init?.body) headers.set('Content-Type', 'application/json')
+
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => controller.abort(), 8000)
+    try {
+      const res = await fetch(`${this.settings.baseUrl.replace(/\/$/, '')}${path}`, {
+        ...init,
+        headers,
+        signal: controller.signal,
+      })
+      if (!res.ok) {
+        let message = `HTTP ${res.status}`
+        try {
+          const body = (await res.json()) as { error?: string }
+          if (body?.error) message = body.error
+        } catch {
+          /* 保留状态码文案 */
+        }
+        throw new ApiError(message, res.status)
+      }
+      return (await res.json()) as T
+    } finally {
+      window.clearTimeout(timer)
+    }
+  }
+
+  health() {
+    return this.request<Health>('/api/health')
+  }
+
+  overview() {
+    return this.request<Overview>('/api/overview')
+  }
+
+  services() {
+    return this.request<ServicesResponse>('/api/services')
+  }
+
+  wireguard() {
+    return this.request<WireguardStatus>('/api/wireguard')
+  }
+
+  selftest() {
+    return this.request<SelftestResult>('/api/selftest')
+  }
+
+  runSelftest() {
+    return this.request<SelftestResult>('/api/selftest/run', { method: 'POST' })
+  }
+
+  links() {
+    return this.request<LinksFile>('/api/links')
+  }
+
+  putLinks(file: LinksFile) {
+    return this.request<LinksFile>('/api/links', {
+      method: 'PUT',
+      body: JSON.stringify(file),
+    })
+  }
+}

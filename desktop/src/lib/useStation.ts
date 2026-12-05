@@ -1,0 +1,145 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { StationClient, loadSettings, type Settings } from '../api/client'
+import { mockHealth, mockLinks, mockOverview, mockSelftest, mockServices, mockWireguard } from '../api/mock'
+import type {
+  Health,
+  LinksFile,
+  Overview,
+  SelftestResult,
+  ServicesResponse,
+  WireguardStatus,
+} from '../api/types'
+
+export type StationMode = 'live' | 'mock'
+
+export type StationState = {
+  mode: StationMode
+  health: Health
+  overview: Overview
+  services: ServicesResponse
+  wireguard: WireguardStatus
+  selftest: SelftestResult
+  links: LinksFile
+  error: string | null
+  loading: boolean
+  lastSync: number | null
+  settings: Settings
+}
+
+const LINKS_LOCAL_KEY = 'ai-station.links'
+
+function readLocalLinks(): LinksFile {
+  try {
+    const raw = localStorage.getItem(LINKS_LOCAL_KEY)
+    if (raw) return JSON.parse(raw) as LinksFile
+  } catch {
+    /* 损坏的本地配置按样例处理，不阻塞界面 */
+  }
+  return mockLinks
+}
+
+function writeLocalLinks(file: LinksFile) {
+  localStorage.setItem(LINKS_LOCAL_KEY, JSON.stringify(file))
+}
+
+const initial: StationState = {
+  mode: 'mock',
+  health: mockHealth,
+  overview: mockOverview,
+  services: mockServices,
+  wireguard: mockWireguard,
+  selftest: mockSelftest,
+  links: mockLinks,
+  error: null,
+  loading: true,
+  lastSync: null,
+  settings: loadSettings(),
+}
+
+/* 站点数据源：优先连 daemon；连不上就整站落到离线 Mock，界面照常可用。
+   这个「连不上就降级」是刻意的：预览、演示、daemon 未启动时不出现白屏。 */
+export function useStation() {
+  const [state, setState] = useState<StationState>(initial)
+  const inFlight = useRef(false)
+
+  const refresh = useCallback(async () => {
+    if (inFlight.current) return
+    const settings = loadSettings()
+    if (settings.forceMock) {
+      setState((s) => ({ ...s, settings, mode: 'mock', loading: false, error: null, lastSync: Date.now() }))
+      return
+    }
+    inFlight.current = true
+    const client = new StationClient(settings)
+    try {
+      const [health, overview, services, wireguard, selftest, links] = await Promise.all([
+        client.health(),
+        client.overview(),
+        client.services(),
+        client.wireguard(),
+        client.selftest(),
+        client.links(),
+      ])
+      setState({
+        mode: 'live',
+        health,
+        overview,
+        services,
+        wireguard,
+        selftest,
+        links,
+        error: null,
+        loading: false,
+        lastSync: Date.now(),
+        settings,
+      })
+    } catch (err) {
+      setState((s) => ({
+        ...s,
+        settings,
+        mode: 'mock',
+        error: err instanceof Error ? err.message : '未知错误',
+        loading: false,
+        lastSync: Date.now(),
+        links: s.mode === 'live' ? mockLinks : readLocalLinks(),
+      }))
+    } finally {
+      inFlight.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    void refresh()
+    const timer = window.setInterval(() => void refresh(), 15000)
+    return () => window.clearInterval(timer)
+  }, [refresh])
+
+  const runSelftest = useCallback(async () => {
+    if (loadSettings().forceMock) return
+    setState((s) => ({ ...s, selftest: { ...s.selftest, error: undefined } }))
+    try {
+      const result = await new StationClient(loadSettings()).runSelftest()
+      setState((s) => ({ ...s, selftest: result }))
+    } catch (err) {
+      setState((s) => ({
+        ...s,
+        selftest: { ...s.selftest, error: err instanceof Error ? err.message : '执行失败' },
+      }))
+    }
+  }, [])
+
+  const saveLinks = useCallback(async (next: LinksFile) => {
+    // 先落本地，保证离线预览下增删改不丢；连上 daemon 时再原子写回服务端。
+    writeLocalLinks(next)
+    setState((s) => ({ ...s, links: next }))
+    if (loadSettings().forceMock || state.mode !== 'live') return
+    try {
+      const saved = await new StationClient(loadSettings()).putLinks(next)
+      setState((s) => ({ ...s, links: saved, error: null }))
+    } catch (err) {
+      setState((s) => ({ ...s, error: err instanceof Error ? err.message : '保存失败' }))
+    }
+  }, [state.mode])
+
+  return { ...state, refresh, runSelftest, saveLinks }
+}

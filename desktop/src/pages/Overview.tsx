@@ -1,0 +1,168 @@
+import { Activity, ArrowUpRight } from 'lucide-react'
+import type { LinksFile, Overview as OverviewData, ServicesResponse } from '../api/types'
+import type { LinkProbe } from '../lib/useLinkHealth'
+import { MetricRing, ReadoutBar } from '../components/MetricRing'
+import { PageHead, Panel } from '../components/Panel'
+import { QuickLinks } from '../components/QuickLinks'
+import { StatusDot } from '../components/StatusDot'
+import { formatBytes, formatUptime } from '../lib/format'
+
+export function OverviewPage({
+  overview,
+  services,
+  links,
+  mode,
+  probes,
+  onSaveLinks,
+}: {
+  overview: OverviewData
+  services: ServicesResponse
+  links: LinksFile
+  mode: 'live' | 'mock'
+  probes: Record<string, LinkProbe>
+  onSaveLinks: (next: LinksFile) => void
+}) {
+  const { cpu, memory, disks, summary } = overview
+  const primaryDisk = disks[0]
+  const healthy = services.items.filter((it) => it.active && it.probeOk).length
+
+  return (
+    <div className="space-y-4">
+      <PageHead
+        index="01"
+        kicker="OVERVIEW"
+        title="工作站驾驶舱"
+        lead="一眼看到三件事：常用入口能不能打开、硬件还有多少余量、核心服务是不是都在跑。"
+        aside={
+          <div className="crop relative grid grid-cols-2 gap-x-6 gap-y-1.5 border border-line-2 bg-panel/70 px-3.5 py-2.5 backdrop-blur">
+            <Stat k="服务" v={`${summary.servicesHealthy}/${summary.servicesTotal}`} />
+            <Stat k="自检" v={`${summary.selftestPassed}/${summary.selftestTotal}`} />
+            <Stat k="在线" v={formatUptime(overview.uptimeSec)} />
+            <Stat k="主机" v={overview.hostname} />
+          </div>
+        }
+      />
+
+      <QuickLinks links={links} mode={mode} probes={probes} canOpen onSave={onSaveLinks} />
+
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1.15fr_1fr]">
+        <Panel index="02" title="硬件水位" unit="HARDWARE" bodyClassName="py-5">
+          <div className="flex flex-wrap items-start justify-around gap-6">
+            <MetricRing
+              label="CPU"
+              value={cpu.usagePct}
+              detail={`${cpu.cores} 核 · load ${cpu.load1.toFixed(2)}`}
+              tone={cpu.usagePct > 85 ? 'warn' : 'accent'}
+            />
+            <MetricRing
+              label="内存"
+              value={memory.usedPct}
+              detail={`${formatBytes(memory.usedBytes)} / ${formatBytes(memory.totalBytes)}`}
+              tone={memory.usedPct > 85 ? 'warn' : 'accent'}
+            />
+            {primaryDisk ? (
+              <MetricRing
+                label={`磁盘 ${primaryDisk.mount}`}
+                value={primaryDisk.usedPct}
+                detail={`${formatBytes(primaryDisk.usedBytes)} / ${formatBytes(primaryDisk.totalBytes)}`}
+                tone={primaryDisk.usedPct > 90 ? 'err' : primaryDisk.usedPct > 75 ? 'warn' : 'accent'}
+              />
+            ) : null}
+          </div>
+
+          <div className="mt-6 space-y-3 border-t border-line pt-4">
+            <p className="meta flex items-center gap-1.5">
+              <Activity size={11} /> {cpu.model}
+            </p>
+            {disks.map((d) => (
+              <ReadoutBar
+                key={d.mount}
+                label={`${d.mount} 已用`}
+                value={d.usedPct}
+                right={`${d.usedPct.toFixed(1)}% · ${formatBytes(d.usedBytes)}`}
+              />
+            ))}
+          </div>
+        </Panel>
+
+        <Panel
+          index="03"
+          title="核心服务矩阵"
+          unit="SERVICES"
+          actions={
+            <span className="meta">
+              {healthy}/{services.items.length} 健康
+            </span>
+          }
+          bodyClassName="p-0"
+        >
+          <div className="max-h-[330px] overflow-y-auto">
+            <table className="w-full">
+              <thead className="sticky top-0 bg-panel">
+                <tr className="border-b border-line">
+                  <Th className="w-8" />
+                  <Th>服务</Th>
+                  <Th className="w-20">端口</Th>
+                  <Th className="w-16 text-right">单元</Th>
+                </tr>
+              </thead>
+              <tbody>
+                {services.items.map((it) => {
+                  const state = it.active && it.probeOk ? 'ok' : it.active ? 'warn' : 'fail'
+                  return (
+                    <tr key={it.id} className="border-b border-line/60 last:border-0 hover:bg-panel-2/50">
+                      <td className="py-2 pl-4">
+                        <StatusDot state={state} pulse={state === 'ok'} />
+                      </td>
+                      <td className="py-2">
+                        <p className="mono text-[12px] text-ink">{it.id}</p>
+                        <p className="text-[11px] leading-snug text-faint">{it.desc}</p>
+                      </td>
+                      <td className="py-2">
+                        <span className="mono text-[11px] text-muted">
+                          {it.ports.length ? it.ports.join(' · ') : '—'}
+                        </span>
+                      </td>
+                      <td className="py-2 pr-4 text-right">
+                        <span className="mono text-[10px] uppercase text-line-3">{it.kind}</span>
+                      </td>
+                    </tr>
+                  )
+                })}
+                {services.items.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="hatch px-4 py-8 text-center text-[12px] text-faint">
+                      服务清单为空 —— 检查 daemon 的 SERVICES_JSON_PATH
+                    </td>
+                  </tr>
+                ) : null}
+              </tbody>
+            </table>
+          </div>
+        </Panel>
+      </div>
+
+      <p className="meta flex items-center gap-1.5 text-line-3">
+        <ArrowUpRight size={11} />
+        {mode === 'live' ? '数据来自本机 daemon，每 15 秒刷新一次' : '离线预览：数字为样例值，连接 daemon 后替换为真实读数'}
+      </p>
+    </div>
+  )
+}
+
+function Stat({ k, v }: { k: string; v: string }) {
+  return (
+    <div className="min-w-0">
+      <p className="meta text-[9.5px]">{k}</p>
+      <p className="mono truncate text-[12px] text-ink" title={v}>
+        {v}
+      </p>
+    </div>
+  )
+}
+
+function Th({ children, className = '' }: { children?: React.ReactNode; className?: string }) {
+  return (
+    <th className={`meta px-0 py-1.5 text-left text-[9.5px] font-normal ${className}`}>{children}</th>
+  )
+}
