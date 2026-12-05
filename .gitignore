@@ -1,0 +1,9 @@
+node_modules/
+dist/
+target/
+.DS_Store
+*.log
+*.env
+.env*
+config/links.local.json
+daemon/ai-stationd

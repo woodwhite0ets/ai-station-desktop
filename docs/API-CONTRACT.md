@@ -1,0 +1,90 @@
+# API Contract — `ai-stationd` ⇄ `AI Station Desktop`
+
+> 前后端唯一真源。所有接口默认返回 `application/json; charset=utf-8`。
+> 除 `/api/health` 外，若服务端设置了环境变量 `AI_STATION_TOKEN`，请求头必须携带 `Authorization: Bearer <token>`。
+
+---
+
+## 1. `GET /api/health`
+轻量探活（无需鉴权）。
+```json
+{
+  "ok": true,
+  "version": "0.1.0",
+  "hostname": "workstation",
+  "uptimeSec": 208800
+}
+```
+
+## 2. `GET /api/overview`
+驾驶舱聚合数据（硬件水位 + 汇总计数）。
+```json
+{
+  "hostname": "workstation",
+  "uptimeSec": 208800,
+  "cpu": { "model": "Xeon E5-2673 v3", "cores": 24, "load1": 0.23, "usagePct": 4.2 },
+  "memory": { "totalBytes": 66571993088, "usedBytes": 11811160064, "usedPct": 17.7 },
+  "disks": [
+    { "mount": "/", "totalBytes": 126701535232, "usedBytes": 69793218560, "usedPct": 57.0 },
+    { "mount": "/data", "totalBytes": 1932735283200, "usedBytes": 73014444032, "usedPct": 4.0 }
+  ],
+  "summary": { "servicesTotal": 17, "servicesHealthy": 17, "selftestPassed": 28, "selftestTotal": 28 }
+}
+```
+
+## 3. `GET /api/services`
+读取 `SERVICES_JSON_PATH`（默认 `/opt/ai-station/services.json`）并探测实时状态。
+```json
+{
+  "items": [
+    {
+      "id": "orca-serve",
+      "kind": "user",
+      "unit": "orca-serve",
+      "active": true,
+      "probeOk": true,
+      "ports": [6768],
+      "desc": "Orca headless runtime"
+    }
+  ]
+}
+```
+
+## 4. `GET /api/wireguard`
+解析 `wg show wg0`（**严禁返回任何私钥字段**）。
+```json
+{
+  "interface": "wg0",
+  "listenPort": 51820,
+  "peers": [
+    {
+      "name": "ipad",
+      "allowedIp": "10.0.0.3/32",
+      "endpoint": "x.x.x.x:63879",
+      "latestHandshakeSec": 120,
+      "rxBytes": 102400,
+      "txBytes": 512000,
+      "online": true
+    }
+  ]
+}
+```
+
+## 5. `GET /api/selftest` & `POST /api/selftest/run`
+读取最近一次或触发重新执行 `selftest --json`。
+```json
+{
+  "ranAt": "2026-12-05T22:37:00+08:00",
+  "passed": 28,
+  "failed": 0,
+  "skipped": 0,
+  "cases": [
+    { "name": "知识库真能查到", "ok": true, "detail": "health ok + find 命中 2 条" }
+  ]
+}
+```
+
+## 6. `GET /api/links` & `PUT /api/links`
+读写用户自定义的「常用网页快捷启动台」配置（格式与 `config/links.example.json` 完全一致）。
+- `GET /api/links`：返回 `{ "groups": [...] }`，若配置不存在则返回 `config/links.example.json`。
+- `PUT /api/links`：校验 JSON 结构合法后原子写盘并返回更新后的内容。
