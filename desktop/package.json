@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview --port 4173"
+    "preview": "vite preview --port 4173",
+    "tauri": "tauri"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

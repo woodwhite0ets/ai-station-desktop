@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import { MARK_H, MARK_W, PIXEL_MARK } from './pixelMark'
+import { MARK_H, MARK_W, PIXEL_MARK } from './markBitmap'
 
 /* 侧栏 / 页头的小号像素企业标：同一份 60×42 位图，按 1:1 画进 canvas，
    再由 CSS 缩放（image-rendering: pixelated），保证任何尺寸都是硬边像素。 */

@@ -13,7 +13,7 @@
    2. 额外暴露 progress 供宿主决定何时淡出。
    ============================================================ */
 
-import { MARK_H, MARK_W, PIXEL_MARK, RAMP } from './pixelMark'
+import { MARK_H, MARK_W, PIXEL_MARK, RAMP } from './markBitmap'
 
 const LEVELS = 10
 const LUT_N = 512
