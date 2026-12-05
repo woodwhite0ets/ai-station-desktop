@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -211,7 +210,8 @@ func parseCPUInfo(content string) (string, int) {
 		switch key {
 		case "processor":
 			cores++
-		case "model name", "Model", "cpu model":
+		// x86 用 model name；ARM 常见 Processor / Hardware / model name（大小写不一）
+		case "model name", "Model", "cpu model", "Processor", "processor model", "Hardware":
 			if model == "" {
 				model = val
 			}
@@ -282,36 +282,6 @@ func parseMeminfo(content string) Memory {
 	}
 	used := total - avail
 	return Memory{TotalBytes: total, UsedBytes: used, UsedPct: round1(float64(used) / float64(total) * 100)}
-}
-
-// Disks 返回给定挂载点的水位；不存在的挂载点会被跳过。
-func Disks(mounts []string) []Disk {
-	known := mountedPaths("/proc/mounts")
-	out := make([]Disk, 0, len(mounts))
-	for _, m := range mounts {
-		m = strings.TrimSpace(m)
-		if m == "" || !known[m] {
-			continue
-		}
-		var st syscall.Statfs_t
-		if err := syscall.Statfs(m, &st); err != nil {
-			continue
-		}
-		bsize := uint64(st.Bsize)
-		total := st.Blocks * bsize
-		free := st.Bavail * bsize
-		if total == 0 || free > total {
-			continue
-		}
-		used := total - free
-		out = append(out, Disk{
-			Mount:      m,
-			TotalBytes: total,
-			UsedBytes:  used,
-			UsedPct:    round1(float64(used) / float64(total) * 100),
-		})
-	}
-	return out
 }
 
 // mountedPaths 解析 /proc/mounts，得到真实挂载点集合。

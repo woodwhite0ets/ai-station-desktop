@@ -79,6 +79,26 @@ model name	: Intel(R) Xeon(R) CPU E5-2673 v3 @ 2.40GHz
 	}
 }
 
+func TestParseCPUInfoARM(t *testing.T) {
+	// ARM 常见的两种写法：Processor / Hardware（没有 model name）
+	cases := []struct {
+		content string
+		cores   int
+	}{
+		{"processor\t: 0\nProcessor\t: ARMv8 Processor rev 1 (v8l)\nprocessor\t: 1\nProcessor\t: ARMv8 Processor rev 1 (v8l)\n", 2},
+		{"processor\t: 0\nmodel name\t: Cortex-A76\nHardware\t: BCM2711\n", 1},
+	}
+	for _, c := range cases {
+		model, cores := parseCPUInfo(c.content)
+		if model == "unknown" || model == "" {
+			t.Fatalf("ARM 型号解析失败: %q", model)
+		}
+		if cores != c.cores {
+			t.Fatalf("核数=%d，期望 %d", cores, c.cores)
+		}
+	}
+}
+
 func TestLoad1AndUptime(t *testing.T) {
 	dir := t.TempDir()
 	load := filepath.Join(dir, "loadavg")

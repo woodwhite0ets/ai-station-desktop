@@ -131,6 +131,9 @@ func (r *Reader) Get() Status {
 
 func normalizeErr(err error) string {
 	msg := err.Error()
+	if strings.Contains(msg, "executable file not found") || strings.Contains(msg, "no such file or directory") {
+		return "未安装 wg（WireGuard 工具）或不在 PATH 中"
+	}
 	if strings.Contains(msg, "Operation not permitted") || strings.Contains(msg, "permission denied") {
 		return "无权读取 wg 状态（守护进程需要 root 或 CAP_NET_ADMIN）"
 	}

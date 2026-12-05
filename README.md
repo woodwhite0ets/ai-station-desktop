@@ -65,4 +65,6 @@ location /     { proxy_pass http://127.0.0.1:4190; proxy_set_header Host $host; 
 1. [`AGENTS.md`](AGENTS.md) — 施工红线与验证要求
 2. [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — 完整架构、UI 视觉规范与 M1–M4 分步施工清单
 3. [`docs/API-CONTRACT.md`](docs/API-CONTRACT.md) — `daemon/` 与 `desktop/` 的唯一接口契约
-4. [`config/links.example.json`](config/links.example.json) — 网页快捷启动器配置样例
+4. [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) — 支持哪些平台、缺什么能力时怎么降级
+5. [`config/links.example.json`](config/links.example.json) — 网页快捷启动器初始模板
+6. [`docs/CONFIG.md`](docs/CONFIG.md) — 守护进程配置项与部署形态

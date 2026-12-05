@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -30,8 +31,10 @@ type Item struct {
 }
 
 // Response 是 GET /api/services 的响应体。
+// Error 只在「探活能力本身缺失」时出现（如没有 systemd），此时 Items 仍返回。
 type Response struct {
 	Items []Item `json:"items"`
+	Error string `json:"error,omitempty"`
 }
 
 // rawItem 是清单文件的宽松形态：ports 既可能是数字也可能是 {port,bind}。
@@ -97,6 +100,17 @@ type ExecRunner struct {
 	SystemctlPath string
 }
 
+// Available 报告探活命令是否存在：没有 systemd 的机器上要如实说明，
+// 否则所有服务都会显示 inactive，看起来像「全都挂了」。
+func (r ExecRunner) Available() bool {
+	bin := r.SystemctlPath
+	if bin == "" {
+		bin = "systemctl"
+	}
+	_, err := exec.LookPath(bin)
+	return err == nil
+}
+
 // UnitActive 返回单元是否 active；unknown 单元或命令缺失一律 false。
 func (r ExecRunner) UnitActive(kind, unit string) bool {
 	if unit == "" {
@@ -159,13 +173,17 @@ func (l *Loader) Get() Response {
 }
 
 func (l *Loader) probe() Response {
+	if strings.TrimSpace(l.Path) == "" {
+		return Response{Items: []Item{}, Error: "未配置服务清单（config.servicesPath），本机没有可展示的服务"}
+	}
 	b, err := os.ReadFile(l.Path)
 	if err != nil {
-		return Response{Items: []Item{}}
+		// 路径配了但读不到：说清是哪个文件，别让使用者去猜。
+		return Response{Items: []Item{}, Error: "服务清单读不到：" + l.Path}
 	}
 	raws, err := ParseInventory(b)
 	if err != nil {
-		return Response{Items: []Item{}}
+		return Response{Items: []Item{}, Error: err.Error()}
 	}
 	items := make([]Item, len(raws))
 	var wg sync.WaitGroup
@@ -201,7 +219,20 @@ func (l *Loader) probe() Response {
 		}(i, r)
 	}
 	wg.Wait()
-	return Response{Items: items}
+	resp := Response{Items: items}
+	if av, ok := l.Runner.(interface{ Available() bool }); ok && !av.Available() {
+		hasUnits := false
+		for _, it := range items {
+			if it.Unit != "" {
+				hasUnits = true
+				break
+			}
+		}
+		if hasUnits {
+			resp.Error = "未检测到 systemd（systemctl）：服务状态无法判定，已按 inactive 展示"
+		}
+	}
+	return resp
 }
 
 func (l *Loader) probeTimeout() time.Duration {

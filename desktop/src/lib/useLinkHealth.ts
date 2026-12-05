@@ -16,6 +16,13 @@ async function probeUrl(url: string): Promise<LinkProbe> {
   const hit = cache.get(url)
   if (hit && Date.now() - hit.at < CACHE_TTL) return hit.value
 
+  // https 页面里探测 http 目标会被浏览器当混合内容直接拦掉，
+  // 那不是「服务挂了」，所以标成未探活，别误导成红灯。
+  if (typeof window !== 'undefined' && window.location.protocol === 'https:' && url.startsWith('http://')) {
+    cache.set(url, { at: Date.now(), value: 'skip' })
+    return 'skip'
+  }
+
   const controller = new AbortController()
   const timer = window.setTimeout(() => controller.abort(), PROBE_TIMEOUT)
   let value: LinkProbe = 'fail'

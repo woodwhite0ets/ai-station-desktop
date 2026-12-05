@@ -98,6 +98,11 @@ func TestReaderGet(t *testing.T) {
 		t.Fatalf("错误提示不友好: %q", st.Error)
 	}
 
+	r.Dumper = fakeDumper{err: errors.New(`exec: "wg": executable file not found in $PATH`)}
+	if st = r.Get(); !strings.Contains(st.Error, "未安装 wg") {
+		t.Fatalf("wg 未安装提示错误: %q", st.Error)
+	}
+
 	r.Dumper = fakeDumper{err: errors.New("Unable to access interface wg0")}
 	if st = r.Get(); !strings.Contains(st.Error, "接口不存在") {
 		t.Fatalf("接口缺失提示错误: %q", st.Error)

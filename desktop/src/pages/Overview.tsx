@@ -105,6 +105,11 @@ export function OverviewPage({
           }
           bodyClassName="p-0"
         >
+          {services.error ? (
+            <p className="border-b border-warn/30 bg-warn-dim px-4 py-2 text-[11.5px] leading-relaxed text-warn">
+              {services.error}
+            </p>
+          ) : null}
           <div className="max-h-[330px] overflow-y-auto">
             <table className="w-full">
               <thead className="sticky top-0 bg-panel">
@@ -141,7 +146,7 @@ export function OverviewPage({
                 {services.items.length === 0 ? (
                   <tr>
                     <td colSpan={4} className="hatch px-4 py-8 text-center text-[12px] text-faint">
-                      服务清单为空 —— 检查 daemon 的 SERVICES_JSON_PATH
+                      服务清单为空：在 daemon 的 config.json 里设置 servicesPath
                     </td>
                   </tr>
                 ) : null}

@@ -31,7 +31,7 @@ export type ServiceItem = {
   desc: string
 }
 
-export type ServicesResponse = { items: ServiceItem[] }
+export type ServicesResponse = { items: ServiceItem[]; error?: string }
 
 export type WireguardPeer = {
   name: string
