@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { BootScreen } from './boot/BootScreen'
 import { Sidebar, type PageKey } from './components/Sidebar'
 import { useStation } from './lib/useStation'
@@ -9,6 +9,8 @@ import { ProjectsPage } from './pages/Projects'
 import { HealthPage } from './pages/Health'
 import { SettingsPage } from './pages/Settings'
 import { SetupWizard, clearSetupDone, isSetupNeeded } from './pages/Setup'
+import { TitleBar } from './components/TitleBar'
+import { isTauri, notify } from './lib/tauri'
 
 export default function App() {
   // 每次启动都放一遍开机动画；?noboot 供开发 / 截图时跳过。
@@ -21,6 +23,37 @@ export default function App() {
   const station = useStation()
   const items = useMemo(() => station.links.groups.flatMap((g) => g.items), [station.links])
   const probes = useLinkHealth(items, station.mode === 'live' && booted)
+
+  // 托盘菜单「立即自检」→ 前端接到事件后跑一次并跳到自检页
+  useEffect(() => {
+    if (!isTauri) return
+    let off: (() => void) | undefined
+    void import('@tauri-apps/api/event').then(({ listen }) =>
+      listen('run-selftest', () => {
+        setPage('health')
+        void runSelftest()
+      }).then((unlisten) => {
+        off = unlisten
+      }),
+    )
+    return () => off?.()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // 工作站从正常转为异常（或恢复）时弹一次系统通知；其余情况不打扰
+  const prevBad = useRef<boolean | null>(null)
+  useEffect(() => {
+    if (station.mode !== 'live') return
+    const downServices = station.services.items.filter((it) => it.active === false).map((it) => it.id)
+    const failed = station.selftest.failed
+    const bad = downServices.length > 0 || failed > 0
+    if (prevBad.current === false && bad) {
+      void notify('工作站异常', `${downServices.length ? `服务未运行：${downServices.slice(0, 3).join('、')}` : ''}${failed ? ` 自检失败 ${failed} 项` : ''}`.trim())
+    } else if (prevBad.current === true && !bad) {
+      void notify('工作站恢复', '服务与自检均已恢复正常')
+    }
+    prevBad.current = bad
+  }, [station.mode, station.services.items, station.selftest.failed])
 
   const runSelftest = async () => {
     setRunningSelftest(true)
@@ -45,7 +78,9 @@ export default function App() {
   }
 
   return (
-    <div className="flex h-full min-h-0">
+    <div className="flex h-full min-h-0 flex-col">
+      <TitleBar />
+      <div className="flex min-h-0 flex-1">
       <Sidebar
         page={page}
         onNavigate={setPage}
@@ -101,6 +136,7 @@ export default function App() {
           ) : null}
         </div>
       </main>
+      </div>
     </div>
   )
 }

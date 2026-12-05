@@ -1,3 +1,4 @@
+import { isTauri, nativeFetch } from '../lib/tauri'
 import type {
   Health,
   LinksFile,
@@ -66,11 +67,19 @@ export class StationClient {
     try {
       // baseUrl 留空时按同源相对路径请求：nginx 反代 /api 到 daemon 的部署形态因此不需要 CORS。
       const base = this.settings.baseUrl.trim().replace(/\/$/, '')
-      const res = await fetch(`${base}${path}`, {
-        ...init,
-        headers,
-        signal: controller.signal,
-      })
+      // Tauri 外壳里用 Rust 侧请求（http 插件）：daemon 不需要为桌面端开放任何 Origin。
+      const res = isTauri
+        ? await Promise.race([
+            nativeFetch(`${base}${path}`, { ...init, headers }),
+            new Promise<never>((_, reject) =>
+              window.setTimeout(() => reject(new Error(`请求超时（${timeoutMs}ms）`)), timeoutMs),
+            ),
+          ])
+        : await fetch(`${base}${path}`, {
+            ...init,
+            headers,
+            signal: controller.signal,
+          })
       if (!res.ok) {
         let message = `HTTP ${res.status}`
         try {

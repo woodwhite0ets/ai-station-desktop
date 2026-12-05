@@ -1,7 +1,17 @@
 import { useEffect, useState } from 'react'
+import { Plus, Trash2 } from 'lucide-react'
 import { PageHead, Panel } from '../components/Panel'
 import { StatusDot, type DotState } from '../components/StatusDot'
 import { loadSettings, saveSettings, StationClient, type Settings } from '../api/client'
+import { getAutostart, isTauri, setAutostart } from '../lib/tauri'
+import {
+  activeStationId,
+  ensureCurrentStation,
+  loadStations,
+  saveStations,
+  switchStation,
+  type Station,
+} from '../lib/stations'
 
 export function SettingsPage({
   onSaved,
@@ -13,8 +23,44 @@ export function SettingsPage({
   const [form, setForm] = useState<Settings>(loadSettings())
   const [test, setTest] = useState<{ state: DotState; message: string } | null>(null)
   const [testing, setTesting] = useState(false)
+  const [autostart, setAutostartState] = useState(false)
+  const [stations, setStations] = useState<Station[]>([])
+  const [activeId, setActiveId] = useState<string | null>(null)
+  const [newName, setNewName] = useState('')
 
-  useEffect(() => setForm(loadSettings()), [])
+  useEffect(() => {
+    setForm(loadSettings())
+    setStations(ensureCurrentStation())
+    setActiveId(activeStationId())
+    if (isTauri) void getAutostart().then(setAutostartState).catch(() => setAutostartState(false))
+  }, [])
+
+  const addStation = () => {
+    const s = loadSettings()
+    const station: Station = {
+      id: `st-${Date.now()}`,
+      name: newName.trim() || (s.baseUrl ? new URL(s.baseUrl).hostname : '新工作站'),
+      baseUrl: s.baseUrl,
+      token: s.token,
+    }
+    const next = [...loadStations(), station]
+    saveStations(next)
+    setStations(next)
+    setNewName('')
+  }
+
+  const removeStation = (id: string) => {
+    const next = loadStations().filter((st) => st.id !== id)
+    saveStations(next)
+    setStations(next)
+  }
+
+  const useStation = (station: Station) => {
+    switchStation(station)
+    setActiveId(station.id)
+    setForm(loadSettings())
+    onSaved()
+  }
 
   const save = () => {
     saveSettings({
@@ -111,7 +157,96 @@ export function SettingsPage({
           </div>
         </Panel>
 
-        <Panel index="02" title="口径说明" unit="NOTES">
+        <Panel index="02" title="桌面端（仅安装版）" unit="NATIVE">
+          <div className="space-y-3">
+            <label className="flex items-start gap-2 text-[12.5px] text-muted">
+              <input
+                type="checkbox"
+                checked={autostart}
+                disabled={!isTauri}
+                onChange={async (e) => {
+                  const next = e.target.checked
+                  try {
+                    setAutostartState(await setAutostart(next))
+                  } catch {
+                    setAutostartState(!next)
+                  }
+                }}
+                className="mt-0.5 h-3.5 w-3.5 accent-[#a9bcc3]"
+              />
+              <span>
+                开机自动启动
+                <span className="meta mt-0.5 block text-[10px]">
+                  {isTauri ? '登录后静默常驻托盘，持续探活与通知' : '浏览器预览不支持；安装版可用'}
+                </span>
+              </span>
+            </label>
+            <p className="meta border-t border-line pt-3 leading-relaxed">
+              关闭窗口 = 收进托盘（进程继续探活）；托盘右键可「打开主窗口 / 立即自检 / 退出」。
+            </p>
+          </div>
+        </Panel>
+
+        <Panel index="03" title="多工作站" unit="STATIONS" bodyClassName="py-3">
+          <ul className="space-y-1.5">
+            {stations.map((st) => {
+              const act = st.id === activeId
+              return (
+                <li
+                  key={st.id}
+                  className={`flex items-center gap-2 border px-2.5 py-2 ${
+                    act ? 'border-ok-line bg-ok-dim/40' : 'border-line'
+                  }`}
+                >
+                  <StatusDot state={act ? 'ok' : 'skip'} pulse={act} />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-[12.5px] text-ink">{st.name}</p>
+                    <p className="mono truncate text-[10px] text-faint">{st.baseUrl || '同源 /api'}</p>
+                  </div>
+                  {act ? (
+                    <span className="mono text-[10px] text-ok">当前</span>
+                  ) : (
+                    <button
+                      className="cut border border-line-2 px-2 py-0.5 text-[11px] text-muted hover:border-line-3 hover:text-ink"
+                      onClick={() => useStation(st)}
+                    >
+                      切换
+                    </button>
+                  )}
+                  <button
+                    className="text-faint hover:text-err disabled:opacity-30"
+                    title={act ? '当前工作站不可删除' : '删除'}
+                    disabled={act}
+                    onClick={() => removeStation(st.id)}
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </li>
+              )
+            })}
+            {stations.length === 0 ? (
+              <li className="hatch px-2.5 py-6 text-center text-[12px] text-faint">
+                还没有保存过工作站
+              </li>
+            ) : null}
+          </ul>
+          <div className="mt-3 flex items-center gap-2 border-t border-line pt-3">
+            <input
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              placeholder="给当前地址起个名字（如 家里服务器）"
+              className="min-w-0 flex-1 border border-line bg-ground px-2 py-1.5 text-[12px] text-ink outline-none focus:border-line-3"
+            />
+            <button
+              className="cut flex items-center gap-1 border border-line-2 px-2.5 py-1 text-[12px] text-muted hover:border-line-3 hover:text-ink"
+              onClick={addStation}
+            >
+              <Plus size={11} /> 存为工作站
+            </button>
+          </div>
+        </Panel>
+
+        <Panel index="04" title="口径说明" unit="NOTES">
           <ul className="space-y-3">
             {[
               ['鉴权', 'daemon 设了 AI_STATION_TOKEN 时，除 /api/health 外都要 Bearer 令牌；没设令牌时只允许本机回环访问。'],

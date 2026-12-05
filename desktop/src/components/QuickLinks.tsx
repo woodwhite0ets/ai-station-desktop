@@ -4,6 +4,7 @@ import {
   Monitor, Network, Plus, Server, Shield, Terminal, Check, Pencil, Trash2,
 } from 'lucide-react'
 import type { LinksFile, LinkItem, ServiceItem } from '../api/types'
+import { openExternalUrl } from '../lib/tauri'
 import { LinkEditor, type Draft } from './LinkEditor'
 import { StatusDot, type DotState } from './StatusDot'
 import type { LinkProbe } from '../lib/useLinkHealth'
@@ -28,13 +29,8 @@ const ICON_MAP: Record<string, typeof Terminal> = {
 const PROBE_TO_DOT: Record<LinkProbe, DotState> = { ok: 'ok', fail: 'fail', skip: 'skip' }
 
 export function openExternal(url: string) {
-  // Tauri 2 外壳里走原生 opener；纯 Web 预览走新标签页。
-  const tauri = (window as unknown as { __TAURI__?: { opener?: { openUrl?: (u: string) => Promise<void> } } }).__TAURI__
-  if (tauri?.opener?.openUrl) {
-    void tauri.opener.openUrl(url)
-    return
-  }
-  window.open(url, '_blank', 'noopener,noreferrer')
+  // Tauri 2 外壳走原生 opener；纯 Web 预览回退新标签页（见 lib/tauri.ts）。
+  void openExternalUrl(url)
 }
 
 // 从服务清单里挑一个像样的图标；挑不到就用通用链接图标。

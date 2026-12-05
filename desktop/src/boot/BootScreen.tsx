@@ -10,8 +10,11 @@ import { createRasterScene } from './raster'
    点击 / 任意键 / Esc 可跳过；prefers-reduced-motion 只画终态静帧。
    ============================================================ */
 
-const HOLD_MS = 2300
-const FADE_MS = 420
+// 开屏节奏：0.9s 噪声扫描把标识解析出来 → 再停 0.7s → 0.32s 淡出进应用。
+// 全程不需要任何操作；点击/任意键只是「提前结束」的快捷方式。
+const ENTER_MS = 1650
+const FADE_MS = 320
+const WATCHDOG_MS = 4000
 
 export function BootScreen({ onDone }: { onDone: () => void }) {
   const [leaving, setLeaving] = useState(false)
@@ -34,8 +37,10 @@ export function BootScreen({ onDone }: { onDone: () => void }) {
       window.setTimeout(onDone, reduced ? 0 : FADE_MS)
     }
 
-    const tick = window.setInterval(() => setProgress(scene.revealProgress()), 80)
-    const hold = window.setTimeout(finish, reduced ? 700 : HOLD_MS)
+    const tick = window.setInterval(() => setProgress(scene.revealProgress()), 70)
+    const hold = window.setTimeout(finish, reduced ? 600 : ENTER_MS)
+    // 看门狗：任何异常（画布拿不到、rAF 被打断）都不能把人卡在开屏里
+    const watchdog = window.setTimeout(finish, WATCHDOG_MS)
     const onResize = () => scene.resize()
     const onSkip = () => {
       scene.drawStill()
@@ -51,6 +56,7 @@ export function BootScreen({ onDone }: { onDone: () => void }) {
       scene.stop()
       window.clearInterval(tick)
       window.clearTimeout(hold)
+      window.clearTimeout(watchdog)
       window.removeEventListener('resize', onResize)
       window.removeEventListener('keydown', onSkip)
       window.removeEventListener('pointerdown', onSkip)
@@ -85,9 +91,7 @@ export function BootScreen({ onDone }: { onDone: () => void }) {
         </div>
       </div>
 
-      <p className="mono absolute inset-x-0 bottom-6 text-center text-[10px] tracking-[0.18em] text-line-3">
-        点击或按任意键跳过
-      </p>
+
     </div>
   )
 }
