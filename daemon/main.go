@@ -167,7 +167,7 @@ func newServer(cfg settings.Config) *server {
 		},
 		wg:       &wireguard.Reader{Iface: cfg.WGInterface, Dumper: wireguard.ExecDumper{}, Names: cfg.WGPeerNames},
 		selfTest: &selftest.Runner{Bin: cfg.SelftestBin, Args: cfg.SelftestArgs, Timeout: cfg.SelftestTimeoutDuration()},
-		links:    &links.Store{Path: cfg.LinksPath, Example: settings.ExampleLinks()},
+		links:    &links.Store{Path: cfg.LinksPath},
 	}
 }
 

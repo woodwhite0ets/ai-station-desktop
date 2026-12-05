@@ -35,27 +35,23 @@ type File struct {
 	Groups []Group `json:"groups"`
 }
 
-// Store 绑定用户配置路径与内置回退样例。
+// Store 绑定用户配置路径。
+//
+// 刻意不提供「样例当默认」：给使用者塞几个假域名，只会点开一片错误页。
+// 配置不存在时返回空分组，由界面引导用户用本机服务或局域网地址生成入口。
 type Store struct {
 	// Path 用户配置：默认 ~/.config/ai-station/links.json（由 ai-stationd --init 生成）。
 	Path string
-	// Example 内置样例（编译进二进制），用户配置不存在时回退使用。
-	Example []byte
 }
 
-// Get 读取用户配置；不存在时回退内置样例；都没有则返回空分组（不报错）。
+// Get 读取用户配置；不存在时返回空分组（不报错，由界面引导创建）。
 func (s *Store) Get() (File, error) {
-	if f, err := readFile(s.Path); err == nil {
-		return f, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
+	f, err := readFile(s.Path)
+	if err != nil {
+		// 文件缺失或损坏都降级成空配置：读不到就如实说没有，不伪造内容。
 		return File{Groups: []Group{}}, nil
 	}
-	if len(s.Example) > 0 {
-		if f, err := parse(s.Example); err == nil {
-			return f, nil
-		}
-	}
-	return File{Groups: []Group{}}, nil
+	return f, nil
 }
 
 func readFile(path string) (File, error) {

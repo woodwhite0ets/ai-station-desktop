@@ -118,6 +118,25 @@ func Load(path string) (Config, error) {
 		return cfg, fmt.Errorf("读取配置文件失败: %w", err)
 	}
 
+	// 配置文件里写空值表示「用默认」，不能把默认值清掉
+	// （曾经的空路径事故：linksPath 写成 "" 直接让快捷链接恒为空）。
+	def := Defaults()
+	if strings.TrimSpace(cfg.LinksPath) == "" {
+		cfg.LinksPath = def.LinksPath
+	}
+	if strings.TrimSpace(cfg.WGInterface) == "" {
+		cfg.WGInterface = def.WGInterface
+	}
+	if len(cfg.DiskMounts) == 0 {
+		cfg.DiskMounts = def.DiskMounts
+	}
+	if len(cfg.SelftestArgs) == 0 {
+		cfg.SelftestArgs = def.SelftestArgs
+	}
+	if cfg.WGPeerNames == nil {
+		cfg.WGPeerNames = map[string]string{}
+	}
+
 	applyEnv(&cfg)
 	return cfg, cfg.Validate()
 }

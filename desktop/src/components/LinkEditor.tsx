@@ -86,7 +86,7 @@ export function LinkEditor({
               className="mono w-full border border-line bg-ground px-2.5 py-1.5 text-[12.5px] text-ink outline-none focus:border-line-3"
               value={form.url}
               onChange={(e) => set('url', e.target.value)}
-              placeholder="https://host/path"
+              placeholder="http://10.0.0.10:8080 或 https://你的域名"
               spellCheck={false}
             />
           </Field>

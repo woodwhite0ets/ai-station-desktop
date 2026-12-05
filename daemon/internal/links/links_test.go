@@ -23,17 +23,18 @@ const exampleJSON = `{
 func newStore(t *testing.T) *Store {
 	t.Helper()
 	dir := t.TempDir()
-	return &Store{Path: filepath.Join(dir, "links.local.json"), Example: []byte(exampleJSON)}
+	_ = exampleJSON
+	return &Store{Path: filepath.Join(dir, "links.local.json")}
 }
 
-func TestGetFallsBackToExample(t *testing.T) {
+func TestGetMissingFileReturnsEmpty(t *testing.T) {
 	s := newStore(t)
 	f, err := s.Get()
 	if err != nil {
 		t.Fatalf("读取失败: %v", err)
 	}
-	if len(f.Groups) != 1 || f.Groups[0].Items[0].ID != "orca" {
-		t.Fatalf("未回退到示例: %+v", f)
+	if f.Groups == nil || len(f.Groups) != 0 {
+		t.Fatalf("缺文件应返回空 groups 数组: %+v", f)
 	}
 	if _, err := os.Stat(s.Path); err == nil {
 		t.Fatal("GET 不应创建用户配置文件")

@@ -94,6 +94,32 @@ func TestLoadFileThenEnvOverrides(t *testing.T) {
 	}
 }
 
+func TestEmptyValuesFallBackToDefaults(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	body := `{"addr":"127.0.0.1:7780","linksPath":"","wgInterface":"","diskMounts":[],"selftestArgs":[]}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("加载失败: %v", err)
+	}
+	def := Defaults()
+	if cfg.LinksPath != def.LinksPath {
+		t.Fatalf("空 linksPath 应回落到默认，得到 %q", cfg.LinksPath)
+	}
+	if cfg.WGInterface != "wg0" {
+		t.Fatalf("空 wgInterface 应回落 wg0，得到 %q", cfg.WGInterface)
+	}
+	if len(cfg.DiskMounts) != 1 || cfg.DiskMounts[0] != "/" {
+		t.Fatalf("空 diskMounts 应回落 [/]，得到 %v", cfg.DiskMounts)
+	}
+	if len(cfg.SelftestArgs) != 1 || cfg.SelftestArgs[0] != "--json" {
+		t.Fatalf("空 selftestArgs 应回落 --json，得到 %v", cfg.SelftestArgs)
+	}
+}
+
 func TestLoadRejectsBadInput(t *testing.T) {
 	dir := t.TempDir()
 	bad := filepath.Join(dir, "bad.json")
@@ -195,8 +221,12 @@ func TestEmbeddedExamplesAreValid(t *testing.T) {
 	if err := json.Unmarshal(ExampleLinks(), &linksFile); err != nil {
 		t.Fatalf("内置链接样例不是合法 JSON: %v", err)
 	}
-	if len(linksFile.Groups) == 0 || len(linksFile.Groups[0].Items) == 0 {
-		t.Fatal("内置链接样例不应为空")
+	// 初始模板刻意是「空分组 + 没有条目」：不发假域名，入口由界面用本机服务生成。
+	if len(linksFile.Groups) == 0 {
+		t.Fatal("初始模板至少要有一个可写入的分组")
+	}
+	if len(linksFile.Groups[0].Items) != 0 {
+		t.Fatalf("初始模板不应带任何预置链接（否则会点开假域名）: %+v", linksFile.Groups[0].Items)
 	}
 	// 样例里不允许出现 IP 字面量（域名占位一律用 example.com）
 	for _, g := range linksFile.Groups {

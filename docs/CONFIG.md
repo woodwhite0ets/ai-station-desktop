@@ -65,6 +65,16 @@ location /     { proxy_pass http://127.0.0.1:4190; proxy_set_header Host $host; 
 
 见 `packaging/ai-stationd.service`：`User=` 改成实际用户；读 `wg` 状态需要 root 或 `CAP_NET_ADMIN`。
 
+## 5.1 没有域名怎么办
+
+不需要域名。快捷链接的地址就是普通 URL，直接用 `http://<局域网IP>:<端口>`：
+
+- 初始模板 `config/links.example.json` 是**空分组**，不预置任何链接——预置假域名只会点开一片错误页
+- 界面里点「从本机服务生成入口」，会用服务清单里带端口的服务生成 `http://<主机>:<端口>`
+  （443/80 自动省略端口号），再逐个改成真实路径即可
+- 只监听 `127.0.0.1` 的服务，别的设备访问不到：要么让它绑 `0.0.0.0`（并放行防火墙），
+  要么由本机反代成子路径/子域，要么走 SSH 隧道
+
 ## 6. 常见问题
 
 | 现象 | 原因 / 处理 |
@@ -73,4 +83,5 @@ location /     { proxy_pass http://127.0.0.1:4190; proxy_set_header Host $host; 
 | `/api/selftest` 返回「未配置自检命令」 | `selftestBin` 为空，或服务里 PATH 找不到它（用绝对路径） |
 | `/api/wireguard` 带 `error` | 非 root 读不到 wg 状态；给 `CAP_NET_ADMIN` 或用 root 跑 |
 | 界面显示 MOCK | 前端没连上 daemon：同源部署检查反代，直连检查地址与 Token |
+| 点了卡片打开是错误页 | 链接地址不可达：确认服务的监听地址（回环 vs 0.0.0.0）与端口，或改成反代后的地址 |
 | 改了 `config/*.example.json` 后二进制模板没变 | 跑 `just sync-assets`（内嵌样例由 `just check` 校验一致性） |

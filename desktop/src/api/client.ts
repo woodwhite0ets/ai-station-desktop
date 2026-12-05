@@ -122,3 +122,20 @@ export class StationClient {
     })
   }
 }
+
+/* 工作站主机名：用于「从本机服务生成 http://主机:端口」这类入口。
+   优先取配置里的地址（Tauri/跨机），否则取当前页面主机（同源反代部署）。 */
+export function stationHost(): string {
+  const { baseUrl } = loadSettings()
+  if (baseUrl) {
+    try {
+      return new URL(baseUrl).hostname
+    } catch {
+      /* 非法地址回落到页面主机 */
+    }
+  }
+  if (typeof window !== 'undefined' && window.location.hostname) {
+    return window.location.hostname
+  }
+  return 'localhost'
+}

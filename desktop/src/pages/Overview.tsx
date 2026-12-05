@@ -6,6 +6,7 @@ import { PageHead, Panel } from '../components/Panel'
 import { QuickLinks } from '../components/QuickLinks'
 import { StatusDot } from '../components/StatusDot'
 import { formatBytes, formatUptime } from '../lib/format'
+import { stationHost } from '../api/client'
 
 export function OverviewPage({
   overview,
@@ -43,7 +44,15 @@ export function OverviewPage({
         }
       />
 
-      <QuickLinks links={links} mode={mode} probes={probes} canOpen onSave={onSaveLinks} />
+      <QuickLinks
+        links={links}
+        mode={mode}
+        probes={probes}
+        canOpen
+        onSave={onSaveLinks}
+        services={services.items}
+        stationHost={stationHost()}
+      />
 
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1.15fr_1fr]">
         <Panel index="02" title="硬件水位" unit="HARDWARE" bodyClassName="py-5">

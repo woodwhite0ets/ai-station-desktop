@@ -3,7 +3,7 @@ import {
   Activity, Book, Box, ChartLine, Cpu, Database, GitBranch, Globe, Link2,
   Monitor, Network, Plus, Server, Shield, Terminal, Check, Pencil, Trash2,
 } from 'lucide-react'
-import type { LinksFile, LinkItem } from '../api/types'
+import type { LinksFile, LinkItem, ServiceItem } from '../api/types'
 import { LinkEditor, type Draft } from './LinkEditor'
 import { StatusDot, type DotState } from './StatusDot'
 import type { LinkProbe } from '../lib/useLinkHealth'
@@ -37,19 +37,80 @@ export function openExternal(url: string) {
   window.open(url, '_blank', 'noopener,noreferrer')
 }
 
+// 从服务清单里挑一个像样的图标；挑不到就用通用链接图标。
+function guessIcon(svc: ServiceItem): string {
+  const key = `${svc.id} ${svc.desc}`.toLowerCase()
+  if (/monitor|hwmon|温度|硬件/.test(key)) return 'monitor'
+  if (/gateway|model|模型|网关/.test(key)) return 'cpu'
+  if (/workbench|agent|terminal|工作台/.test(key)) return 'terminal'
+  if (/db|database|数据库|postgres|redis/.test(key)) return 'database'
+  if (/proxy|nginx|caddy|反代/.test(key)) return 'network'
+  if (/backup|备份/.test(key)) return 'box'
+  return 'link'
+}
+
 export function QuickLinks({
   links,
   mode,
   probes,
   canOpen,
   onSave,
+  services,
+  stationHost,
 }: {
   links: LinksFile
   mode: 'live' | 'mock'
   probes: Record<string, LinkProbe>
   canOpen: boolean
   onSave: (next: LinksFile) => void
+  services: ServiceItem[]
+  stationHost: string
 }) {
+  const [hint, setHint] = useState<string | null>(null)
+  const emptyGroup = (): LinksFile => ({
+    groups: [{ id: 'local', title: '本机入口', items: [] }],
+  })
+
+  // 没有域名也能量产入口：服务清单里每个有端口的服务 → http://<主机>:<端口>
+  const generateFromServices = () => {
+    const base = links.groups.length > 0 ? links : emptyGroup()
+    const existing = new Set(base.groups.flatMap((g) => g.items.map((it) => it.url)))
+    const host = stationHost || 'localhost'
+    const proposals: LinkItem[] = []
+    for (const svc of services) {
+      for (const port of svc.ports) {
+        // 443/80 走标准端口，别生成 http://host:443 这种看着就不对的地址
+        const url =
+          port === 443 ? `https://${host}` : port === 80 ? `http://${host}` : `http://${host}:${port}`
+        if (existing.has(url)) continue
+        proposals.push({
+          id: `${svc.id}-${port}`,
+          name: svc.id,
+          url,
+          icon: guessIcon(svc),
+          desc: `${svc.desc || svc.unit || '本机服务'} · 端口 ${port}`,
+        })
+      }
+    }
+    if (proposals.length === 0) {
+      setHint('服务清单里还没有带端口的服务，先手动添加一个。')
+      return
+    }
+    setHint(
+      `已生成 ${proposals.length} 个入口；只监听 127.0.0.1 的服务需要反代或隧道才能从别的设备访问，建好后可逐个改。`,
+    )
+    commit({
+      groups: base.groups.map((g, i) =>
+        i === 0 ? { ...g, items: [...g.items, ...proposals] } : g,
+      ),
+    })
+  }
+
+  const addManually = () => {
+    const base = links.groups.length > 0 ? links : emptyGroup()
+    if (base !== links) onSave(base)
+    setDraft({ id: '', groupId: base.groups[0].id, name: '', url: '', icon: 'link' })
+  }
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState<Draft | null>(null)
   const dragRef = useRef<{ groupId: string; index: number } | null>(null)
@@ -174,9 +235,8 @@ export function QuickLinks({
           </button>
           <button
             className="cut flex items-center gap-1.5 border border-line-2 px-2.5 py-1 text-[12px] text-muted hover:border-line-3 hover:text-ink disabled:opacity-40"
-            disabled={links.groups.length === 0}
-            title={links.groups.length === 0 ? 'daemon 返回的配置里没有分组' : '添加链接'}
-            onClick={() => setDraft({ id: '', groupId: links.groups[0]?.id ?? '', name: '', url: '', icon: 'link' })}
+            title="添加链接"
+            onClick={addManually}
           >
             <Plus size={12} /> 添加
           </button>
@@ -185,13 +245,27 @@ export function QuickLinks({
 
       <div className="space-y-5 px-4 py-4">
         {links.groups.length === 0 ? (
-          <p className="hatch border border-dashed border-line-2 px-4 py-8 text-center text-[12px] leading-relaxed text-faint">
-            daemon 返回的配置里没有分组。
-            <br />
-            <span className="mono text-[10.5px] text-line-3">
-              检查 daemon 启动日志里的「链接 / 样例」两个路径是否指到了 config/links.example.json
-            </span>
-          </p>
+          <div className="hatch border border-dashed border-line-2 px-4 py-9 text-center">
+            <p className="font-serif text-[13.5px] font-light text-ink">还没有网页入口</p>
+            <p className="meta mt-2 leading-relaxed">
+              没有域名也能用：服务清单里带端口的服务可以一键生成 <span className="text-accent">http://主机:端口</span> 形式的入口
+            </p>
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+              <button
+                className="cut bg-accent px-3 py-1.5 text-[12px] text-ground hover:bg-white"
+                onClick={generateFromServices}
+              >
+                从本机服务生成入口
+              </button>
+              <button
+                className="cut border border-line-2 px-3 py-1.5 text-[12px] text-muted hover:border-line-3 hover:text-ink"
+                onClick={addManually}
+              >
+                手动添加
+              </button>
+            </div>
+            {hint ? <p className="mono mt-3 text-[10.5px] text-warn">{hint}</p> : null}
+          </div>
         ) : null}
         {links.groups.map((group) => (
           <div key={group.id}>
@@ -200,6 +274,25 @@ export function QuickLinks({
               <span className="h-px flex-1 bg-line" />
               <span className="meta text-line-3">{String(group.items.length).padStart(2, '0')}</span>
             </div>
+
+            {group.items.length === 0 && !editing ? (
+              <div className="mb-2 flex flex-wrap items-center gap-2 border border-dashed border-line-2 px-3 py-2.5">
+                <span className="meta">这个分组还是空的</span>
+                <button
+                  className="cut border border-line-2 px-2 py-0.5 text-[11.5px] text-muted hover:border-line-3 hover:text-ink"
+                  onClick={generateFromServices}
+                >
+                  从本机服务生成
+                </button>
+                <button
+                  className="cut border border-line-2 px-2 py-0.5 text-[11.5px] text-muted hover:border-line-3 hover:text-ink"
+                  onClick={addManually}
+                >
+                  手动添加
+                </button>
+                {hint ? <span className="mono text-[10.5px] text-warn">{hint}</span> : null}
+              </div>
+            ) : null}
 
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
               {group.items.map((item, index) => {

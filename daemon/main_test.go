@@ -49,7 +49,7 @@ func newTestServer(t *testing.T, cfg settings.Config) *server {
 	s.selfTest = &selftest.Runner{Bin: "selftest", Timeout: 5 * time.Second, Exec: func(ctx context.Context, bin string, args []string) ([]byte, error) {
 		return []byte(selftestJSON), nil
 	}}
-	s.links = &links.Store{Path: cfg.LinksPath, Example: settings.ExampleLinks()}
+	s.links = &links.Store{Path: cfg.LinksPath}
 	return s
 }
 
@@ -238,10 +238,10 @@ func TestLinksHTTPRoundTrip(t *testing.T) {
 	s := newTestServer(t, cfg)
 	h := s.routes()
 
-	// 用户配置不存在时回退内置样例（编译进二进制，产品安装后开箱可见）。
+	// 用户配置不存在时返回空分组：不塞假域名，由界面引导创建。
 	w := do(t, h, "GET", "/api/links", "127.0.0.1:1", nil, "")
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"groups"`) {
-		t.Fatalf("GET 回退样例异常: %d %s", w.Code, w.Body.String())
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"groups":[]`) {
+		t.Fatalf("GET 空配置异常: %d %s", w.Code, w.Body.String())
 	}
 
 	body := `{"groups":[{"id":"workstation","title":"工作站核心","items":[{"id":"orca","name":"Orca","url":"https://orca.example.com","icon":"terminal","desc":"编排","shortcut":"Ctrl+1"}]}]}`

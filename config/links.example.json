@@ -1,65 +1,10 @@
 {
+  "_comment": "快捷链接初始模板：初始为空分组，不给任何假域名。没有域名也可以填 http://<局域网IP>:<端口>。完整条目结构见 docs/CONFIG.md。",
   "groups": [
     {
-      "id": "workstation",
-      "title": "工作站核心",
-      "items": [
-        {
-          "id": "orca",
-          "name": "Orca 工作台",
-          "url": "https://orca.home.example.com",
-          "icon": "terminal",
-          "desc": "多 Agent 编排与项目管理",
-          "healthUrl": "https://orca.home.example.com/web-index.html",
-          "shortcut": "Ctrl+1"
-        },
-        {
-          "id": "magpie",
-          "name": "Magpie 网关",
-          "url": "https://magpie.home.example.com",
-          "icon": "cpu",
-          "desc": "模型路由、配额与费用面板",
-          "healthUrl": "https://magpie.home.example.com/",
-          "shortcut": "Ctrl+2"
-        },
-        {
-          "id": "hwmon",
-          "name": "硬件监控",
-          "url": "https://hwmon.home.example.com",
-          "icon": "activity",
-          "desc": "CPU / 内存 / GPU 温度与负载",
-          "healthUrl": "https://hwmon.home.example.com/",
-          "shortcut": "Ctrl+3"
-        },
-        {
-          "id": "preview",
-          "name": "开发预览",
-          "url": "https://preview.home.example.com",
-          "icon": "globe",
-          "desc": "当前项目按需前端预览",
-          "shortcut": "Ctrl+4"
-        }
-      ]
-    },
-    {
-      "id": "external",
-      "title": "常用外部站点",
-      "items": [
-        {
-          "id": "github",
-          "name": "GitHub",
-          "url": "https://github.com",
-          "icon": "git-branch",
-          "desc": "代码仓库与 Actions"
-        },
-        {
-          "id": "dns",
-          "name": "云 DNS 控制台",
-          "url": "https://console.cloud.tencent.com/cns",
-          "icon": "shield",
-          "desc": "域名解析管理"
-        }
-      ]
+      "id": "local",
+      "title": "本机入口",
+      "items": []
     }
   ]
 }
