@@ -3,7 +3,13 @@ import { PageHead, Panel } from '../components/Panel'
 import { StatusDot, type DotState } from '../components/StatusDot'
 import { loadSettings, saveSettings, StationClient, type Settings } from '../api/client'
 
-export function SettingsPage({ onSaved }: { onSaved: () => void }) {
+export function SettingsPage({
+  onSaved,
+  onRerunSetup,
+}: {
+  onSaved: () => void
+  onRerunSetup: () => void
+}) {
   const [form, setForm] = useState<Settings>(loadSettings())
   const [test, setTest] = useState<{ state: DotState; message: string } | null>(null)
   const [testing, setTesting] = useState(false)
@@ -78,6 +84,13 @@ export function SettingsPage({ onSaved }: { onSaved: () => void }) {
                 onClick={save}
               >
                 保存并重连
+              </button>
+              <button
+                className="cut border border-line-2 px-3.5 py-1.5 text-[12.5px] text-muted hover:border-line-3 hover:text-ink"
+                onClick={onRerunSetup}
+                title="重新走一遍连接 → 生成入口 → 完成的流程"
+              >
+                重新运行向导
               </button>
               <button
                 className="cut border border-line-2 px-3.5 py-1.5 text-[12.5px] text-muted hover:border-line-3 hover:text-ink disabled:opacity-50"

@@ -30,6 +30,10 @@ curl -s 127.0.0.1:7777/api/health
 
 ### 2. 前端（浏览器先跑通，M2）
 
+首次打开会走**三步向导**：连接工作站（同源 / 自填地址 + Token，一点即测）→ 从服务清单勾选生成入口（默认不勾，追加不覆盖）→ 完成。跳过也行，界面先以离线样例预览。
+
+
+
 ```bash
 cd desktop && npm install
 npm run dev        # http://127.0.0.1:4190，/api 由 vite 代理到 daemon
@@ -47,7 +51,7 @@ location /api/ { proxy_pass http://127.0.0.1:7777; proxy_set_header Host $host; 
 location /     { proxy_pass http://127.0.0.1:4190; proxy_set_header Host $host; }   # 前端静态站
 ```
 
-本机开发时 `/api` 由 vite 代理（目标可用 `AI_STATION_API` 覆盖）；Tauri 外壳或跨机直连时在设置页填完整地址。
+本机开发时 `/api` 由 vite 代理（目标可用 `AI_STATION_API` 覆盖）；Tauri 外壳或跨机直连时在向导/设置页填完整地址。地址、令牌、入口都从这里统一配置，改完随时可在「设置 → 重新运行向导」重来。
 
 ### 4. 界面
 

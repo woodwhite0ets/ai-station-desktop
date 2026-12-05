@@ -8,10 +8,13 @@ import { NetworkPage } from './pages/Network'
 import { ProjectsPage } from './pages/Projects'
 import { HealthPage } from './pages/Health'
 import { SettingsPage } from './pages/Settings'
+import { SetupWizard, clearSetupDone, isSetupNeeded } from './pages/Setup'
 
 export default function App() {
   // 每次启动都放一遍开机动画；?noboot 供开发 / 截图时跳过。
   const [booted, setBooted] = useState(() => new URLSearchParams(location.search).has('noboot'))
+  // 首次进入先走配置向导：别人拿到应用，三步就能连上，而不是先看到一屏 MOCK
+  const [setupDone, setSetupDone] = useState(() => !isSetupNeeded())
   const [page, setPage] = useState<PageKey>('overview')
   const [runningSelftest, setRunningSelftest] = useState(false)
 
@@ -29,6 +32,17 @@ export default function App() {
   }
 
   if (!booted) return <BootScreen onDone={() => setBooted(true)} />
+
+  if (!setupDone) {
+    return (
+      <SetupWizard
+        onFinish={() => {
+          setSetupDone(true)
+          void station.refresh()
+        }}
+      />
+    )
+  }
 
   return (
     <div className="flex h-full min-h-0">
@@ -76,7 +90,15 @@ export default function App() {
           {page === 'health' ? (
             <HealthPage selftest={station.selftest} onRun={() => void runSelftest()} running={runningSelftest} />
           ) : null}
-          {page === 'settings' ? <SettingsPage onSaved={() => void station.refresh()} /> : null}
+          {page === 'settings' ? (
+            <SettingsPage
+              onSaved={() => void station.refresh()}
+              onRerunSetup={() => {
+                clearSetupDone()
+                setSetupDone(false)
+              }}
+            />
+          ) : null}
         </div>
       </main>
     </div>
