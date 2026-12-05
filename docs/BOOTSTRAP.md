@@ -1,0 +1,60 @@
+# 新机器 5 分钟变成一台 AI 工作站
+
+> 目标：一台刚装好的 Linux（x86_64 / arm64），从「什么都没有」到「桌面端能连上、能看到服务、能跑自检」。
+
+## 一条命令
+
+在**那台 Linux** 上（先把仓库拷过去，或只拷 `scripts/` 与 `dist-bin/`）：
+
+```bash
+sudo bash scripts/bootstrap.sh \
+  --addr 0.0.0.0:7777 \
+  --token "$(head -c16 /dev/urandom | base64)"
+```
+
+脚本做的事（幂等，重复执行安全）：
+
+| 步骤 | 内容 | 失败时 |
+|---|---|---|
+| 1 环境检查 | 架构、用户、监听地址、令牌、systemd 是否可用 | 缺 root 会直接告诉你用 sudo |
+| 2 装二进制 | 复制到 `/usr/local/bin/ai-stationd`（本地 `dist-bin/` 优先，其次 `AI_STATION_BINARY_URL`） | 没有二进制会提示先 `just release-daemon` |
+| 3 生成配置 | `~/.config/ai-station/{config.json,links.json}`，权限 0600，**已存在不覆盖** | 无 python3 时按同一 schema 直接写 |
+| 4 注册服务 | `/etc/systemd/system/ai-stationd.service` + `enable --now` | `--no-service` 或无 systemd 时只打印手动启动命令 |
+| 5 探活 | `curl` 或 `wget` 请求 `/api/health` | 两种工具都没有时提示用浏览器确认 |
+
+常用开关：`--dry-run`（只打印）、`--no-service`（容器/无 systemd）、`--user`、`--addr`、`--token`。
+
+## 装完之后
+
+1. **桌面端填地址**：`http://<那台机器IP>:7777`（需要 `--addr 0.0.0.0:7777` 且防火墙放行），或反代后的 https 域名（推荐，同源 `/api`，不需要 CORS）。
+2. **不填任何清单也能用**：daemon 会自动发现 systemd / docker 服务，并跑内置四项自检（磁盘 / 内存 / SSH / 容器运行时）。
+3. 想让结果更贴合自己的机器：编辑 `config.json` 的 `servicesPath`（服务清单）和 `selftestBin`（外部自检命令）。
+
+## 可选进阶（不属于本仓库的自动化范围）
+
+| 能力 | 做法 | 现状 |
+|---|---|---|
+| 私有网络回连 | WireGuard 单 UDP 端口 + 设备二维码 | 模板脚本在 ai-station 仓库的 `scripts/setup-wireguard.sh` |
+| 可信 HTTPS | DNS-01 泛域名证书 + 反向代理 | 用你现有 nginx + acme.sh / Caddy；本仓库只要求反代 `/api` |
+| 模型网关 / 知识库 | 单独部署的模块 | daemon 只**探活**，不负责部署 |
+| 加密备份 | restic + 异地副本 + 恢复演练 | 模板脚本在 `scripts/restic-offsite` |
+| 项目基线 | `AGENTS.md` + `justfile` + 独立 worktree | 模板在 `templates/` |
+
+## 验证清单（30 秒）
+
+```bash
+curl -s 127.0.0.1:7777/api/health            # {"ok":true,...}
+curl -s 127.0.0.1:7777/api/services | head   # 有清单用清单，没有自动发现
+curl -s 127.0.0.1:7777/api/selftest | head   # 外部命令优先，否则内置四项
+systemctl status ai-stationd --no-pager      # 服务在跑
+```
+
+## 常见情况
+
+| 现象 | 原因 / 处理 |
+|---|---|
+| 探活失败但服务在跑 | `--addr` 写成 `0.0.0.0` 时探活会自动改探 127.0.0.1；端口冲突改 `--addr` |
+| 桌面端连不上 | 地址是否带端口、防火墙是否放行、daemon 是否绑了 `0.0.0.0` |
+| 界面全是「未运行」 | 本机没有 systemd：`/api/services` 会返回 `available:false` 说明 |
+| 重启按钮是灰的 | SSH / WireGuard / 网络栈在黑名单里，需到本机终端处理 |
+| 装了但开机不自启 | 无 systemd 的系统需要自己写 init 脚本，或改用 `--no-service` + 手动守护 |

@@ -9,7 +9,16 @@ Windows 11 原生 AI 工作站控制中心（**Tauri 2 + React + Tailwind + Linu
 
 ## 上手
 
-### 1. 守护进程（任意 Linux 主机）
+### 0. 新机器一条命令（推荐）
+
+```bash
+sudo bash scripts/bootstrap.sh --addr 0.0.0.0:7777 --token "$(head -c16 /dev/urandom | base64)"
+```
+
+装二进制 → 生成配置 → 注册 systemd → 探活，全程幂等；详细说明见 [`docs/BOOTSTRAP.md`](docs/BOOTSTRAP.md)。
+安装版客户端首次启动的「连接」步骤里也有这条命令的复制入口。
+
+### 1. 守护进程（手动步骤，想自己控制时用）
 
 ```bash
 cd daemon && go build -o ai-stationd .            # Go 1.22+；仓库根 .mise.toml 已 pin

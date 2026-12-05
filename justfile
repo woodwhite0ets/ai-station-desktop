@@ -23,7 +23,12 @@ release-daemon:
     cd daemon && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o ../dist-bin/ai-stationd-linux-arm64 .
     @ls -lh dist-bin/
 
-check: check-assets
+# 一键引导脚本的语法与 shellcheck（有就查）
+check-scripts:
+    bash -n scripts/bootstrap.sh
+    @if command -v shellcheck >/dev/null 2>&1; then shellcheck -e SC2086,SC2016 scripts/bootstrap.sh || true; fi
+
+check: check-assets check-scripts
     @if [ -f daemon/go.mod ]; then (cd daemon && go vet ./... && go test ./...); fi
     @if [ -f desktop/package.json ]; then (cd desktop && npm run build); fi
     @echo "✅ ai-station-desktop check passed"

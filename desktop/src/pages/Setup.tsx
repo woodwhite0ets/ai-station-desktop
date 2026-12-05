@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Check, ChevronRight, Loader2, PlugZap, X } from 'lucide-react'
+import { Check, ChevronRight, Copy, Loader2, PlugZap, Server, X } from 'lucide-react'
 import { PixelMark } from '../boot/PixelMark'
 import { StationClient, loadSettings, saveSettings, type Settings } from '../api/client'
 import { isTauri } from '../lib/tauri'
@@ -72,6 +72,8 @@ export function SetupWizard({ onFinish }: { onFinish: () => void }) {
   const [services, setServices] = useState<ServiceItem[]>([])
   const [error, setError] = useState<string | null>(null)
 
+  const [showNewMachine, setShowNewMachine] = useState(false)
+  const [copied, setCopied] = useState(false)
   const [picked, setPicked] = useState<Record<string, boolean>>({})
   const [existing, setExisting] = useState(0)
   const [groupTitle, setGroupTitle] = useState('本机入口')
@@ -314,6 +316,53 @@ export function SetupWizard({ onFinish }: { onFinish: () => void }) {
                   <X size={12} className="text-err" />
                   <span className="mono text-[11px] text-err">{error}</span>
                 </span>
+              ) : null}
+            </div>
+
+            {/* 新机器引导：这台机器还没有工作站时，一条命令把它变成工作站 */}
+            <div className="mt-4 border border-line bg-panel-2/40">
+              <button
+                onClick={() => setShowNewMachine((v) => !v)}
+                className="flex w-full items-center gap-2 px-3 py-2 text-left text-[12.5px] text-muted hover:text-ink"
+              >
+                <Server size={12} />
+                还没有工作站？在 Linux 机器上一条命令搭起来
+                <ChevronRight size={12} className={`ml-auto transition-transform ${showNewMachine ? 'rotate-90' : ''}`} />
+              </button>
+              {showNewMachine ? (
+                <div className="border-t border-line px-3 py-3">
+                  <p className="meta mb-2 leading-relaxed">
+                    需要：一台常开的 Linux（x86_64 / arm64）。脚本会装二进制、生成配置、注册 systemd、探活，重复执行安全。
+                  </p>
+                  <pre className="mono overflow-x-auto border border-line bg-ground px-2.5 py-2 text-[10.5px] leading-relaxed text-muted">
+{`# 1) 把仓库拷到那台机器（或只拷 scripts/ 与 dist-bin/），然后：
+sudo bash scripts/bootstrap.sh \
+  --addr 0.0.0.0:7777 \
+  --token "$(head -c16 /dev/urandom | base64)"
+
+# 没有现成二进制时，先在本机构建：
+just release-daemon`}
+                  </pre>
+                  <div className="mt-2 flex items-center gap-2">
+                    <button
+                      className="cut flex items-center gap-1 border border-line-2 px-2 py-1 text-[11.5px] text-muted hover:border-line-3 hover:text-ink"
+                      onClick={() => {
+                        const cmd = 'sudo bash scripts/bootstrap.sh --addr 0.0.0.0:7777 --token "$(head -c16 /dev/urandom | base64)"'
+                        void navigator.clipboard?.writeText(cmd)
+                        setCopied(true)
+                        window.setTimeout(() => setCopied(false), 1500)
+                      }}
+                    >
+                      <Copy size={11} /> {copied ? '已复制' : '复制命令'}
+                    </button>
+                    <span className="meta text-[10px]">
+                      装完在浏览器打开 http://那台机器IP:7777/api/health 确认，再回来填地址
+                    </span>
+                  </div>
+                  <p className="meta mt-2 text-[10px] leading-relaxed text-line-3">
+                    想绑回环又要在别的设备访问：用反向代理把 /api 转过去，地址填反代后的 https 域名（同源，不需要 CORS）。
+                  </p>
+                </div>
               ) : null}
             </div>
 
