@@ -72,26 +72,32 @@ export function useStation() {
     inFlight.current = true
     const client = new StationClient(settings)
     try {
-      const [health, overview, services, wireguard, selftest, links] = await Promise.all([
+      // 自检首次会真的跑一遍（十几秒）。它绝不能挡住主界面：
+      // 先拿核心数据进 LIVE，再异步把自检结果回填（真实踩过的坑：等自检会把整站拖在 Mock 十几秒）。
+      const selftestPromise = client.selftest().catch(() => null)
+      const [health, overview, services, wireguard, links] = await Promise.all([
         client.health(),
         client.overview(),
         client.services(),
         client.wireguard(),
-        client.selftest(),
         client.links(),
       ])
-      setState({
+      setState((s) => ({
+        ...s,
         mode: 'live',
         health,
         overview,
         services,
         wireguard,
-        selftest,
         links,
         error: null,
         loading: false,
         lastSync: Date.now(),
         settings,
+      }))
+      void selftestPromise.then((selftest) => {
+        if (!selftest) return
+        setState((s) => (s.mode === 'live' ? { ...s, selftest } : s))
       })
     } catch (err) {
       setState((s) => ({

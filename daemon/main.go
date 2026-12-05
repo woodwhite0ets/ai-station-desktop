@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -44,6 +45,16 @@ func main() {
 		cfg.Addr = *addrFlag
 	}
 
+	// 配置路径解析错了会安静地返回空列表，启动时就把结论打在日志里。
+	for _, item := range []struct{ what, path string }{
+		{"服务清单", cfg.ServicesPath},
+		{"链接样例", cfg.LinksExample},
+	} {
+		if _, err := os.Stat(item.path); err != nil {
+			log.Printf("⚠️ %s读不到：%s（建议在仓库根启动，或用环境变量指定绝对路径）", item.what, item.path)
+		}
+	}
+
 	srv := newServer(cfg)
 	httpSrv := &http.Server{
 		Addr:              cfg.Addr,
@@ -53,8 +64,8 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	log.Printf("ai-stationd %s 监听 %s（token=%s，服务清单=%s）",
-		version, cfg.Addr, maskToken(cfg.Token), cfg.ServicesPath)
+	log.Printf("ai-stationd %s 监听 %s（token=%s）", version, cfg.Addr, maskToken(cfg.Token))
+	log.Printf("配置：服务清单=%s 链接=%s 样例=%s", cfg.ServicesPath, cfg.LinksPath, cfg.LinksExample)
 
 	go func() {
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -89,6 +100,35 @@ type config struct {
 	AllowedOrigins  []string
 }
 
+// resolveRepoPath 把相对的配置路径解析成真实文件：
+// 先看当前工作目录，再从可执行文件所在目录向上最多 3 层找同名文件。
+// 这样从 daemon/ 或仓库根启动都能读到 config/links.example.json，不会静默返回空分组。
+func resolveRepoPath(rel string) string {
+	if rel == "" || filepath.IsAbs(rel) {
+		return rel
+	}
+	if _, err := os.Stat(rel); err == nil {
+		return rel
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return rel
+	}
+	dir := filepath.Dir(exe)
+	for i := 0; i < 4; i++ {
+		candidate := filepath.Join(dir, rel)
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return rel
+}
+
 func loadConfig() config {
 	return config{
 		Addr:            env("AI_STATION_ADDR", "127.0.0.1:7777"),
@@ -103,7 +143,7 @@ func loadConfig() config {
 		SelftestTimeout: durEnv("SELFTEST_TIMEOUT", 180*time.Second),
 		DiskMounts:      splitCSV(env("DISK_MOUNTS", "/,/data")),
 		AllowedOrigins: splitCSV(env("AI_STATION_ALLOWED_ORIGINS",
-			"http://localhost:5173,http://127.0.0.1:5173,tauri://localhost,http://tauri.localhost")),
+			"http://localhost:4190,http://127.0.0.1:4190,tauri://localhost,http://tauri.localhost")),
 	}
 }
 

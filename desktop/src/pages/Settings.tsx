@@ -12,7 +12,7 @@ export function SettingsPage({ onSaved }: { onSaved: () => void }) {
 
   const save = () => {
     saveSettings({
-      baseUrl: form.baseUrl.trim() || defaultSettings.baseUrl,
+      baseUrl: form.baseUrl.trim(),
       token: form.token.trim(),
       forceMock: form.forceMock,
     })
@@ -48,7 +48,7 @@ export function SettingsPage({ onSaved }: { onSaved: () => void }) {
                 className="mono w-full border border-line bg-ground px-2.5 py-1.5 text-[12.5px] text-ink outline-none focus:border-line-3"
                 value={form.baseUrl}
                 onChange={(e) => setForm((f) => ({ ...f, baseUrl: e.target.value }))}
-                placeholder={defaultSettings.baseUrl}
+                placeholder={`${defaultSettings.baseUrl}（留空 = 同源，走反代 /api）`}
                 spellCheck={false}
               />
             </Field>

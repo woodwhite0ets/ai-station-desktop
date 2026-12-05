@@ -25,7 +25,8 @@ export function loadSettings(): Settings {
     if (!raw) return { ...defaultSettings }
     const parsed = JSON.parse(raw) as Partial<Settings>
     return {
-      baseUrl: typeof parsed.baseUrl === 'string' && parsed.baseUrl ? parsed.baseUrl : defaultSettings.baseUrl,
+      // 空字符串是合法值：表示同源（由反代把 /api 转给 daemon）。
+      baseUrl: typeof parsed.baseUrl === 'string' ? parsed.baseUrl : defaultSettings.baseUrl,
       token: typeof parsed.token === 'string' ? parsed.token : '',
       forceMock: parsed.forceMock === true,
     }
@@ -51,15 +52,17 @@ export class ApiError extends Error {
 export class StationClient {
   constructor(private readonly settings: Settings) {}
 
-  private async request<T>(path: string, init?: RequestInit): Promise<T> {
+  private async request<T>(path: string, init?: RequestInit, timeoutMs = 8000): Promise<T> {
     const headers = new Headers(init?.headers)
     if (this.settings.token) headers.set('Authorization', `Bearer ${this.settings.token}`)
     if (init?.body) headers.set('Content-Type', 'application/json')
 
     const controller = new AbortController()
-    const timer = window.setTimeout(() => controller.abort(), 8000)
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs)
     try {
-      const res = await fetch(`${this.settings.baseUrl.replace(/\/$/, '')}${path}`, {
+      // baseUrl 留空时按同源相对路径请求：nginx 反代 /api 到 daemon 的部署形态因此不需要 CORS。
+      const base = this.settings.baseUrl.trim().replace(/\/$/, '')
+      const res = await fetch(`${base}${path}`, {
         ...init,
         headers,
         signal: controller.signal,
@@ -96,12 +99,13 @@ export class StationClient {
     return this.request<WireguardStatus>('/api/wireguard')
   }
 
+  // 自检首次会真的跑一遍（本机约 12s，慢的机器更久），单独给宽松超时。
   selftest() {
-    return this.request<SelftestResult>('/api/selftest')
+    return this.request<SelftestResult>('/api/selftest', undefined, 200_000)
   }
 
   runSelftest() {
-    return this.request<SelftestResult>('/api/selftest/run', { method: 'POST' })
+    return this.request<SelftestResult>('/api/selftest/run', { method: 'POST' }, 200_000)
   }
 
   links() {

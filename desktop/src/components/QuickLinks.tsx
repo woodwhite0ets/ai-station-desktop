@@ -173,7 +173,9 @@ export function QuickLinks({
             )}
           </button>
           <button
-            className="cut flex items-center gap-1.5 border border-line-2 px-2.5 py-1 text-[12px] text-muted hover:border-line-3 hover:text-ink"
+            className="cut flex items-center gap-1.5 border border-line-2 px-2.5 py-1 text-[12px] text-muted hover:border-line-3 hover:text-ink disabled:opacity-40"
+            disabled={links.groups.length === 0}
+            title={links.groups.length === 0 ? 'daemon 返回的配置里没有分组' : '添加链接'}
             onClick={() => setDraft({ id: '', groupId: links.groups[0]?.id ?? '', name: '', url: '', icon: 'link' })}
           >
             <Plus size={12} /> 添加
@@ -182,6 +184,15 @@ export function QuickLinks({
       </header>
 
       <div className="space-y-5 px-4 py-4">
+        {links.groups.length === 0 ? (
+          <p className="hatch border border-dashed border-line-2 px-4 py-8 text-center text-[12px] leading-relaxed text-faint">
+            daemon 返回的配置里没有分组。
+            <br />
+            <span className="mono text-[10.5px] text-line-3">
+              检查 daemon 启动日志里的「链接 / 样例」两个路径是否指到了 config/links.example.json
+            </span>
+          </p>
+        ) : null}
         {links.groups.map((group) => (
           <div key={group.id}>
             <div className="mb-2 flex items-baseline gap-3">
