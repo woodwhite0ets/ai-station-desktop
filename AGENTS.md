@@ -3,6 +3,7 @@
 ## 入口与验证
 - 状态：`just status`
 - 验收：`just check`（随 M1/M2 落地逐步接入 `go test` / `npm run build` / `cargo check`）
+- 工具链：`daemon/` 需 Go 1.22+（仓库根 `.mise.toml` 已 pin，可用 `mise install`）；`desktop/` 需 Node 20+
 
 ## 给实现 Agent（DeepSeek / Codex / Claude）的硬规矩
 1. **先读契约再写代码**：严格按照 `docs/ARCHITECTURE.md` 和 `docs/API-CONTRACT.md` 实现，**不要擅自修改 JSON 字段名、端口或目录结构**。
