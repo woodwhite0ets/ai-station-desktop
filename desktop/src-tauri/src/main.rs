@@ -2,6 +2,7 @@
 //
 // 只做「原生能力和窗口」，业务全在前端：
 // 系统托盘常驻（关闭窗口最小化到托盘）、右键菜单、双击托盘唤回窗口。
+// 单实例：再次启动不再开第二个进程/托盘图标，而是聚焦已有窗口。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use tauri::{
@@ -12,6 +13,10 @@ use tauri::{
 
 fn main() {
     tauri::Builder::default()
+        // 必须第一个注册：第二个实例只负责把已有窗口叫到前面，然后自己退出
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            focus_main(app);
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_notification::init())
