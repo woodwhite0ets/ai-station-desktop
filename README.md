@@ -78,3 +78,4 @@ location /     { proxy_pass http://127.0.0.1:4190; proxy_set_header Host $host; 
 4. [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) — 支持哪些平台、缺什么能力时怎么降级
 5. [`config/links.example.json`](config/links.example.json) — 网页快捷启动器初始模板
 6. [`docs/CONFIG.md`](docs/CONFIG.md) — 守护进程配置项与部署形态
+7. [`docs/STACK.md`](docs/STACK.md) — 参考技术栈（选型 / 替代项 / 参考安装命令 / 资源脚印）

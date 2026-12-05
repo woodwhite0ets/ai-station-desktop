@@ -19,6 +19,9 @@ JSON_FILES = [
     "config/config.example.json",
     "config/links.example.json",
     "config/services.example.json",
+    "config/stacks/stack-minimal.json",
+    "config/stacks/stack-agent.json",
+    "config/stacks/stack-team.json",
 ]
 
 
@@ -47,6 +50,24 @@ def main() -> int:
         if a.read_bytes() != b.read_bytes():
             print(f"❌ 内嵌样例与仓库样例不一致：{src} ≠ {dst}\n   跑 `just sync-assets` 后再提交")
             failed = True
+
+    # 参考清单的契约字段自检：id/kind/unit/desc 必须齐，ports 必须是数字或 {port}
+    for rel in JSON_FILES:
+        if "/stacks/" not in rel:
+            continue
+        data = json.loads((root / rel).read_text(encoding="utf-8"))
+        for item in data.get("services", []):
+            for key in ("id", "kind", "unit", "desc"):
+                if not item.get(key):
+                    print(f"❌ {rel}: 条目缺 {key}: {item}")
+                    failed = True
+            if item.get("kind") not in ("system", "user", "docker", "cmd"):
+                print(f"❌ {rel}: kind 非法 {item.get('kind')!r}（{item.get('id')}）")
+                failed = True
+            for port in item.get("ports", []):
+                if not isinstance(port, (int, dict)):
+                    print(f"❌ {rel}: ports 元素非法 {port!r}（{item.get('id')}）")
+                    failed = True
 
     if failed:
         return 1

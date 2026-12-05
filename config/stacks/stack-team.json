@@ -1,0 +1,14 @@
+{
+  "_comment": "参考清单 · team：多人共享（32 GB+ / 有 GPU 更佳）。相比 agent 多了 GPU 推理、私有网络与备份定时器。",
+  "services": [
+    { "id": "caddy", "kind": "system", "unit": "caddy.service", "ports": [{ "port": 443 }], "desc": "反向代理 + 泛域名 HTTPS" },
+    { "id": "litellm", "kind": "docker", "unit": "litellm", "ports": [{ "port": 4000 }], "desc": "统一模型网关：每人一把 key，按人计量" },
+    { "id": "vllm", "kind": "docker", "unit": "vllm", "ports": [{ "port": 8000 }], "desc": "GPU 批量推理（无 GPU 就用 ollama 那一行替代）" },
+    { "id": "ollama", "kind": "system", "unit": "ollama.service", "ports": [{ "port": 11434 }], "desc": "CPU/小模型兜底 + 向量模型" },
+    { "id": "qdrant", "kind": "docker", "unit": "qdrant", "ports": [{ "port": 6333 }], "desc": "团队共享向量库" },
+    { "id": "open-webui", "kind": "docker", "unit": "open-webui", "ports": [{ "port": 3000 }], "desc": "聊天前端（多用户、可接 LDAP/SSO）" },
+    { "id": "wg-easy", "kind": "docker", "unit": "wg-easy", "ports": [{ "port": 51821 }], "desc": "WireGuard 管理面板（UDP 51820 另需放行）" },
+    { "id": "restic-backup", "kind": "system", "unit": "restic.timer", "ports": [], "desc": "加密备份定时器（异地副本 + 恢复演练）" },
+    { "id": "ai-stationd", "kind": "system", "unit": "ai-stationd.service", "ports": [{ "port": 7777 }], "desc": "本控制面（自探活）" }
+  ]
+}

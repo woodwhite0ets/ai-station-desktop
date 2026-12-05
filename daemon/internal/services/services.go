@@ -99,11 +99,23 @@ type Runner interface {
 	UnitActive(kind, unit string) bool
 }
 
-// ExecRunner 用 systemctl 查单元状态。
+// ExecRunner 用 systemctl / docker 查状态。
 type ExecRunner struct {
 	Timeout time.Duration
 	// SystemctlPath 允许测试替换；默认 "systemctl"。
 	SystemctlPath string
+	// DockerPath 允许测试替换；默认 "docker"。
+	DockerPath string
+	// Exec 便于测试注入；默认 exec.CommandContext。
+	Exec func(ctx context.Context, name string, args ...string) ([]byte, error)
+}
+
+func (r ExecRunner) exec(ctx context.Context, name string, args ...string) error {
+	if r.Exec != nil {
+		_, err := r.Exec(ctx, name, args...)
+		return err
+	}
+	return exec.CommandContext(ctx, name, args...).Run()
 }
 
 // Available 报告探活命令是否存在：没有 systemd 的机器上要如实说明，
@@ -126,28 +138,28 @@ func (r ExecRunner) UnitActive(kind, unit string) bool {
 	if bin == "" {
 		bin = "systemctl"
 	}
-	args := []string{"is-active", "--quiet", unit}
-	if kind == "user" {
+	var args []string
+	switch kind {
+	case "user":
 		args = []string{"--user", "is-active", "--quiet", unit}
+	case "docker":
+		// 容器：直接问运行状态（inspect 在容器不存在时非零退出）
+		bin = r.DockerPath
+		if bin == "" {
+			bin = "docker"
+		}
+		args = []string{"inspect", "-f", "{{.State.Running}}", unit}
+	default:
+		args = []string{"is-active", "--quiet", unit}
 	}
+
 	ctxTimeout := r.Timeout
 	if ctxTimeout <= 0 {
 		ctxTimeout = 3 * time.Second
 	}
-	done := make(chan error, 1)
-	cmd := exec.Command(bin, args...)
-	if err := cmd.Start(); err != nil {
-		return false
-	}
-	go func() { done <- cmd.Wait() }()
-	select {
-	case err := <-done:
-		return err == nil
-	case <-time.After(ctxTimeout):
-		_ = cmd.Process.Kill()
-		<-done
-		return false
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+	return r.exec(ctx, bin, args...) == nil
 }
 
 // Load 读取清单路径并探活；文件缺失时返回空列表而非报错（后端降级不影响 UI）。

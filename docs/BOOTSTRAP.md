@@ -30,6 +30,18 @@ sudo bash scripts/bootstrap.sh \
 2. **不填任何清单也能用**：daemon 会自动发现 systemd / docker 服务，并跑内置四项自检（磁盘 / 内存 / SSH / 容器运行时）。
 3. 想让结果更贴合自己的机器：编辑 `config.json` 的 `servicesPath`（服务清单）和 `selftestBin`（外部自检命令）。
 
+## 装什么服务：直接用参考清单
+
+`config/stacks/` 有三份现成清单，按内存和用途选一份，把 `servicesPath` 指过去即可：
+
+| 清单 | 适合 | 组件 |
+|---|---|---|
+| `stack-minimal.json` | 先跑通控制面 | sshd / caddy / ai-stationd |
+| `stack-agent.json` | 个人开发者（8–16 GB） | + LiteLLM / Ollama / Qdrant / Open WebUI |
+| `stack-team.json` | 团队（32 GB+） | + vLLM / wg-easy / restic 定时器 |
+
+选型理由、替代方案与参考安装命令见 [`STACK.md`](STACK.md)。
+
 ## 可选进阶（不属于本仓库的自动化范围）
 
 | 能力 | 做法 | 现状 |

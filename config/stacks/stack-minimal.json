@@ -1,0 +1,8 @@
+{
+  "_comment": "参考清单 · minimal：只做控制面。适合先跑通、日后再加服务。用法：config.json 里 servicesPath 指向本文件。",
+  "services": [
+    { "id": "sshd", "kind": "system", "unit": "sshd.service", "ports": [{ "port": 22 }], "desc": "远程登录（能连上才有得修）" },
+    { "id": "caddy", "kind": "system", "unit": "caddy.service", "ports": [{ "port": 443 }, { "port": 80 }], "desc": "反向代理 + 泛域名 HTTPS（把 /api 转给 daemon）" },
+    { "id": "ai-stationd", "kind": "system", "unit": "ai-stationd.service", "ports": [{ "port": 7777 }], "desc": "本控制面（自探活）" }
+  ]
+}

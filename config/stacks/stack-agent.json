@@ -1,0 +1,11 @@
+{
+  "_comment": "参考清单 · agent：个人开发者的最小 AI 工作站（8–16 GB 内存可跑）。用法：config.json 里 servicesPath 指向本文件；未安装的条目会显示为未运行，按需删行即可。",
+  "services": [
+    { "id": "caddy", "kind": "system", "unit": "caddy.service", "ports": [{ "port": 443 }, { "port": 80 }], "desc": "反向代理 + 泛域名 HTTPS（DNS-01，不开放 80 也能签）" },
+    { "id": "litellm", "kind": "docker", "unit": "litellm", "ports": [{ "port": 4000 }], "desc": "统一模型网关：OpenAI 兼容、多上游路由、按 key 限额" },
+    { "id": "ollama", "kind": "system", "unit": "ollama.service", "ports": [{ "port": 11434 }], "desc": "本地推理 + 向量（nomic-embed-text），不联网也能用" },
+    { "id": "qdrant", "kind": "docker", "unit": "qdrant", "ports": [{ "port": 6333 }], "desc": "向量库：项目文档 / 会议记录的语义检索底座" },
+    { "id": "open-webui", "kind": "docker", "unit": "open-webui", "ports": [{ "port": 3000 }], "desc": "聊天前端（指向 litellm 或 ollama）" },
+    { "id": "ai-stationd", "kind": "system", "unit": "ai-stationd.service", "ports": [{ "port": 7777 }], "desc": "本控制面（自探活）" }
+  ]
+}
