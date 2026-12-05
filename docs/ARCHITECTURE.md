@@ -127,3 +127,35 @@ ai-station-desktop/
 ### M4：自动化构建与发布
 - 编写 `.github/workflows/release.yml`，在 `windows-latest` 上自动构建 `.exe` / `.msi` 安装包，在 `ubuntu-latest` 上编译 `ai-stationd`。
 - **验收**：推送 tag 后自动产出可直接双击安装的 Windows 安装包。
+
+---
+
+## 6. 后端通用化补强规范（跨 Linux 发行版开箱即用）
+
+在 M1 已有 `--init` 配置化基础上，为确保任何用户装在 Ubuntu / Debian / Arch / Rocky / 树莓派上都能开箱即用，后端需补齐以下通用能力：
+
+1. **服务自动发现兜底**：若用户未配置 `services.json`（或文件不存在），自动发现本机活跃的 `systemd`（user/system）服务与 `docker ps` 容器，新用户装上立刻可见。
+2. **内置通用基础自检**：若用户未配置外部 `selftestBin`，自动执行内置检查（根分区水位 < 85%、内存水位 < 90%、SSH/Docker 存活），同时完整兼容外挂自定义 `selftest --json`。
+3. **可选模块优雅降级**：WireGuard、自定义 `selftest`、代理等可选模块未安装时一律返回 `200` + `available: false`（与 `reason`），前端平滑降级显示引导，绝不 5xx 报错。
+4. **受控运维动作白名单**：仅开放 `GET /api/services/{id}/logs?lines=50`（最近日志）与 `POST /api/services/{id}/restart`（仅白名单内服务，禁止重启 `sshd`/`wireguard` 等锁死通道的关键服务），**严禁任意命令执行接口**。
+5. **单二进制静态分发**：Go `CGO_ENABLED=0` 交叉编译产出 `linux/amd64` 与 `linux/arm64`，零 Python/Node 运行时依赖。
+
+---
+
+## 7. Windows 侧完整方案（开发 / 原生封装 / 编译打包）
+
+### 7.1 开发与预览分工（Linux 写代码，Windows 看效果）
+- **日常 UI 与接口开发**：在 Linux 改 `desktop/` 代码并 `npm run build`，通过本机 Nginx 反代（同源 `/api`）在 Windows 浏览器实时预览，**无需每次编 `.exe`**。
+- **调试 Windows 原生能力**：在 Windows 本机拉取仓库后运行 `cd desktop && npm run tauri dev`，直接弹出原生 Win11 窗口调试（**不在 Linux 上折腾 Tauri 的 Windows 交叉编译**）。
+
+### 7.2 Tauri 2 Windows 原生能力清单（`desktop/src-tauri/`）
+1. **系统托盘常驻**：右下角托盘图标随工作站健康状态切换（正常/告警/离线）；右键菜单提供「打开主窗口 / 立即自检 / 退出」；点击窗口关闭默认最小化到托盘而非退出。
+2. **外部网页原生打开**：接入 `tauri-plugin-opener`，点击 Quick Links 卡片调用 Windows 默认浏览器打开；Web 模式自动回退 `window.open`。
+3. **Windows 原生故障通知**：接入 `tauri-plugin-notification`，后台轮询检测到服务宕机或自检失败时弹出系统原生通知。
+4. **开机自启与多工作站切换**：接入 `tauri-plugin-autostart`（设置页可开关）；客户端支持保存多台 Linux 工作站配置（`name` / `baseUrl` / `token`）并一键切换。
+
+### 7.3 编译与发版（二选一，均用原生 Windows 编译）
+- **方式 A（推荐，正式发版）**：GitHub Actions `.github/workflows/release.yml`：
+  - `ubuntu-latest` 编译 `ai-stationd-linux-{amd64,arm64}`；
+  - `windows-latest` 使用官方 `tauri-apps/tauri-action` 自动打包 `AI-Station-Setup.exe` / `.msi`（内置 WebView2 引导）并发布到 GitHub Releases。
+- **方式 B（内网快速自测）**：在局域网 Windows 机器拉最新代码直接跑 `cd desktop && npm ci && npm run tauri build`，1 分钟在本地产出 `.exe` 安装包。

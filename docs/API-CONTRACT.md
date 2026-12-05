@@ -89,3 +89,11 @@
 读写用户自定义的「常用网页快捷启动台」配置（格式与 `config/links.example.json` 完全一致）。
 - `GET /api/links`：返回 `{ "groups": [...] }`，用户配置（`linksPath`）不存在时返回编译进二进制的内置样例（与 `config/links.example.json` 一致，由 `just check` 校验）。
 - `PUT /api/links`：校验 JSON 结构合法后原子写盘并返回更新后的内容。
+
+## 7. 通用降级与受控运维接口（产品通用性补充）
+- **可选模块降级字段**：`/api/wireguard` 与 `/api/selftest` 顶层支持 `"available": true|false` 与可选 `"reason"`；宿主机未安装对应组件时返回 `200` + `available: false`，不返回 5xx。
+- **`GET /api/services/{id}/logs?lines=50`**：返回白名单服务的最近 N 行日志（上限 200 行）：
+  ```json
+  { "id": "orca-serve", "lines": ["..."] }
+  ```
+- **`POST /api/services/{id}/restart`**：仅允许重启白名单内服务（禁止重启 `sshd` / `wireguard` 等关键网络通道），返回 `{ "ok": true, "id": "..." }`。
