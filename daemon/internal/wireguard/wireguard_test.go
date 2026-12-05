@@ -85,27 +85,27 @@ func (f fakeDumper) Dump(iface string) ([]byte, error) { return f.out, f.err }
 func TestReaderGet(t *testing.T) {
 	r := &Reader{Iface: "wg0", Dumper: fakeDumper{out: []byte(sampleDump)}, Now: func() time.Time { return time.Unix(1700000120, 0) }}
 	st := r.Get()
-	if st.Error != "" || len(st.Peers) != 2 {
+	if !st.Available || st.Reason != "" || len(st.Peers) != 2 {
 		t.Fatalf("正常路径失败: %+v", st)
 	}
 
 	r.Dumper = fakeDumper{err: errors.New("Operation not permitted")}
 	st = r.Get()
-	if st.Error == "" || len(st.Peers) != 0 {
-		t.Fatalf("无权限时应降级并给出中文提示: %+v", st)
+	if st.Available || st.Reason == "" || len(st.Peers) != 0 {
+		t.Fatalf("无权限时应降级为 available:false + reason: %+v", st)
 	}
-	if !strings.Contains(st.Error, "无权读取") {
-		t.Fatalf("错误提示不友好: %q", st.Error)
+	if !strings.Contains(st.Reason, "无权读取") {
+		t.Fatalf("错误提示不友好: %q", st.Reason)
 	}
 
 	r.Dumper = fakeDumper{err: errors.New(`exec: "wg": executable file not found in $PATH`)}
-	if st = r.Get(); !strings.Contains(st.Error, "未安装 wg") {
-		t.Fatalf("wg 未安装提示错误: %q", st.Error)
+	if st = r.Get(); !strings.Contains(st.Reason, "未安装 wg") {
+		t.Fatalf("wg 未安装提示错误: %q", st.Reason)
 	}
 
 	r.Dumper = fakeDumper{err: errors.New("Unable to access interface wg0")}
-	if st = r.Get(); !strings.Contains(st.Error, "接口不存在") {
-		t.Fatalf("接口缺失提示错误: %q", st.Error)
+	if st = r.Get(); !strings.Contains(st.Reason, "接口不存在") {
+		t.Fatalf("接口缺失提示错误: %q", st.Reason)
 	}
 }
 

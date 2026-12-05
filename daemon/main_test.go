@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -45,6 +46,9 @@ func newTestServer(t *testing.T, cfg settings.Config) *server {
 	s := newServer(cfg)
 	t.Cleanup(s.Close)
 	s.svc = &services.Loader{Path: cfg.ServicesPath, Runner: fakeUnitActive{}, CacheTTL: time.Minute}
+	s.ops = &services.Ops{Loader: s.svc, Exec: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		return []byte("log line 1\nlog line 2\n"), nil
+	}}
 	s.wg = &wireguard.Reader{Iface: cfg.WGInterface, Dumper: fakeDumper{}}
 	s.selfTest = &selftest.Runner{Bin: "selftest", Timeout: 5 * time.Second, Exec: func(ctx context.Context, bin string, args []string) ([]byte, error) {
 		return []byte(selftestJSON), nil
@@ -220,9 +224,86 @@ func TestSelftestEndpoints(t *testing.T) {
 	}
 }
 
+func TestServiceLogsEndpoint(t *testing.T) {
+	cfg := testConfig(t)
+	s := newTestServer(t, cfg)
+	h := s.routes()
+
+	// 清单里的 demo（kind=cmd）也能读日志（走 journalctl 分支，由替身返回内容）
+	w := do(t, h, "GET", "/api/services/demo/logs?lines=10", "127.0.0.1:1", nil, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	var res struct {
+		ID        string   `json:"id"`
+		Lines     []string `json:"lines"`
+		Available bool     `json:"available"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.ID != "demo" || len(res.Lines) != 2 || !res.Available {
+		t.Fatalf("日志响应不符合契约: %+v", res)
+	}
+
+	// 清单外 id：404，且不执行任何命令
+	if w := do(t, h, "GET", "/api/services/not-in-inventory/logs", "127.0.0.1:1", nil, ""); w.Code != http.StatusNotFound {
+		t.Fatalf("清单外 id 应 404，实际 %d", w.Code)
+	}
+}
+
+func TestServiceRestartEndpoint(t *testing.T) {
+	cfg := testConfig(t)
+	s := newTestServer(t, cfg)
+	h := s.routes()
+
+	// kind=cmd 的条目禁止重启（403），不会真的执行
+	if w := do(t, h, "POST", "/api/services/demo/restart", "127.0.0.1:1", nil, ""); w.Code != http.StatusForbidden {
+		t.Fatalf("cmd 条目应 403，实际 %d %s", w.Code, w.Body.String())
+	}
+	// 清单外 404
+	if w := do(t, h, "POST", "/api/services/ghost/restart", "127.0.0.1:1", nil, ""); w.Code != http.StatusNotFound {
+		t.Fatalf("清单外应 404，实际 %d", w.Code)
+	}
+}
+
+func TestServiceRestartAllowed(t *testing.T) {
+	cfg := testConfig(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "svc.json")
+	if err := os.WriteFile(path, []byte(`{"services":[{"id":"app","kind":"system","unit":"app.service","ports":[]}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg.ServicesPath = path
+	s := newTestServer(t, cfg)
+	h := s.routes()
+
+	w := do(t, h, "POST", "/api/services/app/restart", "127.0.0.1:1", nil, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	var res struct {
+		OK bool   `json:"ok"`
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if !res.OK || res.ID != "app" {
+		t.Fatalf("重启响应不符合契约: %+v", res)
+	}
+}
+
+type failingDumper struct{}
+
+func (failingDumper) Dump(iface string) ([]byte, error) {
+	return nil, errors.New(`exec: "wg": executable file not found in $PATH`)
+}
+
 func TestWireguardDegrades(t *testing.T) {
 	cfg := testConfig(t)
 	s := newTestServer(t, cfg)
+	s.wg = &wireguard.Reader{Iface: cfg.WGInterface, Dumper: failingDumper{}}
 	w := do(t, s.routes(), "GET", "/api/wireguard", "127.0.0.1:1", nil, "")
 	if w.Code != http.StatusOK {
 		t.Fatalf("status=%d", w.Code)
@@ -230,6 +311,10 @@ func TestWireguardDegrades(t *testing.T) {
 	body := w.Body.String()
 	if !strings.Contains(body, `"interface":"wg0"`) || !strings.Contains(body, `"peers":[]`) {
 		t.Fatalf("降级响应不符合契约: %s", body)
+	}
+	// 契约 §7：可选模块降级必须带 available/reason
+	if !strings.Contains(body, `"available":false`) || !strings.Contains(body, `"reason":`) {
+		t.Fatalf("降级缺 available/reason: %s", body)
 	}
 }
 

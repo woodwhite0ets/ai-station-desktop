@@ -24,13 +24,16 @@ type Case struct {
 }
 
 // Result 是 GET /api/selftest 的响应体。
+// 契约 §7：没配外部自检命令时用内置检查，仍然 200；
+// 只有当「连内置检查也做不了」才 available:false。
 type Result struct {
-	RanAt   string `json:"ranAt"`
-	Passed  int    `json:"passed"`
-	Failed  int    `json:"failed"`
-	Skipped int    `json:"skipped"`
-	Cases   []Case `json:"cases"`
-	Error   string `json:"error,omitempty"`
+	RanAt     string `json:"ranAt"`
+	Passed    int    `json:"passed"`
+	Failed    int    `json:"failed"`
+	Skipped   int    `json:"skipped"`
+	Cases     []Case `json:"cases"`
+	Available bool   `json:"available"`
+	Reason    string `json:"reason,omitempty"`
 }
 
 // Executor 抽象命令执行，便于单测注入。
@@ -42,6 +45,8 @@ type Runner struct {
 	Args    []string
 	Timeout time.Duration
 	Exec    Executor
+	// Now 便于测试内置检查的时间戳。
+	Now func() time.Time
 
 	mu      sync.Mutex
 	last    *Result
@@ -90,7 +95,7 @@ func (r *Runner) Run(ctx context.Context) Result {
 		select {
 		case <-ch:
 		case <-ctx.Done():
-			return Result{Cases: []Case{}, Error: "等待 selftest 超时"}
+			return Result{Cases: []Case{}, Available: false, Reason: "等待 selftest 超时"}
 		}
 		return r.Get(ctx)
 	}
@@ -113,9 +118,9 @@ func (r *Runner) Run(ctx context.Context) Result {
 }
 
 func (r *Runner) execute(ctx context.Context) Result {
-	// 没配置自检命令时如实说明，不要假装跑了或者报一个找不到文件的错。
+	// 没配外部命令时跑内置检查（ARCHITECTURE §6.2），而不是直接说「没有能力」。
 	if r.bin() == "" {
-		return Result{Cases: []Case{}, Error: "未配置自检命令（config.selftestBin），本机不提供自检能力"}
+		return Builtin{Now: r.Now, Exec: r.builtinExec()}.Run(ctx)
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.timeout())
 	defer cancel()
@@ -126,13 +131,24 @@ func (r *Runner) execute(ctx context.Context) Result {
 	}
 	out, err := execFn(ctx, r.bin(), r.args())
 	if err != nil {
-		return Result{Cases: []Case{}, Error: "selftest 执行失败: " + err.Error()}
+		return Result{Cases: []Case{}, Available: false, Reason: "selftest 执行失败: " + err.Error()}
 	}
 	res, perr := ParseOutput(out, time.Now())
 	if perr != nil {
-		return Result{Cases: []Case{}, Error: perr.Error()}
+		return Result{Cases: []Case{}, Available: false, Reason: perr.Error()}
 	}
 	return res
+}
+
+// builtinExec 把测试注入的 Executor 适配成内置检查需要的变参签名。
+func (r *Runner) builtinExec() func(context.Context, string, ...string) ([]byte, error) {
+	if r.Exec == nil {
+		return nil
+	}
+	exec := r.Exec
+	return func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		return exec(ctx, name, args)
+	}
 }
 
 func defaultExec(ctx context.Context, bin string, args []string) ([]byte, error) {
@@ -178,7 +194,7 @@ func ParseOutput(out []byte, now time.Time) (Result, error) {
 	if err := json.Unmarshal(out, &w); err != nil {
 		return Result{}, fmt.Errorf("selftest 输出不是合法 JSON: %w", err)
 	}
-	res := Result{RanAt: ranAt(w.At, now), Failed: w.Failed, Skipped: w.Skipped, Cases: make([]Case, 0, len(w.Results))}
+	res := Result{RanAt: ranAt(w.At, now), Failed: w.Failed, Skipped: w.Skipped, Available: true, Cases: make([]Case, 0, len(w.Results))}
 	for _, c := range w.Results {
 		detail := c.Detail
 		if detail == "" {

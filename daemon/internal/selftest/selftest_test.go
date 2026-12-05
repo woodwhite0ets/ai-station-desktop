@@ -3,7 +3,6 @@ package selftest
 import (
 	"context"
 	"errors"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -103,14 +102,15 @@ func TestRunnerRunCachesAndSingleFlight(t *testing.T) {
 
 func TestRunnerExecFailure(t *testing.T) {
 	runner := &Runner{
+		Bin:     "selftest",
 		Timeout: time.Second,
 		Exec: func(ctx context.Context, bin string, args []string) ([]byte, error) {
 			return nil, errors.New("exit status 127")
 		},
 	}
 	res := runner.Get(context.Background())
-	if res.Error == "" || len(res.Cases) != 0 {
-		t.Fatalf("失败路径应返回 error 且无用例: %+v", res)
+	if res.Available || res.Reason == "" || len(res.Cases) != 0 {
+		t.Fatalf("失败路径应返回 available:false + reason 且无用例: %+v", res)
 	}
 
 	// 缺省参数应为 --json
@@ -120,22 +120,29 @@ func TestRunnerExecFailure(t *testing.T) {
 		}
 		return []byte(sample), nil
 	}}
-	if res := r2.Get(context.Background()); res.Error != "" {
+	if res := r2.Get(context.Background()); res.Reason != "" {
 		t.Fatalf("缺省参数路径失败: %+v", res)
 	}
 }
 
 func TestRunnerWithoutConfiguredCommand(t *testing.T) {
-	called := false
+	var calledBin string
 	r := &Runner{Timeout: time.Second, Exec: func(ctx context.Context, bin string, args []string) ([]byte, error) {
-		called = true
-		return nil, nil
+		if bin == "selftest" {
+			calledBin = bin
+		}
+		// 内置检查会调 systemctl：这里统一返回非零，等价于「单元未运行」
+		return nil, errors.New("inactive")
 	}}
 	res := r.Get(context.Background())
-	if called {
-		t.Fatal("未配置命令时不应执行任何子进程")
+	if calledBin != "" {
+		t.Fatal("未配置外部命令时不应执行 selftest")
 	}
-	if res.Error == "" || !strings.Contains(res.Error, "未配置") {
-		t.Fatalf("应如实说明未配置: %+v", res)
+	// 现在会跑内置检查：必须有用例，且状态是「能判定」
+	if len(res.Cases) == 0 {
+		t.Fatalf("未配外部命令应回落内置检查: %+v", res)
+	}
+	if !res.Available {
+		t.Fatalf("本机应能判定内置检查: %+v", res)
 	}
 }

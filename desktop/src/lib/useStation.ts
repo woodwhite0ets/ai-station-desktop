@@ -122,14 +122,18 @@ export function useStation() {
 
   const runSelftest = useCallback(async () => {
     if (loadSettings().forceMock) return
-    setState((s) => ({ ...s, selftest: { ...s.selftest, error: undefined } }))
+    setState((s) => ({ ...s, selftest: { ...s.selftest, available: true, reason: undefined } }))
     try {
       const result = await new StationClient(loadSettings()).runSelftest()
       setState((s) => ({ ...s, selftest: result }))
     } catch (err) {
       setState((s) => ({
         ...s,
-        selftest: { ...s.selftest, error: err instanceof Error ? err.message : '执行失败' },
+        selftest: {
+          ...s.selftest,
+          available: false,
+          reason: err instanceof Error ? err.message : '执行失败',
+        },
       }))
     }
   }, [])

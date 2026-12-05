@@ -15,15 +15,23 @@
 
 编译矩阵已实测：`linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64`、`windows/amd64`、`freebsd/amd64` 全部能 `go build`。
 
+### 开箱能力（无需配置）
+
+| 能力 | 缺配置时的行为 |
+|---|---|
+| 服务清单 | 自动发现 systemd + docker（`source: "discovered"`） |
+| 自检 | 内置四项检查（磁盘 / 内存 / SSH / 容器运行时） |
+| 日志 / 重启 | 只对清单内条目开放；关键通道（ssh、wireguard、网络栈）拒绝重启并说明 |
+
 ### 能力按环境降级，且有明确说明
 
 | 缺少的东西 | 表现 |
 |---|---|
-| `systemctl` | `/api/services` 带 `error: 未检测到 systemd…`，条目仍返回 |
-| `wg` 未安装 | `/api/wireguard` 带 `error: 未安装 wg…` |
-| `wg` 无权限 | `/api/wireguard` 带 `error: 无权读取 wg 状态（需要 root 或 CAP_NET_ADMIN）` |
-| 未配 `servicesPath` / 文件读不到 | `error: 未配置服务清单…` / `服务清单读不到：<路径>` |
-| 未配 `selftestBin` | `/api/selftest` 返回「未配置自检命令」 |
+| `systemctl` | `/api/services` 带 `available: false` + `reason`，条目仍返回；内置自检的 SSH 用例标「跳过」 |
+| `wg` 未安装 | `/api/wireguard` 带 `available: false` + `reason: 未安装 wg…` |
+| `wg` 无权限 | `/api/wireguard` 带 `available: false` + `reason: 无权读取 wg 状态…` |
+| 未配 `servicesPath` / 文件读不到 | 自动发现兜底；发现不到时 `available: false` + `reason` 说明是哪个文件 |
+| 未配 `selftestBin` | 跑内置自检（4 项），不是「没有能力」 |
 | 非 Linux（无 `/proc`） | 硬件字段返回 0，不伪造读数 |
 
 ## 2. 前端 `desktop/`

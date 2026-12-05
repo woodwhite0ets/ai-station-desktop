@@ -29,9 +29,14 @@ export type ServiceItem = {
   probeOk: boolean
   ports: number[]
   desc: string
+  /** inventory = 用户清单；discovered = 本机自动发现（契约 §6.1） */
+  source?: 'inventory' | 'discovered'
 }
 
-export type ServicesResponse = { items: ServiceItem[]; error?: string }
+/** 契约 §7：可选能力缺失时 200 + available:false + reason，绝不 5xx */
+export type ServicesResponse = { items: ServiceItem[]; available?: boolean; reason?: string }
+
+export type ServiceLogs = { id: string; lines: string[]; available?: boolean; reason?: string }
 
 export type WireguardPeer = {
   name: string
@@ -47,7 +52,8 @@ export type WireguardStatus = {
   interface: string
   listenPort: number
   peers: WireguardPeer[]
-  error?: string
+  available?: boolean
+  reason?: string
 }
 
 export type SelftestCase = { name: string; ok: boolean; detail: string }
@@ -58,7 +64,8 @@ export type SelftestResult = {
   failed: number
   skipped: number
   cases: SelftestCase[]
-  error?: string
+  available?: boolean
+  reason?: string
 }
 
 export type LinkItem = {

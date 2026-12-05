@@ -42,10 +42,10 @@ export function HealthPage({
         }
       />
 
-      {selftest.error ? (
+      {selftest.available === false && selftest.reason ? (
         <p className="border border-err/40 bg-err-dim px-3.5 py-2.5 text-[12px] text-err">
           <span className="mono mr-2 text-[10.5px] tracking-[0.12em]">ERROR</span>
-          {selftest.error}
+          {selftest.reason}
         </p>
       ) : null}
 
@@ -64,7 +64,9 @@ export function HealthPage({
                 className="flex gap-2.5 border-b border-line/60 px-4 py-2.5 last:border-0 hover:bg-panel-2/40"
               >
                 <span className="mt-0.5 shrink-0">
-                  {c.ok ? (
+                  {c.detail.startsWith('跳过') ? (
+                    <CircleDashed size={13} className="text-line-3" strokeWidth={1.6} />
+                  ) : c.ok ? (
                     <CheckCircle2 size={13} className="text-ok" strokeWidth={1.6} />
                   ) : (
                     <XCircle size={13} className="text-err" strokeWidth={1.6} />

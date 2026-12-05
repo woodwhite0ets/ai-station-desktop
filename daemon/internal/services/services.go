@@ -8,6 +8,7 @@ package services
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -28,13 +29,18 @@ type Item struct {
 	ProbeOk bool   `json:"probeOk"`
 	Ports   []int  `json:"ports"`
 	Desc    string `json:"desc"`
+	// Source 标记来源：inventory（用户清单）或 discovered（自动发现）。
+	Source string `json:"source,omitempty"`
 }
 
 // Response 是 GET /api/services 的响应体。
-// Error 只在「探活能力本身缺失」时出现（如没有 systemd），此时 Items 仍返回。
+//
+// 与契约 §7 的口径一致：能力不全时仍然 200，用 available/reason 说明，
+// 绝不 5xx，也绝不假装「全都挂了」。
 type Response struct {
-	Items []Item `json:"items"`
-	Error string `json:"error,omitempty"`
+	Items     []Item `json:"items"`
+	Available bool   `json:"available"`
+	Reason    string `json:"reason,omitempty"`
 }
 
 // rawItem 是清单文件的宽松形态：ports 既可能是数字也可能是 {port,bind}。
@@ -150,6 +156,8 @@ type Loader struct {
 	Runner       Runner
 	ProbeTimeout time.Duration
 	CacheTTL     time.Duration
+	// Discover 用于「没配清单」时自动发现本机服务（ARCHITECTURE §6.1）。
+	Discover *Discoverer
 
 	mu       sync.Mutex
 	cached   Response
@@ -173,18 +181,52 @@ func (l *Loader) Get() Response {
 }
 
 func (l *Loader) probe() Response {
+	resp := Response{Items: []Item{}, Available: true}
+
 	if strings.TrimSpace(l.Path) == "" {
-		return Response{Items: []Item{}, Error: "未配置服务清单（config.servicesPath），本机没有可展示的服务"}
+		return l.discoverFallback(resp, "未配置服务清单（config.servicesPath），以下为本机自动发现")
 	}
 	b, err := os.ReadFile(l.Path)
 	if err != nil {
-		// 路径配了但读不到：说清是哪个文件，别让使用者去猜。
-		return Response{Items: []Item{}, Error: "服务清单读不到：" + l.Path}
+		return l.discoverFallback(resp, "服务清单读不到："+l.Path+"，以下为本机自动发现")
 	}
 	raws, err := ParseInventory(b)
 	if err != nil {
-		return Response{Items: []Item{}, Error: err.Error()}
+		return Response{Items: []Item{}, Available: false, Reason: err.Error()}
 	}
+	items := l.probeItems(raws)
+	resp.Items = items
+	if av, ok := l.Runner.(interface{ Available() bool }); ok && !av.Available() {
+		hasUnits := false
+		for _, it := range items {
+			if it.Unit != "" {
+				hasUnits = true
+				break
+			}
+		}
+		if hasUnits {
+			resp.Available = false
+			resp.Reason = "未检测到 systemd（systemctl）：服务状态无法判定，已按 inactive 展示"
+		}
+	}
+	return resp
+}
+
+// discoverFallback 在清单缺失时用自动发现兜底；发现不到就如实返回空列表。
+func (l *Loader) discoverFallback(resp Response, reason string) Response {
+	if l.Discover == nil {
+		return Response{Items: []Item{}, Available: false, Reason: reason}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	items := l.Discover.Items(ctx)
+	if len(items) == 0 {
+		return Response{Items: []Item{}, Available: false, Reason: reason + "（自动发现同样没有结果）"}
+	}
+	return Response{Items: items, Available: true, Reason: reason}
+}
+
+func (l *Loader) probeItems(raws []rawItem) []Item {
 	items := make([]Item, len(raws))
 	var wg sync.WaitGroup
 	for i, r := range raws {
@@ -215,24 +257,22 @@ func (l *Loader) probe() Response {
 				ProbeOk: probeOK,
 				Ports:   ports,
 				Desc:    r.Desc,
+				Source:  "inventory",
 			}
 		}(i, r)
 	}
 	wg.Wait()
-	resp := Response{Items: items}
-	if av, ok := l.Runner.(interface{ Available() bool }); ok && !av.Available() {
-		hasUnits := false
-		for _, it := range items {
-			if it.Unit != "" {
-				hasUnits = true
-				break
-			}
-		}
-		if hasUnits {
-			resp.Error = "未检测到 systemd（systemctl）：服务状态无法判定，已按 inactive 展示"
+	return items
+}
+
+// Lookup 按 id 在清单里找一条（运维动作只认清单内的 id，不接受任意 unit 名）。
+func (l *Loader) Lookup(id string) (Item, bool) {
+	for _, it := range l.Get().Items {
+		if it.ID == id {
+			return it, true
 		}
 	}
-	return resp
+	return Item{}, false
 }
 
 func (l *Loader) probeTimeout() time.Duration {

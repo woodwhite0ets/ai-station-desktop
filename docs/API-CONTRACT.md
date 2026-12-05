@@ -33,7 +33,11 @@
 ```
 
 ## 3. `GET /api/services`
-读取配置项 `servicesPath`（或环境变量 `SERVICES_JSON_PATH`）指向的清单并探测实时状态。未配置时返回空 `items` 数组，不报错。
+读取配置项 `servicesPath`（或环境变量 `SERVICES_JSON_PATH`）指向的清单并探测实时状态。
+
+- 未配置清单或文件读不到时，自动发现本机 `systemd`（user / system）与 `docker ps` 服务兜底（`source: "discovered"`）。
+- 每项带 `source` 字段：`inventory`（用户清单）/ `discovered`（自动发现）。
+- 探活能力缺失（例如没有 `systemctl`）时仍然 `200`，用 `available: false` + `reason` 说明。
 ```json
 {
   "items": [
@@ -72,7 +76,10 @@
 
 ## 5. `GET /api/selftest` & `POST /api/selftest/run`
 读取最近一次或触发重新执行配置项 `selftestBin`（默认参数 `--json`）。
-未配置命令时返回 200 且带 `error` 字段说明「未配置」，不返回 5xx。
+
+- **未配置 `selftestBin` 时执行内置检查**（磁盘水位 < 85%、内存水位 < 90%、SSH 存活、容器运行时存活），仍返回同一结构。
+- 「跳过」类用例 `ok: false` 且 `detail` 以 `跳过` 开头，同时计入 `skipped`；`passed + failed + skipped == len(cases)`。
+- 连内置检查都无法判定时（无 `/proc`、无 `systemctl`）返回 `available: false` + `reason`，不返回 5xx。
 ```json
 {
   "ranAt": "2026-12-05T22:37:00+08:00",

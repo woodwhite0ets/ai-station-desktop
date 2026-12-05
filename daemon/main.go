@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -148,6 +149,7 @@ type server struct {
 	cfg      settings.Config
 	sampler  *sysinfo.Sampler
 	svc      *services.Loader
+	ops      *services.Ops
 	wg       *wireguard.Reader
 	selfTest *selftest.Runner
 	links    *links.Store
@@ -156,15 +158,18 @@ type server struct {
 func newServer(cfg settings.Config) *server {
 	sampler := sysinfo.NewSampler()
 	sampler.Start()
+	loader := &services.Loader{
+		Path:         cfg.ServicesPath,
+		Runner:       services.ExecRunner{},
+		ProbeTimeout: 700 * time.Millisecond,
+		CacheTTL:     3 * time.Second,
+		Discover:     &services.Discoverer{},
+	}
 	return &server{
-		cfg:     cfg,
-		sampler: sampler,
-		svc: &services.Loader{
-			Path:         cfg.ServicesPath,
-			Runner:       services.ExecRunner{},
-			ProbeTimeout: 700 * time.Millisecond,
-			CacheTTL:     3 * time.Second,
-		},
+		cfg:      cfg,
+		sampler:  sampler,
+		svc:      loader,
+		ops:      &services.Ops{Loader: loader},
 		wg:       &wireguard.Reader{Iface: cfg.WGInterface, Dumper: wireguard.ExecDumper{}, Names: cfg.WGPeerNames},
 		selfTest: &selftest.Runner{Bin: cfg.SelftestBin, Args: cfg.SelftestArgs, Timeout: cfg.SelftestTimeoutDuration()},
 		links:    &links.Store{Path: cfg.LinksPath},
@@ -182,6 +187,8 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("GET /api/wireguard", s.handleWireguard)
 	mux.HandleFunc("GET /api/selftest", s.handleSelftestGet)
 	mux.HandleFunc("POST /api/selftest/run", s.handleSelftestRun)
+	mux.HandleFunc("GET /api/services/{id}/logs", s.handleServiceLogs)
+	mux.HandleFunc("POST /api/services/{id}/restart", s.handleServiceRestart)
 	mux.HandleFunc("GET /api/links", s.handleLinksGet)
 	mux.HandleFunc("PUT /api/links", s.handleLinksPut)
 	return s.cors(s.auth(mux))
@@ -288,6 +295,55 @@ func (s *server) handleOverview(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) handleServices(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.svc.Get())
+}
+
+// handleServiceLogs 返回白名单服务（=清单内）的最近日志，行数上限 200。
+func (s *server) handleServiceLogs(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	lines := 50
+	if v := r.URL.Query().Get("lines"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			lines = n
+		}
+	}
+	item, out, err := s.ops.Logs(r.Context(), id, lines)
+	switch {
+	case errors.Is(err, services.ErrNotFound):
+		writeErr(w, http.StatusNotFound, "服务不在清单内："+id)
+		return
+	case err != nil && errors.Is(err, services.ErrUnavailable):
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id": item.ID, "lines": []string{}, "available": false, "reason": err.Error(),
+		})
+		return
+	case err != nil && len(out) == 0:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id": item.ID, "lines": []string{}, "available": false, "reason": "读不到日志：" + err.Error(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": item.ID, "lines": out, "available": true})
+}
+
+// handleServiceRestart 只重启清单内、且不在黑名单里的服务。
+func (s *server) handleServiceRestart(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	item, err := s.ops.Restart(r.Context(), id)
+	switch {
+	case errors.Is(err, services.ErrNotFound):
+		writeErr(w, http.StatusNotFound, "服务不在清单内："+id)
+		return
+	case errors.Is(err, services.ErrForbidden):
+		writeErr(w, http.StatusForbidden, err.Error())
+		return
+	case errors.Is(err, services.ErrUnavailable):
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "id": item.ID, "available": false, "reason": err.Error()})
+		return
+	case err != nil:
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "id": item.ID, "reason": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": item.ID})
 }
 
 func (s *server) handleWireguard(w http.ResponseWriter, r *http.Request) {

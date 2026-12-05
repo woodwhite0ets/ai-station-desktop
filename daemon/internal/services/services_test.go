@@ -130,14 +130,17 @@ func TestLoaderMissingFileDegrades(t *testing.T) {
 	if len(resp.Items) != 0 {
 		t.Fatalf("缺失文件应返回空列表，得到 %d", len(resp.Items))
 	}
-	if !strings.Contains(resp.Error, "读不到") {
-		t.Fatalf("应说明哪个文件读不到: %q", resp.Error)
+	if resp.Available {
+		t.Fatal("清单读不到时 available 应为 false")
+	}
+	if !strings.Contains(resp.Reason, "读不到") {
+		t.Fatalf("应说明哪个文件读不到: %q", resp.Reason)
 	}
 
 	// 完全没配路径
 	l2 := &Loader{Runner: fakeRunner{}, CacheTTL: time.Minute}
-	if resp := l2.Get(); !strings.Contains(resp.Error, "servicesPath") {
-		t.Fatalf("未配置路径应给出提示: %q", resp.Error)
+	if resp := l2.Get(); !strings.Contains(resp.Reason, "servicesPath") {
+		t.Fatalf("未配置路径应给出提示: %q", resp.Reason)
 	}
 }
 
@@ -154,7 +157,7 @@ func TestLoaderExplainsMissingSystemd(t *testing.T) {
 	}
 	l := &Loader{Path: path, Runner: unavailableRunner{}, CacheTTL: time.Minute}
 	resp := l.Get()
-	if resp.Error == "" || !strings.Contains(resp.Error, "systemd") {
+	if resp.Reason == "" || !strings.Contains(resp.Reason, "systemd") {
 		t.Fatalf("没有 systemd 时应给出说明: %+v", resp)
 	}
 	if len(resp.Items) != 1 {
@@ -166,8 +169,8 @@ func TestLoaderExplainsMissingSystemd(t *testing.T) {
 		t.Fatal(err)
 	}
 	l2 := &Loader{Path: path, Runner: unavailableRunner{}, CacheTTL: time.Minute}
-	if resp := l2.Get(); resp.Error != "" {
-		t.Fatalf("没有 unit 时不必提示 systemd: %q", resp.Error)
+	if resp := l2.Get(); resp.Reason != "" {
+		t.Fatalf("没有 unit 时不必提示 systemd: %q", resp.Reason)
 	}
 }
 

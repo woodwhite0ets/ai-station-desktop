@@ -1,4 +1,7 @@
+import { useState } from 'react'
 import { Activity, ArrowUpRight } from 'lucide-react'
+import type { ServiceItem } from '../api/types'
+import { ServiceDrawer } from '../components/ServiceDrawer'
 import type { LinksFile, Overview as OverviewData, ServicesResponse } from '../api/types'
 import type { LinkProbe } from '../lib/useLinkHealth'
 import { MetricRing, ReadoutBar } from '../components/MetricRing'
@@ -23,6 +26,7 @@ export function OverviewPage({
   probes: Record<string, LinkProbe>
   onSaveLinks: (next: LinksFile) => void
 }) {
+  const [opened, setOpened] = useState<ServiceItem | null>(null)
   const { cpu, memory, disks, summary } = overview
   const primaryDisk = disks[0]
   const healthy = services.items.filter((it) => it.active && it.probeOk).length
@@ -105,9 +109,9 @@ export function OverviewPage({
           }
           bodyClassName="p-0"
         >
-          {services.error ? (
+          {services.available === false && services.reason ? (
             <p className="border-b border-warn/30 bg-warn-dim px-4 py-2 text-[11.5px] leading-relaxed text-warn">
-              {services.error}
+              {services.reason}
             </p>
           ) : null}
           <div className="max-h-[330px] overflow-y-auto">
@@ -124,12 +128,22 @@ export function OverviewPage({
                 {services.items.map((it) => {
                   const state = it.active && it.probeOk ? 'ok' : it.active ? 'warn' : 'fail'
                   return (
-                    <tr key={it.id} className="border-b border-line/60 last:border-0 hover:bg-panel-2/50">
+                    <tr
+                      key={it.id}
+                      onClick={() => setOpened(it)}
+                      className="cursor-pointer border-b border-line/60 last:border-0 hover:bg-panel-2/50"
+                      title="查看日志 / 重启"
+                    >
                       <td className="py-2 pl-4">
                         <StatusDot state={state} pulse={state === 'ok'} />
                       </td>
                       <td className="py-2">
-                        <p className="mono text-[12px] text-ink">{it.id}</p>
+                        <p className="mono flex items-center gap-1.5 text-[12px] text-ink">
+                          {it.id}
+                          {it.source === 'discovered' ? (
+                            <span className="mono border border-line px-1 text-[9px] text-line-3">发现</span>
+                          ) : null}
+                        </p>
                         <p className="text-[11px] leading-snug text-faint">{it.desc}</p>
                       </td>
                       <td className="py-2">
@@ -155,6 +169,8 @@ export function OverviewPage({
           </div>
         </Panel>
       </div>
+
+      {opened ? <ServiceDrawer item={opened} onClose={() => setOpened(null)} /> : null}
 
       <p className="meta flex items-center gap-1.5 text-line-3">
         <ArrowUpRight size={11} />

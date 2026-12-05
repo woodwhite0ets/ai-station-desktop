@@ -75,6 +75,18 @@ location /     { proxy_pass http://127.0.0.1:4190; proxy_set_header Host $host; 
 - 只监听 `127.0.0.1` 的服务，别的设备访问不到：要么让它绑 `0.0.0.0`（并放行防火墙），
   要么由本机反代成子路径/子域，要么走 SSH 隧道
 
+## 5.2 开箱能力（不需要配置就有的）
+
+| 能力 | 行为 |
+|---|---|
+| **服务自动发现** | 没配 `servicesPath`（或文件读不到）时，自动发现 `systemctl list-units --state=running`（user + system）与 `docker ps`，条目带 `source: "discovered"`；内部单元（`systemd-*`、`dbus`、`cron` 等）已过滤 |
+| **内置自检** | 没配 `selftestBin` 时跑内置四项：根分区水位 < 85%、内存水位 < 90%、SSH 存活、容器运行时存活（没装 docker 记为「跳过」） |
+| **日志查看** | `GET /api/services/{id}/logs?lines=50`（上限 200）：systemd 走 `journalctl -u`，docker 走 `docker logs --tail`。**只认清单内的 id**，URL 里的字符串不会直接进命令 |
+| **受控重启** | `POST /api/services/{id}/restart`：白名单 = 清单内的服务，且**禁止**重启 `ssh/sshd`、`wg-quick@*`、`wireguard`、`network*`、`systemd-networkd`、`firewalld`、`ufw`、`containerd`、`docker.socket`，也禁止 `kind: "cmd"` 条目 |
+| **静态分发** | `just release-daemon` → `dist-bin/ai-stationd-linux-{amd64,arm64}`（`CGO_ENABLED=0`，零运行时依赖，约 7 MB） |
+
+运维动作需要权限：system 单元要 root，user 单元要同一用户的会话总线；权限不足时按 `available: false` + `reason` 返回，不报 5xx。
+
 ## 6. 常见问题
 
 | 现象 | 原因 / 处理 |
@@ -83,5 +95,7 @@ location /     { proxy_pass http://127.0.0.1:4190; proxy_set_header Host $host; 
 | `/api/selftest` 返回「未配置自检命令」 | `selftestBin` 为空，或服务里 PATH 找不到它（用绝对路径） |
 | `/api/wireguard` 带 `error` | 非 root 读不到 wg 状态；给 `CAP_NET_ADMIN` 或用 root 跑 |
 | 界面显示 MOCK | 前端没连上 daemon：同源部署检查反代，直连检查地址与 Token |
+| 重启按钮是灰的 | 该服务在黑名单里（SSH / WireGuard / 网络栈），到本机终端处理 |
+| 服务状态全是「未运行」 | 本机没有 systemd：`/api/services` 会带 `available:false` 说明原因 |
 | 点了卡片打开是错误页 | 链接地址不可达：确认服务的监听地址（回环 vs 0.0.0.0）与端口，或改成反代后的地址 |
 | 改了 `config/*.example.json` 后二进制模板没变 | 跑 `just sync-assets`（内嵌样例由 `just check` 校验一致性） |

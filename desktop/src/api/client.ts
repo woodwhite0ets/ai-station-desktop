@@ -3,6 +3,7 @@ import type {
   LinksFile,
   Overview,
   SelftestResult,
+  ServiceLogs,
   ServicesResponse,
   WireguardStatus,
 } from './types'
@@ -109,6 +110,18 @@ export class StationClient {
 
   runSelftest() {
     return this.request<SelftestResult>('/api/selftest/run', { method: 'POST' }, 200_000)
+  }
+
+  serviceLogs(id: string, lines = 50) {
+    return this.request<ServiceLogs>(`/api/services/${encodeURIComponent(id)}/logs?lines=${lines}`)
+  }
+
+  restartService(id: string) {
+    return this.request<{ ok: boolean; id: string; reason?: string }>(
+      `/api/services/${encodeURIComponent(id)}/restart`,
+      { method: 'POST' },
+      20_000,
+    )
   }
 
   links() {

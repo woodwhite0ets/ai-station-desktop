@@ -22,10 +22,10 @@ export function NetworkPage({ wireguard }: { wireguard: WireguardStatus }) {
         }
       />
 
-      {wireguard.error ? (
+      {wireguard.available === false && wireguard.reason ? (
         <p className="border border-warn/40 bg-warn-dim px-3.5 py-2.5 text-[12px] text-warn">
           <span className="mono mr-2 text-[10.5px] tracking-[0.12em]">降级</span>
-          {wireguard.error}
+          {wireguard.reason}
           <span className="ml-2 text-faint">
             （daemon 需要 root 或 CAP_NET_ADMIN 才能读 wg 状态；其余接口不受影响）
           </span>
@@ -80,7 +80,7 @@ export function NetworkPage({ wireguard }: { wireguard: WireguardStatus }) {
             {wireguard.peers.length === 0 ? (
               <tr>
                 <td colSpan={6} className="hatch px-4 py-10 text-center text-[12px] text-faint">
-                  {wireguard.error ? '读不到设备列表（见上方降级提示）' : '还没有已配对的设备'}
+                  {wireguard.available === false && wireguard.reason ? '读不到设备列表（见上方降级提示）' : '还没有已配对的设备'}
                 </td>
               </tr>
             ) : null}

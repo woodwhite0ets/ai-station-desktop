@@ -56,6 +56,7 @@ location /     { proxy_pass http://127.0.0.1:4190; proxy_set_header Host $host; 
 ### 4. 界面
 
 - 5 个页面：驾驶舱 / 网络 / 项目 / 自检与备份 / 设置；左侧栏显示连接状态（LIVE / MOCK）
+- 服务矩阵点任意一行 → 查看最近日志（`journalctl` / `docker logs`）、按白名单重启（SSH / WireGuard / 网络栈被拒绝并说明原因）
 - **常用网页启动台**：分组卡片、`Ctrl+1..9` 直达、增删改、拖拽排序；离线改动存本机，连上 daemon 后原子写回
 - 默认链接直接读 `config/links.example.json`（编译进 daemon 的样例同源，`just check` 校验一致），前端不另抄一份
 - 视觉令牌对齐木白官网深色版：墨黑底 `#0d0f11`、银灰强调 `#a9bcc3`、青绿信号色 `#7fcbb9`、零圆角、1px 线、mono 元数据（见 `docs/ARCHITECTURE.md` 第 4.1 节）

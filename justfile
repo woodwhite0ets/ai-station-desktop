@@ -17,6 +17,12 @@ sync-assets:
 check-assets:
     python3 scripts/check-examples.py
 
+# 单二进制静态分发（ARCHITECTURE §6.5）：零运行时依赖，直接丢到任意 Linux
+release-daemon:
+    cd daemon && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../dist-bin/ai-stationd-linux-amd64 .
+    cd daemon && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o ../dist-bin/ai-stationd-linux-arm64 .
+    @ls -lh dist-bin/
+
 check: check-assets
     @if [ -f daemon/go.mod ]; then (cd daemon && go vet ./... && go test ./...); fi
     @if [ -f desktop/package.json ]; then (cd desktop && npm run build); fi

@@ -25,12 +25,14 @@ type Peer struct {
 	Online             bool   `json:"online"`
 }
 
-// Status 是 GET /api/wireguard 的响应体。Error 仅在后端不可读时出现。
+// Status 是 GET /api/wireguard 的响应体。
+// 契约 §7：组件缺失/无权限时返回 200 + available:false + reason，绝不 5xx。
 type Status struct {
 	Interface  string `json:"interface"`
 	ListenPort int    `json:"listenPort"`
 	Peers      []Peer `json:"peers"`
-	Error      string `json:"error,omitempty"`
+	Available  bool   `json:"available"`
+	Reason     string `json:"reason,omitempty"`
 }
 
 // OnlineWindowSec：最近一次握手在此窗口内视为在线。
@@ -112,14 +114,16 @@ func (r *Reader) Get() Status {
 	if iface == "" {
 		iface = "wg0"
 	}
-	st := Status{Interface: iface, Peers: []Peer{}}
+	st := Status{Interface: iface, Peers: []Peer{}, Available: true}
 	if r.Dumper == nil {
-		st.Error = "wg 探针未配置"
+		st.Available = false
+		st.Reason = "wg 探针未配置"
 		return st
 	}
 	out, err := r.Dumper.Dump(iface)
 	if err != nil {
-		st.Error = normalizeErr(err)
+		st.Available = false
+		st.Reason = normalizeErr(err)
 		return st
 	}
 	now := time.Now()
@@ -148,7 +152,7 @@ func normalizeErr(err error) string {
 //	<privkey> <pubkey> <listenPort> <fwmark>
 //	<pubkey> <psk> <endpoint> <allowed-ips> <latest-handshake> <rx> <tx> <keepalive>
 func ParseDump(iface, dump string, names map[string]string, now time.Time) Status {
-	st := Status{Interface: iface, Peers: []Peer{}}
+	st := Status{Interface: iface, Peers: []Peer{}, Available: true}
 	lines := strings.Split(strings.TrimRight(dump, "\n"), "\n")
 	if len(lines) == 0 || strings.TrimSpace(lines[0]) == "" {
 		return st

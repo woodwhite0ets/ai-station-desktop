@@ -7,3 +7,4 @@ target/
 .env*
 config/links.local.json
 daemon/ai-stationd
+dist-bin/
