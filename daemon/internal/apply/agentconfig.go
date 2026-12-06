@@ -178,13 +178,17 @@ func (r *runner) agentsPhase(ctx context.Context) string {
 		r.printf("  ! %s\n", r.res.AgentsSkipped)
 		return ""
 	}
+	r.rememberSecret(gw.Key)
 	r.printf("  网关：%s（key 取自 %s，值一律打码）\n", gw.BaseURL, gw.Note)
 
 	var failed []string
 	for _, a := range todo {
 		if err := r.wireAgent(ctx, a, gw); err != nil {
+			// 错误经 redactError 过一遍：即使某条文案里不小心拼了值，也不会打到终端。
+			err = r.redactError(err)
 			r.printf("  ✗ %s：%s\n", a.ID, err.Error())
-			failed = append(failed, a.ID+":"+err.Error())
+			r.res.AgentsFailed = append(r.res.AgentsFailed, a.ID)
+			failed = append(failed, a.ID+"（"+err.Error()+"）")
 			continue
 		}
 		r.res.Agents = append(r.res.Agents, a.ID)
@@ -193,7 +197,7 @@ func (r *runner) agentsPhase(ctx context.Context) string {
 		}
 	}
 	if len(failed) > 0 {
-		return "agent 接线失败：" + strings.Join(failed, "；")
+		return "agent 接线失败 " + fmt.Sprintf("%d/%d", len(failed), len(todo)) + "：" + strings.Join(failed, "；")
 	}
 	return ""
 }
@@ -261,7 +265,17 @@ func (r *runner) wireAgent(ctx context.Context, a *agents.Agent, gw gateway) err
 		r.printf("     %s = %s\n", k, redactValue(a, k, values[k], gw))
 	}
 
-	old, exists, err := readFileIfExists(path)
+	// 配置文件是软链时（stow / chezmoi 管的 dotfiles），写到它指向的真实文件，
+	// **不替换软链本身**——否则用户眼里「配置改了、仓库里没变」，软链还被换成了普通文件。
+	writePath, err := resolveWriteTarget(path)
+	if err != nil {
+		return err
+	}
+	if writePath != path {
+		r.printf("     目标：%s 是符号链接 → 实际写 %s（链接本身保持不动）\n", path, writePath)
+	}
+
+	old, exists, err := readFileIfExists(writePath)
 	if err != nil {
 		return err
 	}
@@ -288,15 +302,22 @@ func (r *runner) wireAgent(ctx context.Context, a *agents.Agent, gw gateway) err
 	// 目标文件已存在时的权限（契约 §2.6 规则 5）。
 	mode := os.FileMode(0o600)
 	if exists {
-		if fi, statErr := os.Stat(path); statErr == nil {
+		if fi, statErr := os.Stat(writePath); statErr == nil {
 			mode = fi.Mode().Perm()
 		}
 	}
-	if existingHasKey := exists && secret; existingHasKey && mode != 0o600 {
+	// 含 key 的文件必须是 0600。**说了就做**：即使这次不需要写内容，
+	// 「已是目标值、但权限还是 0644」正是最容易把明文 key 留在盘上的情形。
+	if exists && secret && mode != 0o600 {
 		if r.opt.DryRun {
-			r.printf("     权限：%04o → 0600（真跑时会收紧：这次要写的值里有网关 key）\n", mode)
+			r.printf("     权限：%04o → 0600（真跑时会 chmod：文件里有网关 key）\n", mode)
 		} else {
-			r.printf("     权限：%04o → 0600（这次要写的值里有网关 key）\n", mode)
+			if err := os.Chmod(writePath, 0o600); err != nil {
+				return fmt.Errorf("权限收紧失败（%s，%04o → 0600）：%w", writePath, mode, err)
+			}
+			r.printf("     权限：%04o → 0600（已 chmod：文件里有网关 key）\n", mode)
+			// 契约 §2.6 规则 5：原权限要记进日志（审计行只记事实，不记文件内容）。
+			r.audit(a.ID+"/config", fmt.Sprintf("chmod 0600（原 %04o）%s", mode, writePath), nil, 0, 0)
 		}
 		mode = 0o600
 	}
@@ -306,8 +327,11 @@ func (r *runner) wireAgent(ctx context.Context, a *agents.Agent, gw gateway) err
 
 	if !changed {
 		r.printf("     已是目标值：不写、不备份（幂等）\n")
+		if a.Configure.Format == agents.FormatJSONMerge {
+			r.printf("     （内容已是目标值；JSON 一旦重写会按库的顺序排键、缩进统一 2 空格）\n")
+		}
 	} else if r.opt.DryRun {
-		backup := path + ".bak-" + r.now().UTC().Format("20060102T150405Z")
+		backup := writePath + ".bak-" + r.now().UTC().Format("20060102T150405Z")
 		action := "将写入"
 		if exists {
 			action = "将备份到 " + backup + " 再写入"
@@ -315,21 +339,25 @@ func (r *runner) wireAgent(ctx context.Context, a *agents.Agent, gw gateway) err
 		r.printf("     %s（新文件权限 %04o）\n", action, mode)
 	} else {
 		if exists {
-			backup := path + ".bak-" + r.now().UTC().Format("20060102T150405Z")
+			backup := writePath + ".bak-" + r.now().UTC().Format("20060102T150405Z")
 			if err := fsutil.WriteAtomically(backup, old, 0o600); err != nil {
 				return fmt.Errorf("备份失败（%s）：%w", backup, err)
 			}
 			r.printf("     已备份：%s（0600）\n", backup)
 		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		if err := os.MkdirAll(filepath.Dir(writePath), 0o700); err != nil {
 			return err
 		}
-		if err := fsutil.WriteAtomically(path, next, mode); err != nil {
-			return fmt.Errorf("写入失败（%s）：%w", path, err)
+		if err := fsutil.WriteAtomically(writePath, next, mode); err != nil {
+			return fmt.Errorf("写入失败（%s）：%w", writePath, err)
 		}
 		r.printf("     已写入（%04o）\n", mode)
-		if a.Configure.Format == agents.FormatTOMLMerge || a.Configure.Format == agents.FormatYAMLMerge {
+		switch a.Configure.Format {
+		case agents.FormatTOMLMerge, agents.FormatYAMLMerge:
 			r.printf("     注意：%s 是文本级合并，只改动点名的键，其余行（含注释）保持原样\n", a.Configure.Format)
+		case agents.FormatJSONMerge:
+			// 契约 §2.6 规则 1 要求「输出里告知这一点」：JSON 是整文件重写。
+			r.printf("     注意：json-merge 会按库的顺序重排键、缩进统一 2 空格；原文在这一步的备份里\n")
 		}
 	}
 
@@ -417,7 +445,8 @@ func readFileIfExists(path string) ([]byte, bool, error) {
 // mergeJSON 严格按 encoding/json 解析：**不接受 // 注释与尾逗号**，遇到就算解析失败（契约 §2.6 规则 1）。
 //
 // 用 UseNumber 读，避免把 user 的 1e6 / 整数读成 float64 再写回去变成 1000000：
-// 未点名的键**一个字节都不该变**。
+// **未点名的键与值不变**（注意：JSON 是整文件重写，文本层面会按库的顺序重排键、缩进统一 2 空格，
+// 原文靠备份保留——别把「值不变」当成「一个字节都不变」）。
 func mergeJSON(old []byte, set map[string]string) ([]byte, bool, error) {
 	doc := map[string]any{}
 	if len(bytes.TrimSpace(old)) > 0 {
@@ -559,10 +588,14 @@ func lineCol(body []byte, offset int64) (line, col int) {
 var envLinePattern = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)[ \t]*=(.*)$`)
 
 func mergeEnvAppend(old []byte, set map[string]string) ([]byte, bool, error) {
-	existing := map[string]string{}
-	for _, line := range strings.Split(string(old), "\n") {
+	type envHit struct {
+		value string
+		line  int
+	}
+	existing := map[string]envHit{}
+	for i, line := range strings.Split(string(old), "\n") {
 		if m := envLinePattern.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
-			existing[m[1]] = strings.TrimSpace(m[2])
+			existing[m[1]] = envHit{value: strings.TrimSpace(m[2]), line: i + 1}
 		}
 	}
 	keys := make([]string, 0, len(set))
@@ -571,20 +604,22 @@ func mergeEnvAppend(old []byte, set map[string]string) ([]byte, bool, error) {
 	}
 	sort.Strings(keys)
 
+	// 冲突文案**只报键名与行号，不拼任何值**：配方要的值可能就是网关 key，
+	// 用户已有的值往往也是 key。契约 §2.6 规则 7：key 绝不进日志、不进任何输出。
 	var conflicts []string
 	var add []string
 	for _, k := range keys {
 		if cur, ok := existing[k]; ok {
-			if cur == set[k] {
+			if cur.value == set[k] {
 				continue
 			}
-			conflicts = append(conflicts, fmt.Sprintf("%s 现在是 %q，配方要 %q", k, cur, set[k]))
+			conflicts = append(conflicts, fmt.Sprintf("%s（第 %d 行）的值与配方要的不同", k, cur.line))
 			continue
 		}
 		add = append(add, k+"="+set[k])
 	}
 	if len(conflicts) > 0 {
-		return nil, false, fmt.Errorf("与已有环境变量冲突，停手（不改用户已有值）：%s", strings.Join(conflicts, "；"))
+		return nil, false, fmt.Errorf("与已有环境变量冲突，停手（不改用户已有值，也不打印任何一侧的值）：%s", strings.Join(conflicts, "；"))
 	}
 	if len(add) == 0 {
 		return old, false, nil
@@ -797,4 +832,48 @@ func joinInts(list []int) string {
 		parts = append(parts, strconv.Itoa(n+1))
 	}
 	return strings.Join(parts, "、")
+}
+
+// resolveWriteTarget 处理「配置文件是软链」这件事（stow / chezmoi 管的 dotfiles 很常见）。
+//
+// 返回真正该写的物理路径：
+//   - 不是软链 → 原路径；
+//   - 是软链 → 顺着读到底（最多 16 层，防环），写到**目标文件**；
+//     目标还不存在（悬空链接）时，就写到它将要出现的位置，链接本身保持不动。
+//
+// 为什么不能直接 rename 到软链路径：`fsutil.WriteAtomically` 是「临时文件 + rename」，
+// rename 到软链路径会把**软链本身**换成普通文件，用户仓库里的真文件反而没被改。
+func resolveWriteTarget(path string) (string, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return path, nil
+		}
+		return "", fmt.Errorf("看不到 %s：%w", path, err)
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		return path, nil
+	}
+	target := path
+	for i := 0; i < 16; i++ {
+		link, err := os.Readlink(target)
+		if err != nil {
+			return "", fmt.Errorf("读不了符号链接 %s：%w", target, err)
+		}
+		if !filepath.IsAbs(link) {
+			link = filepath.Join(filepath.Dir(target), link)
+		}
+		target = filepath.Clean(link)
+		next, err := os.Lstat(target)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return target, nil // 悬空链接：写到它指向的位置
+			}
+			return "", fmt.Errorf("看不到 %s 指向的 %s：%w", path, target, err)
+		}
+		if next.Mode()&os.ModeSymlink == 0 {
+			return target, nil
+		}
+	}
+	return "", fmt.Errorf("符号链接层数超过 16（%s）：不猜，停手", path)
 }

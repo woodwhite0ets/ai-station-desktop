@@ -269,21 +269,14 @@ func (r *runner) degradedStart(ctx context.Context, recipe *stack.Recipe, execPa
 		return err
 	}
 	logPath := filepath.Join(filepath.Dir(pidPath), unitName+".log")
-	logFile, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	start := r.startFn
+	if start == nil {
+		start = defaultStartDetached
+	}
+	pid, err := start(execPath, args, r.unitEnv(svc), logPath)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = logFile.Close() }()
-	// 故意不用 CommandContext：这条进程要活过本次装配（ctx 结束时不该被杀）。
-	cmd := exec.Command(execPath, args...)
-	cmd.Env = r.unitEnv(svc)
-	cmd.Stdout, cmd.Stderr = logFile, logFile
-	execute.DetachFromTerminal(cmd)
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("降级启动失败（%s）：%w", execPath, err)
-	}
-	pid := cmd.Process.Pid
-	_ = cmd.Process.Release()
 	if err := os.WriteFile(pidPath, []byte(strconv.Itoa(pid)), 0o600); err != nil {
 		return err
 	}
@@ -291,6 +284,28 @@ func (r *runner) degradedStart(ctx context.Context, recipe *stack.Recipe, execPa
 	r.printf("  service: ! 本机没有 systemd，已降级直接后台启动（pid %d，日志 %s）——不随开机自启\n", pid, logPath)
 	r.audit(recipe.ID+"/service", "降级启动 "+unitName, []string{execPath}, 0, 0)
 	return nil
+}
+
+// defaultStartDetached 是降级启动的进程拉起：新会话 + 输出落日志 + 不等它。
+//
+// 故意不用 CommandContext：这条进程要活过本次装配（ctx 结束时不该被杀）。
+// 做成可注入的（runner.startFn）只为一件事——测试要能在不真的起进程的前提下验降级路径。
+func defaultStartDetached(execPath string, args, env []string, logPath string) (int, error) {
+	logFile, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = logFile.Close() }()
+	cmd := exec.Command(execPath, args...)
+	cmd.Env = env
+	cmd.Stdout, cmd.Stderr = logFile, logFile
+	execute.DetachFromTerminal(cmd)
+	if err := cmd.Start(); err != nil {
+		return 0, fmt.Errorf("降级启动失败（%s）：%w", execPath, err)
+	}
+	pid := cmd.Process.Pid
+	_ = cmd.Process.Release()
+	return pid, nil
 }
 
 // unitEnv 是子进程的环境：PATH 用装配时的值（user unit 不继承登录 shell 的 PATH 同理）。

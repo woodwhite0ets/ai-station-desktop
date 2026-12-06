@@ -113,7 +113,9 @@ type Result struct {
 	Manual []string `json:"manual"`
 	// Degraded 是没有 systemd、改成直接后台启动的 unit（契约没说清，见 service.go）。
 	Degraded []string `json:"degraded"`
-	Agents   []string `json:"agents"`
+	// Agents 是接线成功的 agent；AgentsFailed 是这次失败的（失败 ⇒ 整次装配失败）。
+	Agents       []string `json:"agents"`
+	AgentsFailed []string `json:"agentsFailed,omitempty"`
 	// AgentsSkipped 说明「服务装完了，但 agent 没接线」的原因（契约 §2.6 规则 7）。
 	AgentsSkipped string   `json:"agentsSkipped,omitempty"`
 	Failed        string   `json:"failed,omitempty"`
@@ -162,6 +164,15 @@ type runner struct {
 	sdReady *bool
 	// statuses 是 detectAll 的结果：agent 接线要靠它判断「网关在不在」（契约 §2.6 规则 7）。
 	statuses map[string]stack.Status
+	// componentFailed / agentFailed 分开记：汇总要说清失败发生在哪一段，
+	// 「组件全绿」不能代表「整条链路绿」。
+	componentFailed string
+	agentFailed     string
+	// startFn 是降级启动的进程拉起（测试注入替身；生产见 service.go 的 defaultStartDetached）。
+	startFn func(execPath string, args, env []string, logPath string) (int, error)
+	// secrets 是本次装配见过的敏感值（目前只有网关 key）。所有面向用户/日志的文本
+	// 在输出前都过一遍 redact：这是**兜底**，不是唯一防线——错误文案本身也不许拼值。
+	secrets []string
 }
 
 func newRunner(opt Options) (*runner, error) {
@@ -245,13 +256,48 @@ func defaultStateDir() string {
 }
 
 func (r *runner) printf(format string, args ...any) {
-	fmt.Fprintf(r.out, format, args...)
+	fmt.Fprint(r.out, r.redact(fmt.Sprintf(format, args...)))
 }
 
 func (r *runner) warnf(format string, args ...any) {
-	msg := fmt.Sprintf(format, args...)
+	msg := r.redact(fmt.Sprintf(format, args...))
 	r.res.Warnings = append(r.res.Warnings, strings.TrimSpace(msg))
-	fmt.Fprintf(r.errw, "%s\n", msg)
+	fmt.Fprint(r.errw, msg+"\n")
+}
+
+// rememberSecret 登记一个敏感值：之后任何经过 printf/fprintf 的文本都会被它打码。
+func (r *runner) rememberSecret(secret string) {
+	if strings.TrimSpace(secret) == "" {
+		return
+	}
+	for _, s := range r.secrets {
+		if s == secret {
+			return
+		}
+	}
+	r.secrets = append(r.secrets, secret)
+}
+
+// redact 把已知敏感值换成 ***（契约 §2.6 规则 7：key 绝不进日志、进度、错误、dry-run）。
+//
+// 放在输出这一层是**兜底**：正确的写法是错误文案根本不拼值（见 mergeEnvAppend）。
+// 两道一起上，任何一处漏拼都不会把 key 送到终端。
+func (r *runner) redact(s string) string {
+	for _, secret := range r.secrets {
+		if secret == "" {
+			continue
+		}
+		s = strings.ReplaceAll(s, secret, agents.RedactedValue)
+	}
+	return s
+}
+
+// redactError 给返回给调用方的错误也过一遍打码（错误会被拼进汇总与 Result）。
+func (r *runner) redactError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return errors.New(r.redact(err.Error()))
 }
 
 func (r *runner) rule(title string) {
@@ -322,13 +368,20 @@ func (r *runner) run(ctx context.Context) (Result, error) {
 		if err := r.applyComponent(runCtx, recipe, st); err != nil {
 			r.printf("  ✗ %s\n", err.Error())
 			r.res.Components = append(r.res.Components, ComponentResult{ID: step.ID, Status: "失败", Detail: err.Error()})
-			failed = step.ID + "：" + err.Error()
+			r.componentFailed = step.ID + "：" + err.Error()
+			failed = r.componentFailed
 			break // 失败即停：依赖它的组件不再继续（契约 §4.6）
 		}
 	}
 
-	if failed == "" {
-		r.agentsPhase(runCtx)
+	if r.componentFailed == "" {
+		// 契约 §2.6 规则 7 只把「网关不存在 / 读不到 key / 没有可用条目」列为「只跳过、不判失败」；
+		// **写不进去、合并失败、verify 不过**都是真失败，必须让退出码非零——
+		// 否则用户会看到「全部装好、验收通过」，而 agent 一个都没接上。
+		if af := r.agentsPhase(runCtx); af != "" {
+			r.agentFailed = af
+			failed = af
+		}
 		if !r.opt.DryRun {
 			r.registerManifest()
 		}
@@ -502,6 +555,9 @@ func (r *runner) applyComponent(ctx context.Context, recipe *stack.Recipe, st st
 		}
 		r.printf("  install: 人工（%s）——本次不执行\n", describeManual(recipe))
 		r.res.Components = append(r.res.Components, ComponentResult{ID: recipe.ID, Status: "人工", Detail: describeManual(recipe)})
+		// 契约 §7.1：纯人工组件也要进「人工 N 项」的收尾提醒
+		// （只在组件内部有 manual+可执行混合时填 res.Manual 会让纯人工组件在收尾时消失）。
+		r.res.Manual = append(r.res.Manual, recipe.ID+"："+describeManual(recipe))
 		return nil
 	}
 
@@ -614,9 +670,13 @@ func (r *runner) summary(failed string) {
 	switch {
 	case r.opt.DryRun && failed == "":
 		r.printf("演练完成：上面列出的每一步都没有执行，也没有验收（真跑时才验收）。\n")
-	case failed != "":
-		r.printf("✗ 失败：%s\n", failed)
+	case r.componentFailed != "":
+		r.printf("✗ 失败（组件装配）：%s\n", r.componentFailed)
 		r.printf("  失败即停：依赖它的组件这次没有继续（契约 §4.6）。修好之后直接重跑，已完成的会显示「已在位」。\n")
+	case r.agentFailed != "":
+		r.printf("✓ 组件：%d/%d 通过验收（安装与运行这一段没问题）。\n", r.componentsDone(), r.componentsSelected())
+		r.printf("✗ 失败（agent 接线）：%s\n", r.agentFailed)
+		r.printf("  **整条链路不算装好**：组件跑起来了，但 agent 没接到网关（退出码 1）。修好后重跑即可，组件会显示「已在位」。\n")
 	default:
 		r.printf("✓ 档位 %s 的组件都通过验收。\n", r.plan.Stack)
 	}
@@ -633,8 +693,15 @@ func (r *runner) summary(failed string) {
 	if r.res.AgentsSkipped != "" {
 		r.printf("! agent 未接线：%s\n", r.res.AgentsSkipped)
 	}
-	if len(r.res.Agents) > 0 {
-		r.printf("agent 接线：%s\n", strings.Join(r.res.Agents, "、"))
+	if len(r.res.Agents) > 0 || len(r.res.AgentsFailed) > 0 {
+		line := fmt.Sprintf("agent 接线：%d 通过", len(r.res.Agents))
+		if len(r.res.Agents) > 0 {
+			line += "（" + strings.Join(r.res.Agents, "、") + "）"
+		}
+		if n := len(r.res.AgentsFailed); n > 0 {
+			line += fmt.Sprintf("、%d 失败（%s）", n, strings.Join(r.res.AgentsFailed, "、"))
+		}
+		r.printf("%s\n", line)
 	}
 	if r.opt.DryRun {
 		r.printf("这是演练：上面每一步都没有执行，状态与日志文件也没有创建。\n")
@@ -642,6 +709,28 @@ func (r *runner) summary(failed string) {
 	}
 	r.printf("审计日志：%s（只有时间/步骤/argv/退出码/耗时，不含输出）\n", r.logPath)
 	r.printf("状态文件：%s（重跑从断点继续）\n", r.statePath)
+}
+
+// componentsDone 数出这次验收通过的组件（已安装/已在位）。
+func (r *runner) componentsDone() int {
+	n := 0
+	for _, c := range r.res.Components {
+		if c.Status == "已安装" || c.Status == "已在位" {
+			n++
+		}
+	}
+	return n
+}
+
+// componentsSelected 是这次真正要装的组件数（--only 之外的跳过不算）。
+func (r *runner) componentsSelected() int {
+	n := 0
+	for _, s := range r.plan.Steps {
+		if r.selected[s.ID] {
+			n++
+		}
+	}
+	return n
 }
 
 // ---------- 步骤执行 ----------

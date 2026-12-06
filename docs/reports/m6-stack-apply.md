@@ -525,7 +525,7 @@ apply exit=0
 | 所有审计日志里 key 明文次数 | `0`（两个日志文件都是 0） |
 | `settings.json` 里除点名的两个键外 | 其它键与值不变；原文留在 `settings.json.bak-<UTC>`（0600） |
 
-## 五、复审对照（针对四条意见的回应，便于逐条核对）
+## 五、第一轮复审对照（针对四条意见的回应）
 
 | 你的意见 | 落在哪里 |
 | --- | --- |
@@ -534,7 +534,7 @@ apply exit=0
 | ③ 真 HOME 零写操作、临时探针 unit 验完即删；`apply` 走「不覆盖 + 给差异」是要的行为 | 第三节第 2 条（明确写成「要的行为，不是缺陷」）；`docs/STACK-CONTRACT.md` §7.3 也把这条固化成契约措辞 |
 | ④ 契约措辞要与实现逐字一致；toml/yaml 必须回答「注释会不会丢、缩进会不会变、有没有测试」 | 新增 `docs/STACK-CONTRACT.md` **§7.5**：逐条列出行为 + 对应测试（注释不丢、未点名行逐字节不变、插入位置、幂等、点号路径/多行值/同名键/看不出格式各自停手）；代码侧同步收紧了三条：点号路径改为**在解析文件之前**就停手、新键插入位置与结尾换行固定、空行不重复补 |
 
-## 五、没做 / 留给下一步
+## 六、没做 / 留给下一步（第一轮）
 
 - **`desktop/` 一行没动**（装配页接线是下一步）。
 - 「重跑从断点继续」只做到「detect 复核 + 状态文件记录」这一层：断点由 detect 决定，状态文件只用来提示上次跑到哪、
@@ -548,3 +548,133 @@ apply exit=0
   `docs/STACK-CONTRACT.md` §7.5，每一条都有对应用例；内置配方里只有 codex（TOML）与 aider（YAML）走这条路。
 
 
+## 七、复审返修（2026-12 第二轮，5 条必改）
+
+复审报告：`/data/bench/reviews/pr-20-apply-review.md`（我自己跑的 `go vet` / `go test` / `-race` / 三平台 build /
+`check-examples.py` 也全绿）。下面逐条对应。
+
+### 必改 1：agents 接线失败被吞（假成功）—— 已修
+
+- `run()` 不再丢弃 `agentsPhase` 的返回值：**agent 段任何失败都并进 `failed`**，退出码 1。
+  契约 §2.6 规则 7 只把「网关不存在 / 读不到 key / 没有可用条目」列为「只跳过、不判失败」，写不进去不在其中。
+- 汇总分两段：组件那段说「✓ 组件 N/M 通过验收」，agent 那段单列「✗ 失败（agent 接线）」+「agent 接线：X 通过、Y 失败（名字）」，
+  不再用「组件全绿」代表整条链路绿；`Result.AgentsFailed` 也带出来（将来的桌面端能显示）。
+- 测试：`TestAgentsFailureFailsWholeRun`（断言 `res.Failed != ""`、`res.AgentsFailed = [claude]`、
+  汇总里有「✗ 失败（agent 接线）」与「agent 接线：0 通过、1 失败」、输出无 key）。
+
+真机最小复现（sandbox HOME，`~/.claude/settings.json` 是坏 JSON）：
+
+```
+$ HOME=/tmp/rev1 PATH=/tmp/rev1/bin:/usr/bin:/bin ai-stationd stack apply --stack orca --only kb --yes
+配置（把本机已装的 agent 接到网关）
+  claude：在位（/tmp/rev1/bin/claude）
+  codex：在位（/usr/local/bin/codex）
+  gemini：在位（/usr/local/bin/gemini）
+  opencode：在位（/usr/local/bin/opencode）
+  跳过未安装的：aider、qwen（agent 由你自己的渠道装，装配只负责接线）
+  网关：http://127.0.0.1:3425（key 取自 caller-keys.json 的第 1 条（k1/lan），值一律打码）
+  claude → /tmp/rev1/.claude/settings.json（json-merge）
+     env.ANTHROPIC_AUTH_TOKEN = ***
+     env.ANTHROPIC_BASE_URL = http://127.0.0.1:3425
+  ✗ claude：/tmp/rev1/.claude/settings.json：不是合法 JSON：invalid character '}' looking for beginning of object key string（第 4 行第 4 列）（原文未改）
+  codex → /tmp/rev1/.codex/config.toml（toml-merge）
+     model_provider = magpie
+     openai_base_url = http://127.0.0.1:3425/backend-api/codex
+     已写入（0600）
+     注意：toml-merge 是文本级合并，只改动点名的键，其余行（含注释）保持原样
+  ✗ codex：验收没过：codex --version 启动失败：exec: "codex": executable file not found in $PATH，期望退出码 0
+  gemini → /tmp/rev1/.gemini/.env（env-append）
+     GEMINI_API_KEY = ***
+     GOOGLE_GEMINI_BASE_URL = http://127.0.0.1:3425
+     已写入（0600）
+  ✗ gemini：验收没过：gemini --version 启动失败：exec: "gemini": executable file not found in $PATH，期望退出码 0
+  opencode → /tmp/rev1/.config/opencode/opencode.json（json-merge）
+     providers.magpie.settings.apiKey = ***
+     providers.magpie.settings.baseURL = http://127.0.0.1:3425/v1
+     已写入（0600）
+     注意：json-merge 会按库的顺序重排键、缩进统一 2 空格；原文在这一步的备份里
+  ✗ opencode：验收没过：opencode --version 启动失败：exec: "opencode": executable file not found in $PATH，期望退出码 0
+
+装配结果
+✓ 组件：1/1 通过验收（安装与运行这一段没问题）。
+✗ 失败（agent 接线）：agent 接线失败 4/4：claude（/tmp/rev1/.claude/settings.json：不是合法 JSON：invalid character '}' looking for beginning of object key string（第 4 行第 4 列）（原文未改））；codex（验收没过：codex --version 启动失败：exec: "codex": executable file not found in $PATH，期望退出码 0）；gemini（验收没过：gemini --version 启动失败：exec: "gemini": executable file not found in $PATH，期望退出码 0）；opencode（验收没过：opencode --version 启动失败：exec: "opencode": executable file not found in $PATH，期望退出码 0）
+  **整条链路不算装好**：组件跑起来了，但 agent 没接到网关（退出码 1）。修好后重跑即可，组件会显示「已在位」。
+agent 接线：0 通过、4 失败（claude、codex、gemini、opencode）
+审计日志：/tmp/rev1/.local/state/ai-station/apply-20261206T174117Z.log（只有时间/步骤/argv/退出码/耗时，不含输出）
+状态文件：/tmp/rev1/.local/state/ai-station/apply.state.json（重跑从断点继续）
+exit=1
+```
+
+### 必改 2：env-append 冲突文案把 key 明文打到终端 —— 已修（两道）
+
+1. **源头**：冲突文案**不再拼任何一侧的值**，只报键名与行号：
+   `GEMINI_API_KEY（第 1 行）的值与配方要的不同`。用户原有的旧 key 也一并不再出现。
+2. **兜底**：`runner.secrets` 登记本次读到的网关 key，`printf` / `warnf` / 返回给调用方的 `redactError`
+   全部先过一遍 `redact()`（替换成 `***`）。漏拼一处也不会打到终端。
+
+测试（全仓、覆盖失败路径，不只是成功路径）：
+- `TestEnvAppendConflictPrintsNoValues`（错误里没有网关 key、也没有用户旧 key；要有键名与行号）
+- `TestNoKeyPlaintextAnywhere`（5 个子用例：成功 / JSON 解析失败 / env-append 冲突 / 写入失败 / toml 合并；
+  断言 stdout、stderr、`Result.Failed`、`Result.AgentsSkipped`、状态目录下**每个文件**都不含 key 明文）
+- `TestFullRunNeverLogsKey`（走完整 `Run`：审计日志 `apply-*.log` 与 `apply.state.json` 里都没有 key）
+
+### 必改 3：契约 §2.6 与 §7.4/§7.5 自相矛盾 —— 已改（以 §7.5 为准）
+
+`docs/STACK-CONTRACT.md` §2.6 规则 1 的两个 bullet 换成下面这段（原文「解析后重写、注释与键顺序会丢」已废弃）：
+
+```
+   - `toml-merge` / `yaml-merge`：**文本级合并，不是「解析后重写」**（2026-12 复审后改口径，以 §7.5 为准；
+     旧版这里写的是「解析后重写、注释与键顺序会丢」，与实现不符，已废弃）。
+     只处理**单段、列 0** 的顶层标量键（`key = value` / `key: value`）：点名的整行被替换成新值，
+     其余行（注释、空行、缩进、表、数组元素）**逐字节保留**。写不了的形状一律**停手**并指出键名与行号，
+     原文一个字节都不动：目标键是多行/集合/下面带嵌套块、同名键出现两次、点号路径（`env.A`）、
+     文件看不出是这种格式。边界与对应用例见 §7.5。
+     代价只有一条：**被点名那一行的行内注释会丢**（`key = "old" # note` → `key = "new"`）；写前备份，
+     输出里也会说明「只改动点名的键，其余行（含注释）保持原样」。
+```
+
+顺带全文清掉的过期/误导表述：
+- §2.7 / §3 里的「真删在 M6」→ 改成「卸载执行面**仍未实现**」，并新增 **§7.6** 说明 M6 只做到「结构上写不出删数据」；
+- `stack uninstall` 预览里那句「（真删在 M6）」同步改掉；
+- 代码注释里「未点名的键**一个字节都不该变**」改成「未点名的键与值不变（JSON 是整文件重写，文本层面会重排键/缩进，原文靠备份）」——
+  复审指出这句会被下一个人当成验收标准；
+- §7.4 标题「三处」→「四处」（表里本来就是四行），并补上降级路径的三处细节（怎么探测 systemd、`enable=false` 不启动、pid 文件与幂等判据）。
+
+### 必改 4：「→ 0600」是假承诺 —— 已修（选「真的 chmod」）
+
+`!changed`（已是目标值）时也**真的执行 `chmod 0600`**，输出写「已 chmod」，并按契约 §2.6 规则 5 把**原权限记进审计日志**；
+`--dry-run` 下只说「真跑时会 chmod」，不动权限。测试：`TestWireAgentChmodsEvenWhenNothingToWrite`（断言权限变 0600、
+不产生备份、输出有「已 chmod」、审计里有「chmod 0600（原 0644）」）。
+
+### 必改 5：写盘路径补测试 + 软链处理 —— 已补（`daemon/internal/apply/writepath_test.go`）
+
+| 路径 | 测试 | 断言的核心事实 |
+| --- | --- | --- |
+| install | `TestInstallReleaseBinaryExtractsStripsAndLinks` | 唯一顶层目录被剥掉、落到 `<extractTo>/bin/<name>`、`link` 是符号链接且指向它 |
+| install | `TestInstallReleaseBinaryRejectsBadSHAAndLeavesNothing` | sha256 不对时**零落盘** |
+| install | `TestApplyComponentSkipsInstallWhenInstalled` | 已在位时**一次下载都不发生**（`Fetch` 里 `t.Fatal`） |
+| service | `TestEnsureServiceWritesUnitMatchingContract` | 写出的 unit 与 `RenderUnit` **逐字节相同**；systemctl 顺序 = is-active → daemon-reload → enable --now |
+| service | `TestEnsureServiceRefusesToOverwriteDifferentUnit` | 内容不同 → 报错带 `-旧行/+新行`、原文一字节不动、不跑任何 systemctl |
+| service | `TestEnsureServiceDegradesWithoutSystemdAndIsIdempotent` | 无 systemd → 不写 unit、pid 文件落状态目录、说清「不随开机自启」、pid 活着不重复启动 |
+| service | `TestEnsureServiceNoSystemdEnableFalseDoesNotStart` | `enable=false` 时既不写 unit 也不启动 |
+| agents | `TestWireAgentBacksUpAndIsIdempotent` | 只改点名键、备份 0600 且内容=原文、第二次不写不备份 |
+| agents | `TestWireAgentStopsOnParseFailure` | 坏 JSON → 报行号、原文不动、不备份 |
+| agents | **`TestWireAgentFollowsSymlinkAndKeepsIt`** | 目标是软链 → **链接仍是链接且指向不变**、写到真实 dotfile、备份落在真实目标旁 |
+| agents | `TestWireAgentChmodsEvenWhenNothingToWrite` | 见必改 4 |
+| agents | `TestWireAgentDryRunSaysWillChmodAndWritesNothing` | dry-run 只说不动 |
+
+软链的行为（新增 **§7.7** 写进契约）：顺着链接读到真实目标，读/备份/写都落在真实目标上，**链接本身保持不动**；
+悬空链接写到它将出现的位置；层数上限 16。理由：`fsutil.WriteAtomically` 是「临时文件 + rename」，
+rename 到软链路径会把软链换成普通文件——用户会看到「配置改了、仓库里没变、软链没了」。
+
+### 顺带修的一条（复审 §10 标 FAIL 的半个）
+
+纯 `manual` 组件现在也会进收尾的「人工 N 项」列表（原先只在「manual + 可执行 installer 混合」时才填 `Result.Manual`）。
+
+### 仍然没修的（明确记账）
+
+- `verify.kind=command` 的 argv 是裸命令名、按进程 PATH 解析；agent 的 `detect` 却用绝对路径 —— 装在 `/usr/local/bin`
+  但 PATH 里没有它时，会出现「detect 说在位、verify 说找不到」的假失败（复审「残余风险 1」）。不在这次 5 条里，未改。
+- `--dry-run` 会打印 unit 全文（含 `service.env` 的值）；内置配方只有 PATH，未实际泄漏，但与 §2.1.1「env 值不出现在任何输出里」口径不一致（复审「残余风险 5」）。
+- tar 解包的相对 `..` 软链穿越、178 MB 全量读内存、服务清单每次重写、`r.sdReady` 不分 scope、`sudo` 下 HOME 变 `/root`：
+  都按复审「残余风险」留着，没有动。

@@ -94,7 +94,7 @@ func runUninstall(args []string, stdout, stderr io.Writer) int {
 
 func printUninstall(w io.Writer, plan *UninstallPlan) {
 	fmt.Fprintf(w, "档位 %s 的卸载预览：%s\n", plan.Stack, plan.Title)
-	fmt.Fprintln(w, "这是预览，不是执行：本版不会删除或停用任何东西（真删在 M6）。")
+	fmt.Fprintln(w, "这是预览，不是执行：本版不会删除或停用任何东西（卸载执行面还没做）。")
 	fmt.Fprintln(w)
 	for _, it := range plan.Items {
 		fmt.Fprintf(w, "%d. %s —— %s  [%s]\n", it.Order, it.ID, it.Title, it.Kind)
