@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"regexp"
 	"runtime/debug"
 	"strconv"
@@ -24,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"ai-station-desktop/daemon/internal/actions"
 	"ai-station-desktop/daemon/internal/doctor"
 	"ai-station-desktop/daemon/internal/links"
 	"ai-station-desktop/daemon/internal/manifest"
@@ -113,12 +115,18 @@ func main() {
 	}
 
 	srv := newServer(cfg)
+	// 红线 5：每个动作都必须有一条能在体检里查到的依据，否则进程不该起来。
+	if err := srv.acts.SelfCheck(); err != nil {
+		log.Fatalf("动作目录自检失败: %v", err)
+	}
 	httpSrv := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           srv.routes(),
 		ReadHeaderTimeout: 10 * time.Second,
-		WriteTimeout:      60 * time.Second,
-		IdleTimeout:       120 * time.Second,
+		// 动作最长 120 秒（契约 §11），写超时必须比它宽一点，否则长动作会被
+		// http.Server 提前掐断，前端只能看到连接被关掉。
+		WriteTimeout: 150 * time.Second,
+		IdleTimeout:  120 * time.Second,
 	}
 
 	log.Printf("ai-stationd %s 监听 %s（token=%s，配置=%s）", buildVersion(), cfg.Addr, maskToken(cfg.Token), displayPath(cfg.Path))
@@ -176,6 +184,8 @@ type server struct {
 	links    *links.Store
 	man      *manifest.Store
 	doctor   *doctor.Checker
+	// acts 是受控执行面（契约 §11）：argv 编译在二进制里，id 只做枚举查表。
+	acts *actions.Service
 }
 
 func newServer(cfg settings.Config) *server {
@@ -191,7 +201,7 @@ func newServer(cfg settings.Config) *server {
 		Discover:     &services.Discoverer{},
 	}
 	tools := &toolchain.Scanner{}
-	return &server{
+	s := &server{
 		cfg:      cfg,
 		sampler:  sampler,
 		svc:      loader,
@@ -203,6 +213,10 @@ func newServer(cfg settings.Config) *server {
 		tools:    tools,
 		doctor:   newDoctorChecker(cfg, tools),
 	}
+	// server 自己就是动作目录的体检来源：目录读缓存结论，执行后用 Recheck 重探。
+	s.acts = actions.New(cfg, s, nil)
+	s.acts.LogPath = filepath.Join(cfg.Dir(), "actions.log")
+	return s
 }
 
 // Close 释放后台采样。
@@ -215,6 +229,8 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("GET /api/services", s.handleServices)
 	mux.HandleFunc("GET /api/tools", s.handleTools)
 	mux.HandleFunc("GET /api/doctor", s.handleDoctor)
+	mux.HandleFunc("GET /api/actions", s.handleActions)
+	mux.HandleFunc("POST /api/actions/{id}/run", s.handleActionRun)
 	mux.HandleFunc("GET /api/wireguard", s.handleWireguard)
 	mux.HandleFunc("GET /api/selftest", s.handleSelftestGet)
 	mux.HandleFunc("POST /api/selftest/run", s.handleSelftestRun)
@@ -391,13 +407,124 @@ func (s *server) handleTools(w http.ResponseWriter, r *http.Request) {
 // newDoctorChecker 装配体检器：只把工具扫描的**缓存读口**交给它，
 // doctor 因此不会产生子进程（契约 §10）。
 func newDoctorChecker(cfg settings.Config, tools *toolchain.Scanner) *doctor.Checker {
-	return &doctor.Checker{Cfg: cfg, Probes: doctor.Probes{CachedTools: tools.Cached}}
+	probes := doctor.Probes{}
+	if tools != nil {
+		probes.CachedTools = tools.Cached
+	}
+	return &doctor.Checker{Cfg: cfg, Probes: probes}
 }
 
 // handleDoctor 返回只读体检结果：只读文件 / /proc / PATH 与工具扫描缓存，
 // 不执行任何命令，也不触发扫描（契约 §10）。
 func (s *server) handleDoctor(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.doctor.Get())
+}
+
+// ---------- 受控执行面（契约 §11） ----------
+
+// handleActions 返回动作目录。只读：不产生子进程，也不重新探测体检。
+func (s *server) handleActions(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.acts.Catalog())
+}
+
+// handleActionRun 执行一个动作。顺序固定：404（查不到）→ 400（缺 confirm）
+// → 403（远程触发 needsRoot）→ 409（有动作在跑 / 现在不能执行）→ 200（执行事实）。
+func (s *server) handleActionRun(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !actions.Known(id) {
+		writeJSON(w, http.StatusNotFound, map[string]string{
+			"error":  "没有这个动作：" + id,
+			"detail": "动作 id 只认契约 §11 表格里的六个常量，不接受任何其它取值。",
+		})
+		return
+	}
+	body, err := readLimited(r, 4<<10)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var req struct {
+		Confirm bool `json:"confirm"`
+	}
+	if json.Unmarshal(body, &req) != nil || !req.Confirm {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error":  "缺少 confirm: true",
+			"detail": `改系统的动作要先在界面上二次确认；请求体只能是 {"confirm": true}。`,
+		})
+		return
+	}
+	res, err := s.acts.Run(r.Context(), id, sourceOf(r))
+	if err != nil {
+		var f *actions.Failure
+		if errors.As(err, &f) {
+			writeJSON(w, f.Status, map[string]string{"error": f.Message, "detail": f.Detail})
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// sourceOf 把「这次请求到底是不是本机」拼出来：回环地址 + 没有代理头才算本机。
+// 反代会把远程请求伪装成回环，所以任一代理头出现就按远程处理（契约 §11）。
+func sourceOf(r *http.Request) actions.Source {
+	proxied := ""
+	for _, h := range []string{"X-Forwarded-For", "X-Real-IP", "Forwarded"} {
+		if v := strings.TrimSpace(r.Header.Get(h)); v != "" {
+			proxied = h + ": " + v
+			break
+		}
+	}
+	return actions.Source{Addr: r.RemoteAddr, Proxied: proxied}
+}
+
+// ---------- 动作目录的体检来源（actions.Verifier） ----------
+
+func snapshotOf(c doctor.Check) actions.CheckSnapshot {
+	return actions.CheckSnapshot{ID: c.ID, Title: c.Title, Status: string(c.Status), Detail: c.Detail}
+}
+
+// Snapshots 返回缓存的体检结论：目录接口不为它重新探测。
+func (s *server) Snapshots() map[string]actions.CheckSnapshot {
+	out := map[string]actions.CheckSnapshot{}
+	if s.doctor == nil {
+		return out
+	}
+	for _, c := range s.doctor.Get().Checks {
+		out[c.ID] = snapshotOf(c)
+	}
+	return out
+}
+
+// CheckIDs 返回体检的全部 check id（启动断言：每个动作都要有一条体检依据）。
+func (s *server) CheckIDs() []string {
+	if s.doctor == nil {
+		return nil
+	}
+	res := s.doctor.Get()
+	ids := make([]string, 0, len(res.Checks))
+	for _, c := range res.Checks {
+		ids = append(ids, c.ID)
+	}
+	return ids
+}
+
+// Recheck 强制重探一条检查。cfg 非 nil 时按这份配置跑（刚写盘、daemon 还没重启），
+// 用一次性 checker，不改动正在服务的体检器。
+func (s *server) Recheck(id string, cfg *settings.Config) (actions.CheckSnapshot, bool) {
+	var res doctor.Result
+	if cfg != nil {
+		res = newDoctorChecker(*cfg, s.tools).Run()
+	} else if s.doctor != nil {
+		res = s.doctor.Run()
+	}
+	for _, c := range res.Checks {
+		if c.ID == id {
+			return snapshotOf(c), true
+		}
+	}
+	return actions.CheckSnapshot{}, false
 }
 
 func (s *server) handleWireguard(w http.ResponseWriter, r *http.Request) {

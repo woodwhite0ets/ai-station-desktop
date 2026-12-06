@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,9 +12,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"ai-station-desktop/daemon/internal/actions"
 	"ai-station-desktop/daemon/internal/doctor"
 	"ai-station-desktop/daemon/internal/links"
 	"ai-station-desktop/daemon/internal/manifest"
@@ -82,6 +85,23 @@ func newTestServer(t *testing.T, cfg settings.Config) *server {
 		},
 		Now: func() time.Time { return time.Date(2026, 12, 6, 21, 4, 11, 0, time.FixedZone("CST", 8*3600)) },
 	}}
+	// 受控执行面（契约 §11）的外部依赖也换成替身：绝不在单测里真装东西、真写系统目录。
+	actionsDir := t.TempDir()
+	s.acts.Runner = func(context.Context, []string) (int, []byte, error) {
+		return 0, []byte("替身：没有真执行"), nil
+	}
+	s.acts.LogPath = filepath.Join(actionsDir, "actions.log")
+	s.acts.Env = actions.Env{
+		LookPath:   func(string) (string, error) { return "", exec.ErrNotFound },
+		ReadFile:   func(string) ([]byte, error) { return nil, os.ErrNotExist },
+		Stat:       func(string) (os.FileInfo, error) { return nil, os.ErrNotExist },
+		Geteuid:    func() int { return 1000 },
+		Getenv:     func(string) string { return "" },
+		LookupUser: func() (string, string, string, error) { return "tester", "1000", "/home/tester", nil },
+		Rand:       bytes.NewReader(bytes.Repeat([]byte{0x2a}, 64)),
+		Now:        func() time.Time { return time.Date(2026, 12, 6, 21, 4, 11, 0, time.UTC) },
+		UnitPath:   filepath.Join(actionsDir, "ai-stationd.service"),
+	}
 	return s
 }
 
@@ -814,11 +834,12 @@ func TestDoctorNeverScansTools(t *testing.T) {
 	cfg := testConfig(t)
 	s := newTestServer(t, cfg)
 
-	execCalls := 0
+	// 扫描本身是并发的（每个工具一个 goroutine），计数必须原子，否则 -race 会红。
+	var execCalls atomic.Int64
 	scanner := &toolchain.Scanner{
 		LookPath: func(string) (string, error) { return "/usr/local/bin/tool", nil },
 		Exec: func(context.Context, string, ...string) ([]byte, error) {
-			execCalls++
+			execCalls.Add(1)
 			return []byte("9.9.9"), nil
 		},
 	}
@@ -839,8 +860,8 @@ func TestDoctorNeverScansTools(t *testing.T) {
 	}
 
 	got := body()
-	if execCalls != 0 {
-		t.Fatalf("缓存为空时 doctor 触发了 %d 次子进程调用，期望 0", execCalls)
+	if execCalls.Load() != 0 {
+		t.Fatalf("缓存为空时 doctor 触发了 %d 次子进程调用，期望 0", execCalls.Load())
 	}
 	found := false
 	for _, raw := range got["checks"].([]any) {
@@ -862,12 +883,236 @@ func TestDoctorNeverScansTools(t *testing.T) {
 
 	// 对照组：/api/tools 会真跑一轮（证明计数探针有效），之后 doctor 复用缓存
 	s.tools = scanner
-	if resp := s.tools.Scan(context.Background()); !resp.Available || execCalls == 0 {
-		t.Fatalf("/api/tools 扫描应触发子进程：execCalls=%d", execCalls)
+	if resp := s.tools.Scan(context.Background()); !resp.Available || execCalls.Load() == 0 {
+		t.Fatalf("/api/tools 扫描应触发子进程：execCalls=%d", execCalls.Load())
 	}
-	before := execCalls
+	before := execCalls.Load()
 	_ = body()
-	if execCalls != before {
-		t.Fatalf("doctor 在缓存已有时又跑了 %d 次子进程", execCalls-before)
+	if execCalls.Load() != before {
+		t.Fatalf("doctor 在缓存已有时又跑了 %d 次子进程", execCalls.Load()-before)
+	}
+}
+
+// ---------- 受控执行面：契约 §11 ----------
+
+func TestActionsEndpoint(t *testing.T) {
+	cfg := testConfig(t)
+	s := newTestServer(t, cfg)
+	// 发行版认得出来，这样 install.* 的判定才会走到「进程没有权限」这一层。
+	s.acts.Env.ReadFile = func(p string) ([]byte, error) {
+		if p == "/etc/os-release" {
+			return []byte("ID=ubuntu\nID_LIKE=debian\n"), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	s.acts.Env.LookPath = func(bin string) (string, error) {
+		if bin == "systemctl" {
+			return "/usr/bin/systemctl", nil
+		}
+		return "", exec.ErrNotFound
+	}
+	h := s.routes()
+
+	w := do(t, h, "GET", "/api/actions", "127.0.0.1:5555", nil, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d（%s）", w.Code, w.Body.String())
+	}
+	var got struct {
+		Running *struct {
+			ID        string `json:"id"`
+			StartedAt string `json:"startedAt"`
+		} `json:"running"`
+		Actions []struct {
+			ID              string   `json:"id"`
+			Title           string   `json:"title"`
+			Summary         string   `json:"summary"`
+			Group           string   `json:"group"`
+			NeedsRoot       bool     `json:"needsRoot"`
+			Undoable        bool     `json:"undoable"`
+			RequiresRestart bool     `json:"requiresRestart"`
+			DependsOn       []string `json:"dependsOn"`
+			VerifyCheckID   string   `json:"verifyCheckId"`
+			Available       bool     `json:"available"`
+			BlockedReason   string   `json:"blockedReason"`
+		} `json:"actions"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("响应不是合法 JSON: %v", err)
+	}
+	if got.Running != nil {
+		t.Fatalf("空闲时 running 必须是 null：%+v", got.Running)
+	}
+	wantIDs := []string{"install.curl", "install.node", "install.git",
+		"set.token", "set.listen-loopback", "enable.autostart"}
+	if len(got.Actions) != len(wantIDs) {
+		t.Fatalf("动作数=%d，期望 %d", len(got.Actions), len(wantIDs))
+	}
+	for i, id := range wantIDs {
+		a := got.Actions[i]
+		if a.ID != id {
+			t.Fatalf("第 %d 项 id=%s，期望 %s", i, a.ID, id)
+		}
+		if a.Title == "" || a.Summary == "" || a.VerifyCheckID == "" || a.DependsOn == nil {
+			t.Fatalf("%s 字段不全：%+v", id, a)
+		}
+		if a.Available == (a.BlockedReason != "") {
+			t.Fatalf("%s 的 available 与 blockedReason 不自洽：%+v", id, a)
+		}
+	}
+
+	// 替身里 curl 没装（体检 warn），但进程不是 root：挡住并说明权限。
+	curl := got.Actions[0]
+	if curl.Available {
+		t.Fatalf("非 root 时 install.curl 应当 available:false：%+v", curl)
+	}
+	if !strings.Contains(curl.BlockedReason, "root") {
+		t.Fatalf("blockedReason 应说明权限：%q", curl.BlockedReason)
+	}
+	// 监听地址已是回环：动作显示「不用再跑」。
+	if listen := got.Actions[4]; listen.Available || !strings.Contains(listen.BlockedReason, "回环") {
+		t.Fatalf("listen-addr 已是回环时应当不可用：%+v", listen)
+	}
+	// 替身里没有 systemd：注册开机自启不可用。
+	if auto := got.Actions[5]; auto.Available || !strings.Contains(auto.BlockedReason, "systemd") {
+		t.Fatalf("没有 systemd 时 enable.autostart 应当不可用：%+v", auto)
+	}
+	// 目录接口不产生子进程。
+	if n := s.acts.Runner; n == nil {
+		t.Fatal("runner 必须装配")
+	}
+}
+
+func TestActionRunHTTPPolicy(t *testing.T) {
+	cfg := testConfig(t)
+	// 设了 token：这样远程请求也能进到 handler，验的是动作自己的 403（而不是鉴权中间件）。
+	cfg.Token = "secret-token"
+	s := newTestServer(t, cfg)
+	h := s.routes()
+	auth := map[string]string{"Authorization": "Bearer secret-token"}
+
+	execCalls := 0
+	s.acts.Runner = func(context.Context, []string) (int, []byte, error) {
+		execCalls++
+		return 0, []byte("oops"), nil
+	}
+	s.acts.Env.ReadFile = func(p string) ([]byte, error) {
+		if p == "/etc/os-release" {
+			return []byte("ID=ubuntu\nID_LIKE=debian\n"), nil
+		}
+		return nil, os.ErrNotExist
+	}
+
+	// 404：查不到的 id（枚举查表，不解释调用方给的字符串）。
+	// 含 / 的 id 连路由都匹配不上（mux 只匹配单段），带 .. 的会被 mux 先清洗成 307。
+	// 两条路都不可能走到执行面；handler 层的 404 由 actions 包的恶意 id 表覆盖。
+	hostile := []struct {
+		path string
+		want int
+	}{
+		{"/api/actions/install.node;rm+-rf+etc/run", http.StatusNotFound},
+		{"/api/actions/%24(whoami)/run", http.StatusNotFound},
+		{"/api/actions/install.node%3Brm%20-rf%20/run", http.StatusNotFound},
+		{"/api/actions/nope/run", http.StatusNotFound},
+		{"/api/actions/../../etc/passwd/run", http.StatusTemporaryRedirect},
+	}
+	for _, c := range hostile {
+		w := do(t, h, "POST", c.path, "127.0.0.1:5555", auth, `{"confirm":true}`)
+		if w.Code != c.want {
+			t.Fatalf("path=%s 返回 %d，期望 %d（%s）", c.path, w.Code, c.want, w.Body.String())
+		}
+	}
+
+	// 400：没有 confirm。
+	w := do(t, h, "POST", "/api/actions/install.curl/run", "127.0.0.1:5555", auth, `{}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("缺 confirm 返回 %d，期望 400（%s）", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "confirm") {
+		t.Fatalf("400 的说明应提到 confirm：%s", w.Body.String())
+	}
+	// 400：请求体不是 JSON。
+	if w := do(t, h, "POST", "/api/actions/install.curl/run", "127.0.0.1:5555", auth, `not-json`); w.Code != http.StatusBadRequest {
+		t.Fatalf("非 JSON 请求体返回 %d，期望 400", w.Code)
+	}
+
+	// 403：远程来源（设备不在本机）+ needsRoot，且 detail 说明原因。
+	w = do(t, h, "POST", "/api/actions/install.curl/run", "192.168.1.50:41234", auth, `{"confirm":true}`)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("远程触发返回 %d，期望 403（%s）", w.Code, w.Body.String())
+	}
+	var forbidden struct {
+		Error  string `json:"error"`
+		Detail string `json:"detail"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &forbidden); err != nil {
+		t.Fatal(err)
+	}
+	if forbidden.Error == "" || !strings.Contains(forbidden.Detail, "回环") {
+		t.Fatalf("403 响应=%+v", forbidden)
+	}
+
+	// 403：经过反向代理（来源是回环，但有 X-Forwarded-For）同样不放行。
+	w = do(t, h, "POST", "/api/actions/install.curl/run", "127.0.0.1:5555",
+		map[string]string{"Authorization": "Bearer secret-token", "X-Forwarded-For": "203.0.113.9"}, `{"confirm":true}`)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("代理转发返回 %d，期望 403（%s）", w.Code, w.Body.String())
+	}
+
+	if execCalls != 0 {
+		t.Fatalf("被挡住的请求执行了 %d 次", execCalls)
+	}
+
+	// 200：本机 + root + 确认 → 真的走两步 apt。
+	s.acts.Env.Geteuid = func() int { return 0 }
+	w = do(t, h, "POST", "/api/actions/install.curl/run", "127.0.0.1:5555", auth, `{"confirm":true}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("本机触发返回 %d，期望 200（%s）", w.Code, w.Body.String())
+	}
+	var res struct {
+		ID      string `json:"id"`
+		OK      bool   `json:"ok"`
+		Skipped bool   `json:"skipped"`
+		Steps   []struct {
+			Title    string   `json:"title"`
+			Argv     []string `json:"argv"`
+			ExitCode int      `json:"exitCode"`
+			Output   string   `json:"output"`
+		} `json:"steps"`
+		Verify *struct {
+			CheckID string `json:"checkId"`
+			Status  string `json:"status"`
+			Detail  string `json:"detail"`
+		} `json:"verify"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.ID != "install.curl" || !res.OK || res.Skipped {
+		t.Fatalf("执行结果=%+v", res)
+	}
+	if len(res.Steps) != 2 || len(res.Steps[0].Argv) == 0 {
+		t.Fatalf("应有两条 apt 步骤：%+v", res.Steps)
+	}
+	if strings.Join(res.Steps[0].Argv, " ") != "apt-get update" {
+		t.Fatalf("第一步 argv=%v", res.Steps[0].Argv)
+	}
+	if res.Verify == nil || res.Verify.CheckID != "curl" {
+		t.Fatalf("执行后必须自动回填体检：%+v", res.Verify)
+	}
+	if execCalls != 2 {
+		t.Fatalf("runner 调用次数=%d，期望 2", execCalls)
+	}
+
+	// 审计日志：五列、没有命令输出。
+	logRaw, err := os.ReadFile(s.acts.LogPath)
+	if err != nil {
+		t.Fatalf("审计日志没写出来: %v", err)
+	}
+	line := strings.TrimSpace(string(logRaw))
+	if fields := strings.Split(line, "\t"); len(fields) != 5 {
+		t.Fatalf("审计行应有五列：%q", line)
+	}
+	if strings.Contains(line, "oops") {
+		t.Fatalf("审计日志里出现了命令输出：%q", line)
 	}
 }

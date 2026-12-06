@@ -278,3 +278,133 @@
 这张表就是三条判据的完整实例化（没有第四种语义）：每一条的「不满足」列都能归到 `skip`（本机无此前提）、`warn`（能用但不合建议 / 可选依赖缺失）或 `fail`（必需前提缺失 / 配置坏了 / 数据不安全）之一。
 
 不确定就不编：探测不到的字段留空；判定不了的项按上面的 `skip` / `warn` 口径写明原因，不猜、不假装通过。
+
+## 11. `GET /api/actions` & `POST /api/actions/{id}/run`
+**受控执行面**：把「这台工作站还差什么」（§10 体检）变成一次点击能补上的动作。
+
+这个仓第一次允许 daemon 改系统，所以接口的形状由安全边界决定，而不是由方便决定：
+
+- **`argv` 全部编译进二进制**。调用方唯一能影响的输入是 URL 里的动作 id，且只做**枚举查表**；查不到就 `404`。不拼接、不接受参数、不读调用方给的环境变量。
+- **不走 shell**：只用 `exec.CommandContext(name, args...)`，没有 `sh -c`，没有字符串拼接再执行。
+- **需要 root 的动作只接受本机来源**：`r.RemoteAddr` 解析后必须是回环地址，**且**不带任何反向代理头（`X-Forwarded-For` / `X-Real-IP` / `Forwarded`）——反代转发进来时来源永远是回环，只看 IP 等于没看。远程一律 `403`，`detail` 说明原因。界面必须二次确认后才发这个请求。
+- **同一时刻只有一个动作在跑**，第二个请求 `409`；总时长上限 **120 秒**，单步独立超时 **90 秒**；每步输出只保留**尾部 8 KiB**。
+- **每个动作都必须有一条 `verifyCheckId`，且该 id 必须存在于 §10 的 14 条检查里**；daemon 启动时断言，对不上直接起不来（`log.Fatalf`），不靠人记得。
+- **零第三方依赖**：只用标准库。
+
+### `GET /api/actions`
+```json
+{
+  "running": null,
+  "actions": [
+    {
+      "id": "install.node",
+      "title": "安装 Node.js",
+      "summary": "大多数 AI agent CLI 靠 npm 分发，装完这条才能继续装 agent",
+      "group": "deps",
+      "needsRoot": true,
+      "undoable": false,
+      "requiresRestart": false,
+      "dependsOn": [],
+      "verifyCheckId": "node",
+      "available": true,
+      "blockedReason": ""
+    }
+  ]
+}
+```
+- `running` 非 `null` 时是 `{ "id": "install.node", "startedAt": "2026-12-06T21:04:11+08:00" }`，前端据此禁用所有按钮。
+- `group` ∈ `deps` | `config`；`dependsOn` 在 v1 恒为 `[]`（字段保留给后续版本，前端不要依赖它非空）。
+- **这个接口不产生子进程**：`available` 的推导只读 `PATH`、配置文件与 `last doctor 缓存`。
+
+### 可用性推导（`available` / `blockedReason`）
+判定顺序固定，第一个命中的就是 `blockedReason`：
+
+| # | 条件 | `available` | `blockedReason`（人话） |
+| --- | --- | --- | --- |
+| 1 | 计划判定「本机不该跑」 | `false` | 认不出发行版 → `不认识的发行版，请手动安装`；进程不是 root → 说明权限并给出可手工执行的命令；没有 systemd → 说明缺前提 |
+| 2 | 计划判定「已经做好了」 | `false` | 已装好 / 已有 token / 已是回环地址 / 单元已注册 |
+| 3 | 体检结论 | 见下 | 已经是 ok、体检里这项不适用… |
+| 4 | 其余 | `true` | `""` |
+
+体检那一层按动作性质分两种（`availableWhen`）：
+
+- `check-missing`（`install.*` / `set.*`）：**该检查是 `warn` 或 `fail` 才 `true`**——已经 `ok` 的动作不必再跑；检查是 `skip` 则此路不通。
+- `check-present`（`enable.autostart`）：**该检查是 `ok` 才 `true`**——它消费的是「有没有 systemd」这个前提，而不是「已经注册好了」。是否已经 enabled/active 在 `POST` 时判定（见「幂等」）。
+
+### `POST /api/actions/{id}/run`
+请求体只有 `{"confirm": true}`：没有 `confirm: true` → `400`（原样只认这一个字段，其它字段一律忽略）。
+
+成功或执行过（`200`）：
+```json
+{
+  "id": "install.node",
+  "ok": true,
+  "skipped": false,
+  "startedAt": "2026-12-06T21:04:11+08:00",
+  "finishedAt": "2026-12-06T21:04:19+08:00",
+  "steps": [
+    { "title": "更新包索引", "argv": ["apt-get","update"], "exitCode": 0, "durationMs": 1830,
+      "output": "…尾部 8 KiB…", "truncated": false },
+    { "title": "安装 nodejs npm", "argv": ["apt-get","install","-y","nodejs","npm"],
+      "exitCode": 0, "durationMs": 4210, "output": "…", "truncated": true }
+  ],
+  "verify": { "checkId": "node", "status": "ok", "detail": "node 可用：/usr/bin/node" }
+}
+```
+- **失败也是 `200`**：`ok: false`，`error` 一句人话，`steps` 如实给出哪一步失败、`exitCode`、`output` 尾部；失败之后不再跑后面的步骤，也不回填 `verify`。
+- **`argv` 为空数组**表示这一步不是子进程，而是 daemon 自己做的文件操作（写 `config.json`、写 systemd 单元）；此时 `output` 里说明它做了什么。它们同样计入 `steps`，不假装是命令。
+- `truncated: true` 表示这一步的输出超过 8 KiB，`output` 只保留尾部。
+- 成功后**自动重跑对应体检并回填 `verify`**，用户不用再点一次体检。`verify.status` 取值同 §10（`ok` / `warn` / `fail` / `skip`），`detail` 是那条检查的解释；改了配置的动作会追加「配置文件已写盘，daemon 重启后生效」。
+
+状态码（判定顺序就是这个顺序）：
+
+| 码 | 含义 | 说明 |
+| --- | --- | --- |
+| `404` | 没有这个 id | 枚举查表；`../../etc/passwd`、`install.node;rm -rf /`、`$(whoami)`、空串等一律到此为止，不产生任何执行 |
+| `400` | 缺 `confirm: true` | 请求体不合法 |
+| `403` | 远程触发 `needsRoot` 动作 | 带代理头也算远程；`detail` 说明来源与原因 |
+| `409` | 已有动作在跑 / 动作现在不能执行 | 并发只允许一个；发行版不认识、进程不是 root、缺前提也归到这里，`detail` 给人话 |
+| `200` | 执行过（含 `ok: false`） | 执行过的事实要如实返回 |
+
+错误体统一是 `{"error": "一句话", "detail": "为什么，怎么办"}`。
+
+### 六个动作（v1 就这六个，id 固定）
+
+| id | 干什么 | `needsRoot` | 幂等判定（已做好就不执行） | `verifyCheckId` | `requiresRestart` |
+|---|---|---|---|---|---|
+| `install.curl` | 装 curl | 是 | `LookPath("curl")` 已有 → 跳过 | `curl` | 否 |
+| `install.node` | 装 Node.js + npm | 是 | `LookPath("node")` 已有 → 跳过 | `node` | 否 |
+| `install.git` | 装 git | 是 | `LookPath("git")` 已有 → 跳过 | `git` | 否 |
+| `set.token` | 生成 32 字节随机 token 写进 `config.json` | 否 | 已有非空 token → 跳过 | `token` | **是** |
+| `set.listen-loopback` | 把 `addr` 改回 `127.0.0.1:<原端口>` | 否 | 已是回环 → 跳过 | `listen-addr` | **是** |
+| `enable.autostart` | 注册 systemd 单元并 `enable --now` | 是 | 已 enabled 且 active → 跳过 | `systemd` | 否 |
+
+- 幂等命中时返回 `200` + `ok: true` + `"skipped": true` + `skipReason`，`steps` 为空数组：**跳过就是跳过，不假装执行过**，也不写审计日志。
+- `install.*` 的判定顺序是「已装好 → 认得出发行版 → 有权限」，所以真机上已经装好的依赖会显示「已是 ok，不用再跑」，而不是「进程没有权限」。
+- `set.token`：读现有 `config.json` 的全部字段 → 只改 `token` → 原子写（同目录临时文件 → `fsync` → `rename`）→ **保留权限位**（新建文件 `0600`）。token 是 32 字节随机数的十六进制（64 位），**响应、步骤输出、审计日志里都不出现它**。`AI_STATION_TOKEN` 环境变量存在时该动作 `available: false`（改文件不会生效）。
+- `set.listen-loopback`：保留原端口，只把主机部分换成 `127.0.0.1`；原 `addr` 解析不出端口时用 `7777`。`AI_STATION_ADDR` 环境变量存在时同理不可用。
+- `enable.autostart`：单元内容来自 `packaging/ai-stationd.service`（`daemon/internal/actions/assets/` 里是同一内容的副本，`go test` 会比对两边），按**运行 daemon 的那个用户**填好 `User` / `Group` / `UID` / `HOME` / `PATH` 后写入 `/etc/systemd/system/ai-stationd.service`，再 `systemctl daemon-reload`、`systemctl enable --now ai-stationd.service`。没有 systemd（`/run/systemd/system` 不存在或没有 `systemctl`）时 `available: false`，不猜。
+- **daemon 从不自己提权**：`needsRoot` 的动作要求 daemon 本身以 root 运行，否则 `available: false` + 「当前进程不是 root」并给出可以手工粘贴的命令。不做 `sudo`，不做 setuid。
+
+### 装包命令按发行版分派（只认三种）
+读 `/etc/os-release` 的 `ID` 与 `ID_LIKE`：
+
+| 族 | 判据（`ID` 或 `ID_LIKE` 命中） | 命令（argv，全部常量） |
+| --- | --- | --- |
+| Debian 系 | `debian` `ubuntu` `linuxmint` `raspbian` `pop` `elementary` `kali` `deepin` `devuan` `neon` | 先 `apt-get update`，再 `apt-get install -y <pkg…>` |
+| Arch 系 | `arch` `archlinux` `manjaro` `endeavouros` `omarchy` `garuda` `cachyos` | `pacman -S --noconfirm <pkg…>` |
+| Fedora/RHEL 系 | `fedora` `rhel` `centos` `rocky` `almalinux` `ol` `amzn` `nobara` | `dnf install -y <pkg…>` |
+| 认不出来 | 其它一切（Alpine…）/ 读不到 `/etc/os-release` | `available: false` + `不认识的发行版，请手动安装`，**绝不瞎猜命令** |
+
+子进程只继承 daemon 自己的环境（系统命令需要 `PATH`），额外固定注入 `DEBIAN_FRONTEND=noninteractive` 让 apt 不弹交互；调用方无法注入任何环境变量。
+
+### 审计与可观测
+- 每次**真的执行了**的动作追加一行到 `<配置目录>/actions.log`（`0600`），五列制表符分隔：
+  `时间(RFC3339) \t id \t 来源(RemoteAddr) \t ok \t 耗时`。
+- **不记录 token，不记录命令输出**（可能含敏感信息）：输出只回给本次调用方。
+- 幂等跳过、`404/400/403/409` 都不写审计（没有执行）。
+- 动作目录与进度是内存状态：daemon 重启后 `running` 回到 `null`，不做持久化。
+
+### 与 §10 的分工
+- `/api/doctor` 回答「这台机器**现在**什么状态」，配置项由 daemon 启动时读一次，改配置要重启；
+- 动作的 `verify` 回答「我**刚才那一下**改对了吗」，改了配置的动作按**磁盘上的新配置**跑一遍体检（用一次性 checker），所以 `verify.status` 可能比同时刻的 `/api/doctor` 更「绿」——这是有意的，两边各自的语义都写在这里。

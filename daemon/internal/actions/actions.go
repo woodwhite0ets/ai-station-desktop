@@ -1,0 +1,391 @@
+// Package actions 实现 POST /api/actions/{id}/run 与 GET /api/actions：
+// 「这台工作站还差什么」可以由一次点击补上，但执行面必须被收成一个有限集合。
+//
+// 红线（契约 §11，违反即打回）：
+//   - argv 全部编译进二进制；调用方唯一能传的是 URL 里的动作 id，只做枚举查表；
+//   - 不走 shell：只用 exec.CommandContext(name, args...)；
+//   - 需要 root 的动作只接受本机回环来源；
+//   - 同一时刻只有一个动作在跑，总时长 120 秒、单步独立超时、每步只留尾部 8 KiB；
+//   - 每个动作的 verifyCheckId 必须在体检（internal/doctor）的 14 条里，启动即断言。
+//
+// 本包不做任何「调用方影响命令」的事：请求体只允许 {"confirm": true}，
+// 它甚至不会进入规划函数——规划函数只读本机事实（PATH / 配置文件 / os-release）。
+package actions
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"strings"
+	"time"
+
+	"ai-station-desktop/daemon/internal/settings"
+)
+
+// 执行面的硬上限（契约 §11）。
+const (
+	MaxTotalDuration = 120 * time.Second
+	MaxStepDuration  = 90 * time.Second
+	MaxOutputBytes   = 8 << 10
+)
+
+// 动作分组：与前端的分组标题一致。
+const (
+	GroupDeps   = "deps"
+	GroupConfig = "config"
+)
+
+// When 描述 available 如何由体检结论推导（契约 §11「可用性推导」）。
+type When string
+
+const (
+	// WhenMissing：体检说这项还没做好（warn / fail）才需要跑——装依赖、改配置。
+	WhenMissing When = "check-missing"
+	// WhenPresent：体检说这项能力具备（ok）才跑得动——注册 systemd 单元属于这一类，
+	// 它消费的是「有没有 systemd」这个前提，而不是「已经做好了」。
+	WhenPresent When = "check-present"
+)
+
+// Step 是计划里的一步。
+//
+// 有 argv 就是一条子进程（argv 全是常量）；Argv 为空且 Apply 非空，
+// 表示这一步由 daemon 自己完成（写配置文件），不产生任何子进程。
+type Step struct {
+	Title string
+	Argv  []string
+	Apply func(Env) (string, error)
+}
+
+// Plan 是一个动作「此刻在这台机器上」的计划。全程只读，不产生子进程。
+type Plan struct {
+	Steps      []Step
+	Skip       bool
+	SkipReason string
+	// Blocked 非空表示这台机器现在不该跑它（认不出发行版、进程没有权限…），内容是给人看的中文。
+	Blocked string
+}
+
+// Spec 是动作目录里的一项。六个动作的 Spec 全部编译在二进制里。
+type Spec struct {
+	ID              string
+	Title           string
+	Summary         string
+	Group           string
+	NeedsRoot       bool
+	Undoable        bool
+	RequiresRestart bool
+	// WritesConfig：执行会改 config.json → 执行后按磁盘上的新配置重跑体检（重启后才生效）。
+	WritesConfig  bool
+	DependsOn     []string
+	VerifyCheckID string
+	AvailableWhen When
+	// Plan 只读本机事实，绝不产生子进程（GET /api/actions 会为每一项调用它）。
+	Plan func(Env) Plan
+	// Precheck 只在 POST 时跑：用常量参数的只读查询判断「其实不用做」。
+	Precheck func(ctx context.Context, run Runner) (skipped bool, reason string)
+}
+
+// Env 是规划时能读到的本机事实。全部可注入，测试不碰真实系统。
+type Env struct {
+	Cfg      settings.Config
+	LookPath func(string) (string, error)
+	ReadFile func(string) ([]byte, error)
+	Stat     func(string) (os.FileInfo, error)
+	Geteuid  func() int
+	Getenv   func(string) string
+	// LookupUser 返回运行 daemon 的那个用户（单元文件里的 User/Group/UID/HOME）。
+	LookupUser func() (name, uid, home string, err error)
+	Rand       io.Reader
+	Now        func() time.Time
+	// UnitPath 是 enable.autostart 写的单元文件；生产是固定路径，测试可换。
+	UnitPath string
+}
+
+// withDefaults 补齐生产实现（测试只覆盖关心的那几个）。
+func (e Env) withDefaults() Env {
+	if e.LookPath == nil {
+		e.LookPath = defaultLookPath
+	}
+	if e.ReadFile == nil {
+		e.ReadFile = os.ReadFile
+	}
+	if e.Stat == nil {
+		e.Stat = os.Stat
+	}
+	if e.Geteuid == nil {
+		e.Geteuid = os.Geteuid
+	}
+	if e.Getenv == nil {
+		e.Getenv = os.Getenv
+	}
+	if e.LookupUser == nil {
+		e.LookupUser = defaultLookupUser
+	}
+	if e.Rand == nil {
+		e.Rand = defaultRand
+	}
+	if e.Now == nil {
+		e.Now = time.Now
+	}
+	if e.UnitPath == "" {
+		e.UnitPath = defaultUnitPath
+	}
+	return e
+}
+
+// Action 是 GET /api/actions 里的一项。
+type Action struct {
+	ID              string   `json:"id"`
+	Title           string   `json:"title"`
+	Summary         string   `json:"summary"`
+	Group           string   `json:"group"`
+	NeedsRoot       bool     `json:"needsRoot"`
+	Undoable        bool     `json:"undoable"`
+	RequiresRestart bool     `json:"requiresRestart"`
+	DependsOn       []string `json:"dependsOn"`
+	VerifyCheckID   string   `json:"verifyCheckId"`
+	Available       bool     `json:"available"`
+	BlockedReason   string   `json:"blockedReason"`
+}
+
+// Running 是正在跑的那个动作；前端据此禁用所有按钮。
+type Running struct {
+	ID        string `json:"id"`
+	StartedAt string `json:"startedAt"`
+}
+
+// Response 是 GET /api/actions 的响应体。
+type Response struct {
+	Running *Running `json:"running"`
+	Actions []Action `json:"actions"`
+}
+
+// StepResult 是一步的执行事实。
+type StepResult struct {
+	Title      string   `json:"title"`
+	Argv       []string `json:"argv"`
+	ExitCode   int      `json:"exitCode"`
+	DurationMs int64    `json:"durationMs"`
+	Output     string   `json:"output"`
+	Truncated  bool     `json:"truncated"`
+}
+
+// Verify 是执行后自动重跑的体检结论（契约 §11：用户不用再点一次体检）。
+type Verify struct {
+	CheckID string `json:"checkId"`
+	Status  string `json:"status"`
+	Detail  string `json:"detail"`
+}
+
+// Result 是 POST /api/actions/{id}/run 的响应体。
+type Result struct {
+	ID         string       `json:"id"`
+	OK         bool         `json:"ok"`
+	Skipped    bool         `json:"skipped"`
+	SkipReason string       `json:"skipReason,omitempty"`
+	StartedAt  string       `json:"startedAt"`
+	FinishedAt string       `json:"finishedAt"`
+	Steps      []StepResult `json:"steps"`
+	Verify     *Verify      `json:"verify,omitempty"`
+	Error      string       `json:"error,omitempty"`
+}
+
+// Failure 描述一次「没能开始」的请求：Status 直接给 HTTP 状态码，Message/Detail 都是人话。
+type Failure struct {
+	Status  int
+	Message string
+	Detail  string
+}
+
+func (f *Failure) Error() string { return f.Message }
+
+// CheckSnapshot 是一条体检结论（doctor.Check 的子集），动作目录据此推导 available。
+type CheckSnapshot struct {
+	ID     string
+	Title  string
+	Status string // ok / warn / fail / skip
+	Detail string
+}
+
+// Verifier 是动作目录需要的体检能力。
+type Verifier interface {
+	// Snapshots 返回当前（缓存）结论，目录接口用；绝不为这一项触发子进程。
+	Snapshots() map[string]CheckSnapshot
+	// CheckIDs 返回体检的全部 check id；启动断言用（红线 5）。
+	CheckIDs() []string
+	// Recheck 强制重探一条；cfg 非 nil 时按这份配置跑（刚写盘、daemon 还没重启）。
+	Recheck(id string, cfg *settings.Config) (CheckSnapshot, bool)
+}
+
+// Source 是一次请求的来源。
+type Source struct {
+	// Addr 是 r.RemoteAddr。
+	Addr string
+	// Proxied 非空表示带了反向代理头：代理转发进来时来源永远是回环，
+	// 不能证明是本机操作，因此按「远程」处理（红线 3）。
+	Proxied string
+}
+
+// Local 表示这次请求真的来自本机。
+//
+// 空来源按「不是本机」处理：宁可挡住也不要在拿不到 RemoteAddr 时放行。
+func (s Source) Local() bool {
+	if strings.TrimSpace(s.Proxied) != "" {
+		return false
+	}
+	addr := strings.TrimSpace(s.Addr)
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	return isLoopbackHost(host)
+}
+
+// Explain 解释为什么不是本机请求。
+func (s Source) Explain() string {
+	if p := strings.TrimSpace(s.Proxied); p != "" {
+		return "请求经过反向代理（" + p + "）：代理转发进来时来源永远是回环地址，无法证明是本机操作，因此一律拒绝。请在工作站本机直接打开界面，或在终端里手动执行。"
+	}
+	addr := s.Addr
+	if addr == "" {
+		addr = "未知来源"
+	}
+	return "来源 " + addr + " 不是回环地址：会修改系统的动作只接受本机（127.0.0.1 / ::1）请求。请在工作站本机操作。"
+}
+
+// Specs 返回动作目录：v1 就这六个，id 固定（契约 §11 的表格）。
+func Specs() []Spec {
+	return []Spec{
+		{
+			ID: "install.curl", Title: "安装 curl", Group: GroupDeps,
+			Summary:       "没有 curl 也没有 wget 时，装包与下载都无从下手",
+			NeedsRoot:     true,
+			DependsOn:     []string{},
+			VerifyCheckID: "curl", AvailableWhen: WhenMissing,
+			Plan: installPlan("curl", "curl"),
+		},
+		{
+			ID: "install.node", Title: "安装 Node.js", Group: GroupDeps,
+			Summary:       "大多数 AI agent CLI 靠 npm 分发，装完这条才能继续装 agent",
+			NeedsRoot:     true,
+			DependsOn:     []string{},
+			VerifyCheckID: "node", AvailableWhen: WhenMissing,
+			Plan: installPlan("node", "nodejs", "npm"),
+		},
+		{
+			ID: "install.git", Title: "安装 git", Group: GroupDeps,
+			Summary:       "agent 拉仓库、看 diff 都依赖它",
+			NeedsRoot:     true,
+			DependsOn:     []string{},
+			VerifyCheckID: "git", AvailableWhen: WhenMissing,
+			Plan: installPlan("git", "git"),
+		},
+		{
+			ID: "set.token", Title: "生成访问令牌", Group: GroupConfig,
+			Summary:         "跨机访问必需；生成后写进 config.json，重启 daemon 后生效",
+			RequiresRestart: true, WritesConfig: true,
+			DependsOn:     []string{},
+			VerifyCheckID: "token", AvailableWhen: WhenMissing,
+			Plan: tokenPlan,
+		},
+		{
+			ID: "set.listen-loopback", Title: "改回只监听本机", Group: GroupConfig,
+			Summary:         "监听所有网卡又没有前置反代时，同网段任何人都能连进来",
+			RequiresRestart: true, WritesConfig: true,
+			DependsOn:     []string{},
+			VerifyCheckID: "listen-addr", AvailableWhen: WhenMissing,
+			Plan: listenPlan,
+		},
+		{
+			ID: "enable.autostart", Title: "注册开机自启", Group: GroupConfig,
+			Summary:       "把 daemon 装成 systemd 服务，机器重启后自动拉起",
+			NeedsRoot:     true,
+			DependsOn:     []string{},
+			VerifyCheckID: "systemd", AvailableWhen: WhenPresent,
+			Plan:     autostartPlan,
+			Precheck: autostartPrecheck,
+		},
+	}
+}
+
+// Lookup 是唯一的「id → 动作」路径：枚举查表，查不到就是查不到。
+func Lookup(id string) (Spec, bool) {
+	for _, sp := range Specs() {
+		if sp.ID == id {
+			return sp, true
+		}
+	}
+	return Spec{}, false
+}
+
+// Known 表示这个 id 是否在目录里。
+func Known(id string) bool {
+	_, ok := Lookup(id)
+	return ok
+}
+
+// ValidateVerifyIDs 断言每个动作的 verifyCheckId 都落在体检的 id 集合里（红线 5）。
+// 返回的错误直接给人看，启动时就该让进程起不来。
+func ValidateVerifyIDs(known []string) error {
+	if len(known) == 0 {
+		return fmt.Errorf("体检一条检查都没有，无法校验动作目录")
+	}
+	set := make(map[string]bool, len(known))
+	for _, id := range known {
+		set[id] = true
+	}
+	missing := make([]string, 0, 2)
+	for _, sp := range Specs() {
+		if !set[sp.VerifyCheckID] {
+			missing = append(missing, sp.ID+" → "+sp.VerifyCheckID)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("动作引用了体检里没有的检查：%s；动作目录必须有一条体检依据才能上线",
+			strings.Join(missing, "、"))
+	}
+	return nil
+}
+
+// view 把 Spec + 本机事实 + 体检结论收成 GET /api/actions 里的一项。
+func (sp Spec) view(env Env, checks map[string]CheckSnapshot) Action {
+	a := Action{
+		ID: sp.ID, Title: sp.Title, Summary: sp.Summary, Group: sp.Group,
+		NeedsRoot: sp.NeedsRoot, Undoable: sp.Undoable, RequiresRestart: sp.RequiresRestart,
+		DependsOn: sp.DependsOn, VerifyCheckID: sp.VerifyCheckID, Available: true,
+	}
+	if a.DependsOn == nil {
+		a.DependsOn = []string{}
+	}
+	plan := sp.Plan(env)
+	switch {
+	case plan.Blocked != "":
+		a.Available, a.BlockedReason = false, plan.Blocked
+	case plan.Skip:
+		a.Available, a.BlockedReason = false, plan.SkipReason
+	default:
+		ck, ok := checks[sp.VerifyCheckID]
+		switch {
+		case !ok:
+			a.Available = false
+			a.BlockedReason = "体检里没有这条检查（" + sp.VerifyCheckID + "），无法判断要不要跑"
+		case sp.AvailableWhen == WhenPresent:
+			if ck.Status != "ok" {
+				a.Available = false
+				a.BlockedReason = "体检显示「" + ck.Title + "」不满足：" + ck.Detail
+			}
+		default:
+			switch ck.Status {
+			case "ok":
+				a.Available = false
+				a.BlockedReason = "已经是 ok，不用再跑：" + ck.Detail
+			case "skip":
+				a.Available = false
+				a.BlockedReason = "体检里这项在本机不适用：" + ck.Detail
+			}
+		}
+	}
+	return a
+}

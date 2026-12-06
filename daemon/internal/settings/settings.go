@@ -174,6 +174,15 @@ func (c Config) SelftestTimeoutDuration() time.Duration {
 // HasSelftest 表示是否配置了自检命令。
 func (c Config) HasSelftest() bool { return strings.TrimSpace(c.SelftestBin) != "" }
 
+// Dir 返回配置目录：配置文件的目录；没有配置文件时用默认目录。
+// 动作审计日志（契约 §11）写在这里。
+func (c Config) Dir() string {
+	if p := strings.TrimSpace(c.Path); p != "" {
+		return filepath.Dir(p)
+	}
+	return filepath.Dir(DefaultPath())
+}
+
 // ManifestPath 返回生效的服务清单路径：配置了 servicesPath 就用它，
 // 否则用默认路径 <配置目录>/services.json（PUT /api/manifest 会写到这里，
 // 不需要先手动创建文件）。契约见 docs/API-CONTRACT.md §9。

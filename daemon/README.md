@@ -1,6 +1,6 @@
 # ai-stationd — Linux 守护进程
 
-单二进制、纯 Go 标准库、只读采集。接口契约见 [`../docs/API-CONTRACT.md`](../docs/API-CONTRACT.md)，
+单二进制、纯 Go 标准库、只读采集 + 一组固定动作。接口契约见 [`../docs/API-CONTRACT.md`](../docs/API-CONTRACT.md)，
 配置说明见 [`../docs/CONFIG.md`](../docs/CONFIG.md)。
 
 ```bash
@@ -15,6 +15,10 @@ curl -s 127.0.0.1:7777/api/health
 
 - **不提供任何 shell 执行接口**。服务清单里的 `probe` 是历史遗留的 shell 字符串，**不会被执行**；
   探活只用 `systemctl is-active`（参数固定）与本地 TCP 连接。`kind: "cmd"` 这类无法验证的条目会如实显示为未激活。
+- **能改系统的只有六个固定动作**（契约 §11，`internal/actions`）：`argv` 全部编译进二进制，调用方只能传动作 id
+  且只做枚举查表；不走 shell；`needsRoot` 的动作只接受本机回环来源（带代理头也算远程）；同一时刻只跑一个，
+  总时长 120 秒、单步独立超时、每步只留尾部 8 KiB；每个动作都必须有能在体检里查到的 `verifyCheckId`，
+  启动时断言，对不上直接起不来。daemon 自己从不提权（不做 `sudo`）。
 - 无端口可探的服务（UDP-only / oneshot）用单元状态作探活信号。
 - `wg show` 第一行含接口私钥，解析后立即丢弃，结构体与 JSON 都没有该字段（单测断言不泄漏）。
 - `PUT /api/links` 校验结构（必填字段、id 唯一、只允许 `http/https`）+ 同目录临时文件原子替换。
@@ -34,6 +38,6 @@ curl -s 127.0.0.1:7777/api/health
 ## 测试
 
 ```bash
-go test ./...        # 含契约字段、鉴权、CORS、降级路径、配置加载顺序、--init 行为
+go test ./...        # 含契约字段、鉴权、CORS、降级路径、配置加载顺序、--init 行为、动作目录与执行面
 go test -race ./...
 ```
