@@ -3,6 +3,8 @@ import { Activity, ArrowUpRight } from 'lucide-react'
 import type { ServiceItem } from '../api/types'
 import { ServiceDrawer } from '../components/ServiceDrawer'
 import { FleetStrip } from '../components/FleetStrip'
+import { ToolPanel } from '../components/ToolPanel'
+import type { ToolsResponse } from '../api/types'
 import type { Station } from '../lib/stations'
 import type { FleetRow } from '../lib/useFleet'
 import type { LinksFile, Overview as OverviewData, ServicesResponse } from '../api/types'
@@ -22,6 +24,7 @@ export function OverviewPage({
   probes,
   onSaveLinks,
   fleet,
+  tools,
 }: {
   overview: OverviewData
   services: ServicesResponse
@@ -29,6 +32,7 @@ export function OverviewPage({
   mode: 'live' | 'mock' | 'local'
   probes: Record<string, LinkProbe>
   onSaveLinks: (next: LinksFile) => void
+  tools: ToolsResponse
   fleet: {
     rows: FleetRow[]
     online: number
@@ -207,6 +211,8 @@ export function OverviewPage({
       ) : null}
 
       {opened ? <ServiceDrawer item={opened} onClose={() => setOpened(null)} /> : null}
+
+      <ToolPanel stationTools={tools.items ?? []} stationMode={mode} />
 
       <p className="meta flex items-center gap-1.5 text-line-3">
         <ArrowUpRight size={11} />

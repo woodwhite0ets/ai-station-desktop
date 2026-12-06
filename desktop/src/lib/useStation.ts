@@ -3,6 +3,7 @@ import { StationClient, loadSettings, type Settings } from '../api/client'
 import { mockHealth, mockLinks, mockOverview, mockSelftest, mockServices, mockWireguard } from '../api/mock'
 import type {
   Health,
+  ToolsResponse,
   LinksFile,
   Overview,
   SelftestResult,
@@ -19,6 +20,7 @@ export type StationState = {
   services: ServicesResponse
   wireguard: WireguardStatus
   selftest: SelftestResult
+  tools: ToolsResponse
   links: LinksFile
   error: string | null
   loading: boolean
@@ -51,6 +53,7 @@ const initial: StationState = {
   services: mockServices,
   wireguard: mockWireguard,
   selftest: mockSelftest,
+  tools: { items: [], available: false },
   links: mockLinks,
   error: null,
   loading: true,
@@ -111,6 +114,12 @@ export function useStation() {
         lastSync: Date.now(),
         settings,
       }))
+      void client
+        .tools()
+        .then((tools) => setState((s) => (s.mode === 'live' ? { ...s, tools } : s)))
+        .catch(() => {
+          /* 工具扫描失败不影响主界面 */
+        })
       void selftestPromise.then((selftest) => {
         if (!selftest) return
         setState((s) => (s.mode === 'live' ? { ...s, selftest } : s))

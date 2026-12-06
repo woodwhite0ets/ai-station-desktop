@@ -38,6 +38,20 @@ export type ServicesResponse = { items: ServiceItem[]; available?: boolean; reas
 
 export type ServiceLogs = { id: string; lines: string[]; available?: boolean; reason?: string }
 
+/** AI 工具就绪情况（daemon 与 Tauri 本地扫描返回同一结构） */
+export type ToolInfo = {
+  id: string
+  name: string
+  category: 'agent' | 'runtime' | 'localmodel' | 'dev'
+  installed: boolean
+  version?: string
+  path?: string
+  note?: string
+  hint?: string
+}
+
+export type ToolsResponse = { items: ToolInfo[]; available?: boolean; reason?: string }
+
 export type WireguardPeer = {
   name: string
   allowedIp: string

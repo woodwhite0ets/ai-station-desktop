@@ -28,6 +28,7 @@ import (
 	"ai-station-desktop/daemon/internal/services"
 	"ai-station-desktop/daemon/internal/settings"
 	"ai-station-desktop/daemon/internal/sysinfo"
+	"ai-station-desktop/daemon/internal/toolchain"
 	"ai-station-desktop/daemon/internal/wireguard"
 )
 
@@ -165,6 +166,7 @@ type server struct {
 	sampler  *sysinfo.Sampler
 	svc      *services.Loader
 	ops      *services.Ops
+	tools    *toolchain.Scanner
 	wg       *wireguard.Reader
 	selfTest *selftest.Runner
 	links    *links.Store
@@ -188,6 +190,7 @@ func newServer(cfg settings.Config) *server {
 		wg:       &wireguard.Reader{Iface: cfg.WGInterface, Dumper: wireguard.ExecDumper{}, Names: cfg.WGPeerNames},
 		selfTest: &selftest.Runner{Bin: cfg.SelftestBin, Args: cfg.SelftestArgs, Timeout: cfg.SelftestTimeoutDuration()},
 		links:    &links.Store{Path: cfg.LinksPath},
+		tools:    &toolchain.Scanner{},
 	}
 }
 
@@ -199,6 +202,7 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("GET /api/overview", s.handleOverview)
 	mux.HandleFunc("GET /api/services", s.handleServices)
+	mux.HandleFunc("GET /api/tools", s.handleTools)
 	mux.HandleFunc("GET /api/wireguard", s.handleWireguard)
 	mux.HandleFunc("GET /api/selftest", s.handleSelftestGet)
 	mux.HandleFunc("POST /api/selftest/run", s.handleSelftestRun)
@@ -359,6 +363,15 @@ func (s *server) handleServiceRestart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": item.ID})
+}
+
+// handleTools 返回白名单 AI 工具的就绪情况（装了没、什么版本）。
+func (s *server) handleTools(w http.ResponseWriter, r *http.Request) {
+	if s.tools == nil { // 装配漏了也不能把进程打挂
+		writeJSON(w, http.StatusOK, toolchain.Response{Items: []toolchain.Tool{}, Available: false, Reason: "工具扫描未启用"})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.tools.Scan(r.Context()))
 }
 
 func (s *server) handleWireguard(w http.ResponseWriter, r *http.Request) {

@@ -300,6 +300,50 @@ func (failingDumper) Dump(iface string) ([]byte, error) {
 	return nil, errors.New(`exec: "wg": executable file not found in $PATH`)
 }
 
+func TestToolsEndpoint(t *testing.T) {
+	cfg := testConfig(t)
+	s := newTestServer(t, cfg)
+	h := s.routes()
+
+	w := do(t, h, "GET", "/api/tools", "127.0.0.1:1", nil, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	var res struct {
+		Items []struct {
+			ID        string `json:"id"`
+			Installed bool   `json:"installed"`
+			Hint      string `json:"hint"`
+		} `json:"items"`
+		Available bool `json:"available"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatalf("响应不可解析: %v (%s)", err, w.Body.String())
+	}
+	if !res.Available {
+		t.Fatal("工具扫描应可用")
+	}
+	if len(res.Items) < 15 {
+		t.Fatalf("白名单条目太少: %d", len(res.Items))
+	}
+	// 至少 git 装了（测试机必然有），且未安装的条目要带提示
+	var git, hinted bool
+	for _, it := range res.Items {
+		if it.ID == "git" && it.Installed {
+			git = true
+		}
+		if !it.Installed && it.Hint != "" {
+			hinted = true
+		}
+	}
+	if !git {
+		t.Fatal("git 应被识别为已安装")
+	}
+	if !hinted {
+		t.Fatal("未安装的工具应带安装提示")
+	}
+}
+
 func TestWireguardDegrades(t *testing.T) {
 	cfg := testConfig(t)
 	s := newTestServer(t, cfg)

@@ -129,6 +129,15 @@ ProtectSystem=full
 没有权限时接口仍然 `200`，返回 `available:false` + `reason`，界面把设备表换成一段说明——
 **不会**把「读不到」显示成「0 台设备在线」。
 
+## 5.4 AI 工具就绪面板
+
+客户端「总览」里有一块 **AI 工具就绪**，左栏是工作站（`GET /api/tools`），右栏是本机（Tauri 的 `scan_tools`）。
+
+- 两侧用**同一份白名单**（19 个常见 agent CLI / 运行时 / 本地模型 / 开发工具），只跑 `<tool> --version`
+- 前端不能传命令；加工具只能改代码里的 allowlist（`daemon/internal/toolchain` 与 `desktop/src-tauri/src/tools.rs`）
+- **PATH 决定扫描结果**：systemd 下请在 unit 里写全 `Environment=PATH=`（尤其用 mise/nvm 的机器，
+  漏了 shims 目录会出现「明明装了却显示未安装」——本机实测就踩到过）
+
 ## 6. 常见问题
 
 | 现象 | 原因 / 处理 |

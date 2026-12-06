@@ -104,3 +104,18 @@
   { "id": "orca-serve", "lines": ["..."] }
   ```
 - **`POST /api/services/{id}/restart`**：仅允许重启白名单内服务（禁止重启 `sshd` / `wireguard` 等关键网络通道），返回 `{ "ok": true, "id": "..." }`。
+
+## 8. `GET /api/tools`
+这台机器上 AI 工具的就绪情况（**固定白名单**，只执行 `<tool> --version`，不接受任何调用方参数）。
+```json
+{
+  "available": true,
+  "items": [
+    { "id": "claude", "name": "Claude Code", "category": "agent", "installed": true, "version": "2.1.335 (Claude Code)", "path": "/usr/local/bin/claude" },
+    { "id": "aider", "name": "aider", "category": "agent", "installed": false, "hint": "pipx install aider-chat" }
+  ]
+}
+```
+- `category`：`agent` / `runtime` / `localmodel` / `dev`
+- 结果缓存 60 秒；`installed` 只看 `PATH` 能否找到，版本取不到只填 `note`，不改结论
+- **daemon 的 PATH 决定结果**：非 systemd 前台启动时用的是当前 shell 的 PATH，systemd 下用 unit 里的 `Environment=PATH=`

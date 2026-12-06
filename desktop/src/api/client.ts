@@ -5,6 +5,7 @@ import type {
   Overview,
   SelftestResult,
   ServiceLogs,
+  ToolsResponse,
   ServicesResponse,
   WireguardStatus,
 } from './types'
@@ -171,6 +172,10 @@ export class StationClient {
 
   runSelftest() {
     return this.request<SelftestResult>('/api/selftest/run', { method: 'POST' }, 200_000)
+  }
+
+  tools() {
+    return this.request<ToolsResponse>('/api/tools', undefined, 20_000)
   }
 
   serviceLogs(id: string, lines = 50) {

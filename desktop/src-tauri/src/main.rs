@@ -5,6 +5,8 @@
 // 单实例：再次启动不再开第二个进程/托盘图标，而是聚焦已有窗口。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod tools;
+
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -24,6 +26,8 @@ fn main() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
         ))
+        // 本机工具扫描（固定 allowlist，前端不能传命令）
+        .invoke_handler(tauri::generate_handler![tools::scan_tools])
         .setup(|app| {
             let open = MenuItem::with_id(app, "open", "打开主窗口", true, None::<&str>)?;
             let selftest = MenuItem::with_id(app, "selftest", "立即自检", true, None::<&str>)?;
