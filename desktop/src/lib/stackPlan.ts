@@ -164,9 +164,42 @@ export function verifyOutcome(v: StackVerifyResult): 'ok' | 'fail' | 'skip' {
 }
 
 /**
+ * 装配命令：这一版不在应用内执行，页面上给的是两条能在工作站上直接粘贴的命令。
+ *
+ * 为什么是命令而不是按钮（M7 的决定，写进 PR 描述）：应用内跑 apply 需要一个带进度、
+ * 可取消、能续跑的任务系统（下载 178 MB 的 orca 要几分钟，一次性 POST 必然超时、
+ * 也看不到进度）。仓促做出来就是在最危险的代码路径上留一条没测过的分支。
+ *
+ * 档位 id 一律取自当前生效的 `GET /api/stack` 响应（`plan.stack.id`），前端不拼默认值：
+ * 界面显示的必须是这一屏正在预览的那个档位。没有 id 时返回空串，页面据此不渲染命令块
+ * （宁可空着，也不给一条 `--stack` 后面缺参数的假命令）。
+ */
+export type ApplyCommands = {
+  /** 完整命令：在这一屏选中的档位上真装配 */
+  apply: string
+  /** 同一条命令加 --dry-run：只打印每一步会做什么 */
+  dryRun: string
+}
+
+export function applyCommands(stackId: string): ApplyCommands {
+  const id = (stackId ?? '').trim()
+  if (!id) return { apply: '', dryRun: '' }
+  const base = `ai-stationd stack apply --stack ${id}`
+  return { apply: base, dryRun: `${base} --dry-run` }
+}
+
+/** 06 面板那句说明：命令在哪里跑、会做什么、要不要 sudo。
+ *  写成常量是为了能钉住口径（不许出现「已装配完成」这类没发生的话），
+ *  也避开 JSX 换行把中文句子断开成多余的空格。*/
+export const APPLY_HINT =
+  '这条命令要在这台工作站上执行（不是 Windows 这边）。装配会下载 orca 与 magpie、建知识库目录、把它们配成 user 级服务，并把本机已装的 agent 接到网关上。不需要 sudo。'
+
+/**
  * 把计划渲染成可粘贴的纯文本清单（「复制计划为纯文本」）。
  *
- * 这一版没有 apply：文本里必须写明「尚未安装」，且给出 M6 之前的手工出路，
+ * 文本里必须写明「尚未安装」，并且给出真装配的那条命令（与 06 面板同一份
+ * `applyCommands`，免得两处文案长成两个版本）。
+ *
  * 不能让人以为复制出去的是一份已经执行过的记录。
  */
 export function planAsText(plan: StackPlanResponse): string {
@@ -207,6 +240,11 @@ export function planAsText(plan: StackPlanResponse): string {
   }
 
   if (steps.length === 0) out.push('（这个档位没有任何步骤）', '')
-  out.push('尚未安装：装配执行是 M6，还没实现。按上面的顺序手工装，或在工作站上跑 `ai-stationd stack plan` 查看同一份计划。')
+  out.push('尚未安装：这份导出是只读的，没有执行任何一步。')
+  const cmd = applyCommands(plan.stack.id)
+  if (cmd.apply) {
+    out.push(`真装配在这台工作站上跑：${cmd.apply}`)
+    out.push(`想先看会做什么：${cmd.dryRun}`)
+  }
   return out.join('\n')
 }

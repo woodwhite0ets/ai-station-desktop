@@ -1,11 +1,13 @@
 import { useState } from 'react'
-import { ChevronRight, PackageOpen, RefreshCw, ShieldOff } from 'lucide-react'
+import { ChevronRight, RefreshCw } from 'lucide-react'
 import type { StackComponentStatus, StackStep } from '../api/types'
 import { CopyButton } from '../components/CopyButton'
 import { Degrade } from '../components/Degrade'
 import { PageHead, Panel } from '../components/Panel'
 import { StatusDot, type DotState } from '../components/StatusDot'
 import {
+  APPLY_HINT,
+  applyCommands,
   formatMB,
   planAsText,
   serviceLine,
@@ -20,10 +22,12 @@ import {
 import { useStack, type StackFailure } from '../lib/useStack'
 import type { FailureReport, StationMode } from '../lib/useStation'
 
-/* 装配页（M7）：选档位 → 看计划 → 看现状。
+/* 装配页（M7）：选档位 → 看计划 → 看现状 → 拿一条可复制的装配命令。
  *
- * 这一版**只读**：三个端点全是 GET，没有 apply（M6 才做），页面上没有任何
- * 「点了就动系统」的东西——「开始装配」是禁用的，并写清现在该走哪条路。
+ * 这一版**不在应用内执行装配**：三个端点全是 GET，页面上没有任何「点了就动系统」
+ * 的东西。06 面板给的是两条能在工作站上直接粘贴的命令（真装配 / --dry-run）。
+ * 理由见 `applyCommands` 的注释：应用内一键要一个带进度、可取消、能续跑的任务系统，
+ * 那是 M8 的事；在那之前不在最危险的代码路径上留一条没测过的分支。
  *
  * 请求节奏：进页面拉一次清单 + 默认档的 plan/status；切档位只重拉 plan/status；
  * 不挂轮询（status 是真探测，daemon 侧已有 10 秒缓存）。 */
@@ -66,6 +70,10 @@ export function StackPage({
   const isEmpty = plan !== null && availableStacks.length === 0
   const status = stack.status.data
   const headline = status && !isEmpty ? stackHeadline(status.summary, status.components) : null
+  /** 06 面板的命令：档位取自这一屏实际生效的计划，不在前端另拼一个默认值。
+      契约里现在没有「daemon 是否支持 apply」的字段，所以这一块不做好坏判断，
+      只把命令交出去；将来契约真加了这个信号，再照实提示。 */
+  const commands = plan ? applyCommands(plan.stack.id) : null
 
   return (
     <div className="space-y-4">
@@ -73,7 +81,7 @@ export function StackPage({
         index="07"
         kicker="ASSEMBLY"
         title="装配"
-        lead="这一屏回答两件事：这个档位要装什么（计划），现在还差什么（现状）。全部只读——装配执行是 M6，还没实现；现在可以先按计划手工装，或用 ai-stationd stack plan 导出。"
+        lead="这一屏回答两件事：这个档位要装什么（计划），现在还差什么（现状）。全部只读——应用内装配还没做，这一屏给一条可复制的命令，你自己在这台工作站上跑。"
         aside={
           <div className="crop relative flex items-center gap-3 border border-line-2 bg-panel/70 px-3.5 py-2.5">
             {status ? (
@@ -365,36 +373,29 @@ export function StackPage({
         </Panel>
       ) : null}
 
-      {/* 06 执行面：M6 才做。这里只有禁用按钮 + 一条可复制的纯文本计划 */}
-      {live && plan && !isEmpty ? (
+      {/* 06 执行面：这一版不在应用内执行装配（见 applyCommands 的理由）。
+          这里只给两条命令 + 一句说明：没有假的「执行中」，没有进度条，
+          复制成功也只会说「已复制」（CopyButton 的现有行为）。 */}
+      {live && plan && !isEmpty && commands && commands.apply ? (
         <Panel
           index="06"
           title="执行"
-          unit="APPLY · M6"
-          actions={
-            <span className="mono flex items-center gap-1.5 text-[10px] tracking-[0.1em] text-line-3">
-              <ShieldOff size={10} />
-              只读
-            </span>
-          }
+          unit="APPLY · CLI"
+          actions={<CopyButton value={planAsText(plan)} label="复制计划为纯文本" />}
         >
           <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-            <button
-              disabled
-              title="装配执行是 M6，尚未实现"
-              className="cut flex items-center gap-1.5 border border-line-2 bg-panel-2 px-3 py-1.5 text-[12px] text-faint opacity-50"
-            >
-              <PackageOpen size={11} />
-              开始装配
-            </button>
-            <p className="min-w-0 flex-1 text-[12px] leading-relaxed text-muted">
-              装配执行是 M6，尚未实现；现在可以先按计划手工装，或用{' '}
-              <span className="mono text-[11px] text-accent">ai-stationd stack plan</span> 导出。
-            </p>
-            <CopyButton value={planAsText(plan)} label="复制计划为纯文本" />
+            <CopyButton value={commands.apply} label="复制装配命令" />
+            <code className="mono min-w-0 flex-1 select-all break-all border border-line bg-ground-2/60 px-2.5 py-1.5 text-[11.5px] text-ink">
+              {commands.apply}
+            </code>
           </div>
+          <p className="mono mt-2 text-[10.5px] leading-relaxed text-line-3">
+            想先看会做什么：
+            <code className="ml-1 select-all break-all text-muted">{commands.dryRun}</code>
+          </p>
+          <p className="mt-2.5 text-[12px] leading-relaxed text-muted">{APPLY_HINT}</p>
           <p className="mono mt-2 text-[10px] leading-relaxed text-line-3">
-            这一页不会 POST、不会装包、不会改配置：三个接口都是 GET。等 M6 落地后，这里才会出现需要确认的执行流。
+            这一页本身仍然只读：不会 POST、不会装包、不会改配置。应用内一键装配要等一个带进度、可取消、能续跑的任务系统（M8）；在那之前，装配由上面那条命令负责。
           </p>
         </Panel>
       ) : null}

@@ -135,13 +135,13 @@ ai-station-desktop/
 - 同一份数据的只读 HTTP 面：`GET /api/stack`（计划）与 `GET /api/stack/status`（现状 + 验收结论），形状见 `docs/API-CONTRACT.md` §13；`status` 带 10 秒缓存，`plan` 不缓存。CLI 与 HTTP 共用 `BuildPlan` / `recipeStatus` / `Verify`，不各算一遍。
 - **验收**：`ai-stationd stack plan` 打印 3 步（orca → magpie → kb）且依赖有序；`stack status` 在没装组件的机器上全部如实报未安装；`stack uninstall` 只预览、不删任何东西；两个 HTTP 端点形状与 §13 一致；`go test ./...` 绿。
 
-### M6（未开工）：受控执行 `stack apply`
+### M6（已落地）：受控执行 `stack apply`
 - 一次性提权会话逐 step 执行（幂等、可续跑、下载带超时/重试/`file://` 兜底），装完写服务清单并跑 `verify`。
 - **验收**：干净 `ubuntu:24.04` 容器里从零装到 `stack status` 全 ✓、`verify` 全过、`/api/services` 全部可见。
 
 ### M7（只读版已落地）：桌面端「装配」页
-- 侧栏「装配」：档位选择（`GET /api/stack` 的 `availableStacks`，与计划同一次请求）→ 计划表（同一响应的 `steps`，点一行展开验收判据）→ 现状明细（`GET /api/stack/status`，证据原文 + 逐条 verify），附「复制计划为纯文本」。
-- **这一版没有 apply**：「开始装配」是禁用按钮，并写清 M6 之前的手工出路；页面上没有任何会动系统的操作。
+- 侧栏「装配」：档位选择（`GET /api/stack` 的 `availableStacks`，与计划同一次请求）→ 计划表（同一响应的 `steps`，点一行展开验收判据）→ 现状明细（`GET /api/stack/status`，证据原文 + 逐条 verify），附「复制计划为纯文本」；06 执行区给「复制装配命令」。
+- **装配执行不在应用内发起**：界面给一条可复制的 `ai-stationd stack apply --stack <id>` 命令（另附 `--dry-run` 预览版），由用户在工作站上执行；页面上没有任何会动系统的操作。应用内一键装配（需要一个带进度、可取消、能续跑的任务系统）属于 M8。
 - 降级四种（都可达）：旧 daemon（`404`，ServeMux 纯文本 → 认成「没有装配接口」）、配方不合法（`400`，含**用户配方带 `command` 判据**，显示 daemon 原文）、连不上 / 本机模式（复用 `failures.ts` 口径，不放假数据）、一个档位都没有（`200` + `availableStacks: []`，显示「没有找到任何档位」）。
 - 交互纪律：切档位时旧请求作废（generation），**高亮只认数据里生效的档位**（点了还没回来的那枚显示「载入中」）；请求失败**不清场**，上一次的档位清单与计划留在屏幕上，选择器永远是可点的出口；不认识的档位自动回默认档并说明。
 
