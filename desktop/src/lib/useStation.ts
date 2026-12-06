@@ -126,12 +126,16 @@ export function useStation() {
     inFlight: false,
   })
   const stationKeyRef = useRef<string | null>(activeStationId())
+  /* 这一会话里已经替哪几台工作站主动取过体检（首屏那次）。
+     同一站不重复补发；切到新站才允许再取一次。 */
+  const primedStationsRef = useRef<Set<string>>(new Set())
 
   /* 体检**不挂在 15 秒轮询上**：它每跑一遍都是真探测（读 PATH / /proc / 配置），
-     第 15 条 sudo-rule 还会起一个 `sudo -n -l` 子进程。所以只在三处请求：
-     ① 进入体检页（reloadDoctor）；② 点「重新体检」（checkDoctor，带 10 秒闸门）；
-     ③ 一次动作执行成功之后（actions 界面调 reloadDoctor）。
-     掉线、切站都不请求，且旧的结论一律作废——不拿上一台的结论糊这一台。 */
+     第 15 条 sudo-rule 还会起一个 `sudo -n -l` 子进程。只有四个触发点：
+     ① 首次连上工作站（primeDoctor，每会话每站一次，给总览横幅用）
+     ② 进入体检页（reloadDoctor） ③ 点「重新体检」（checkDoctor，带 10 秒闸门）
+     ④ 一次动作执行成功之后（actions 界面调 reloadDoctor）
+     掉线不请求；旧的结论一律作废——不拿上一台的结论糊这一台。 */
   const loadDoctor = useCallback(async (opts: { manual?: boolean } = {}) => {
     const settings = loadSettings()
     if (settings.localOnly || settings.forceMock) {
@@ -180,6 +184,21 @@ export function useStation() {
     doctorRef.current.fetchedAt = null
     setState((s) => ({ ...s, doctor: emptyDoctor }))
   }, [])
+
+  /* 首屏那次：首次连上工作站成功时取一次，让总览横幅不必等用户点进体检页。
+     三条自我约束：同一站同一会话只取一次（失败也不重试，免得离线时狂发）；
+     10 秒内刚取过就不再来一次；本机模式 / 离线预览不取。
+     失败只留在 doctor.failure 里（体检页会显示原因），总览不因此冒任何提示。 */
+  const primeDoctor = useCallback(() => {
+    const settings = loadSettings()
+    if (settings.localOnly || settings.forceMock) return
+    const key = activeStationId() ?? 'same-origin'
+    if (primedStationsRef.current.has(key)) return
+    const last = doctorRef.current.fetchedAt
+    if (last !== null && Date.now() - last < DOCTOR_MIN_INTERVAL_MS) return
+    primedStationsRef.current.add(key)
+    void loadDoctor()
+  }, [loadDoctor])
 
   const refresh = useCallback(async () => {
     if (inFlight.current) return
@@ -251,7 +270,8 @@ export function useStation() {
         if (!selftest) return
         setState((s) => (s.mode === 'live' ? { ...s, selftest } : s))
       })
-      // 这里**不**取体检：它要真探测，不能跟着 15 秒轮询跑（见 loadDoctor 注释）
+      // 首屏那一次体检：primeDoctor 自己会挡住「同一站第二次」与 15 秒轮询（见它的注释）
+      primeDoctor()
     } catch (err) {
       setState((s) => ({
         ...s,
@@ -269,7 +289,7 @@ export function useStation() {
     } finally {
       inFlight.current = false
     }
-  }, [resetDoctor])
+  }, [resetDoctor, primeDoctor])
 
   useEffect(() => {
     void refresh()
