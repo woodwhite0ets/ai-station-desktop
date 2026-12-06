@@ -392,6 +392,10 @@ just release-daemon`}
                   <p className="mt-2 text-[10.5px] leading-relaxed text-muted">
                     装完脚本会打印一段「⚠️ 访问令牌（只显示这一次）」，那一行就是令牌——复制到上面的 Bearer Token 框；错过只能清空 config.json 里的 token 后重跑脚本。
                   </p>
+                  <p className="mt-2 text-[10.5px] leading-relaxed text-muted">
+                    注意：这条命令把 7777 端口开到你的内网，同一内网的设备都能连（跨机连必须这样）。那串令牌就是唯一一道门，别贴到公开的地方；只在本机用的话，去掉{' '}
+                    <span className="mono">--addr 0.0.0.0:7777</span> 更安全——默认只监听 127.0.0.1，局域网里的设备连不上。
+                  </p>
                   <div className="mt-2 flex items-center gap-2">
                     <button
                       className="cut flex items-center gap-1 border border-line-2 px-2 py-1 text-[11.5px] text-muted hover:border-line-3 hover:text-ink"

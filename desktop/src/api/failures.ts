@@ -119,6 +119,7 @@ export function guidanceFor(kind: FailureKind, ctx: FailureContext): Guidance {
           '① 端口对不对（默认 7777，不是 80）② daemon 是否在跑：systemctl status ai-stationd',
           '③ 防火墙是否放行：ufw allow from <你的网段> to any port 7777 proto tcp',
           '④ 还没装工作站？在 Linux 上跑下面这条命令（令牌自动生成并只打印一次，复制到上面的 Bearer Token 框）',
+          '⑤ 这条命令把 7777 端口开到内网（跨机连必须这样）；那串令牌就是唯一一道门，别贴到公开的地方；只在本机用就去掉 --addr 0.0.0.0:7777',
         ],
         command: BOOTSTRAP_CMD,
       }
