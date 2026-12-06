@@ -861,3 +861,93 @@ func TestFullRunNeverLogsKey(t *testing.T) {
 }
 
 var _ = errors.Is
+
+// ---------- dry-run 打印 unit 时 env 的值必须打码 ----------
+
+func TestMaskUnitEnvValues(t *testing.T) {
+	unit := []byte(`[Unit]
+Description=magpie gateway
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/magpie serve --web=0.0.0.0:3430
+Environment="PATH=/usr/bin:/bin"
+Environment="MAGPIE_WEB_KEY=super-secret-value"
+Environment=PLAIN_SECRET=another-one
+Environment="A=1" "B=2"
+EnvironmentFile=/etc/magpie/env
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+`)
+	out := maskUnitEnvValues(unit)
+	for _, must := range []string{
+		`Environment="PATH=***"`,
+		`Environment="MAGPIE_WEB_KEY=***"`,
+		`Environment=PLAIN_SECRET=***`,
+		`Environment="A=***" "B=***"`,
+		`EnvironmentFile=***`,
+		`ExecStart=/usr/bin/magpie serve --web=0.0.0.0:3430`, // 其余行原文
+		`Description=magpie gateway`,
+	} {
+		if !strings.Contains(out, must) {
+			t.Fatalf("打码后的 unit 里缺 %q：\n%s", must, out)
+		}
+	}
+	for _, forbidden := range []string{"super-secret-value", "another-one", "/etc/magpie/env", "/usr/bin:/bin"} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("打码后的 unit 里还留着 %q：\n%s", forbidden, out)
+		}
+	}
+}
+
+func TestDryRunMasksUnitEnvironmentValues(t *testing.T) {
+	const webKey = "magpie-web-key-SECRET-4b2c"
+	recipe := serviceRecipe(true)
+	recipe.Service.Env = map[string]string{
+		"PATH":           stack.ServicePathPlaceholder,
+		"MAGPIE_WEB_KEY": webKey,
+	}
+	h := newHarness(t, func(o *Options) { o.DryRun = true })
+	ready := true
+	h.r.sdReady = &ready
+	h.r.det.Dial = func(string, string, time.Duration) error { return nil }
+	if err := h.r.ensureService(context.Background(), recipe); err != nil {
+		t.Fatalf("dry-run 不该失败：%v\n%s", err, h.out)
+	}
+	out := h.out.String()
+	if !strings.Contains(out, "MAGPIE_WEB_KEY=***") {
+		t.Fatalf("dry-run 的 unit 预览里要能看到键名、值打码：\n%s", out)
+	}
+	if strings.Contains(out, webKey) {
+		t.Fatalf("dry-run 输出里出现了 env 的值明文：\n%s", out)
+	}
+	if !strings.Contains(out, "ExecStart=") {
+		t.Fatalf("其余行（ExecStart 等）要原样保留：\n%s", out)
+	}
+	// dry-run 不写盘
+	if _, err := os.Stat(h.path(".config/systemd/user/magpie.service")); err == nil {
+		t.Fatal("dry-run 不该写 unit")
+	}
+
+	// 真跑时写进盘里的 unit 必须是**真值**（打码只发生在预览里）。
+	real := newHarness(t, nil)
+	readyOn := true
+	real.r.sdReady = &readyOn
+	real.r.det.Dial = func(string, string, time.Duration) error { return nil }
+	if err := real.r.ensureService(context.Background(), recipe); err != nil {
+		t.Fatalf("真跑失败：%v\n%s", err, real.out)
+	}
+	body, err := os.ReadFile(real.path(".config/systemd/user/magpie.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), webKey) {
+		t.Fatalf("落盘的 unit 必须含真值（systemd 要能真的读到）：\n%s", body)
+	}
+	// 真跑的**屏幕输出**里同样不该出现它（只打印「写 unit 路径」，不打印全文）
+	if strings.Contains(real.out.String(), webKey) {
+		t.Fatalf("真跑的输出里出现了 env 明文：\n%s", real.out)
+	}
+}

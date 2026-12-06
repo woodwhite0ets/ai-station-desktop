@@ -74,6 +74,82 @@ func RenderUnit(recipe *stack.Recipe, execPath string, args []string, pathEnv st
 	return []byte(b.String())
 }
 
+// maskUnitEnvValues 把 unit 里 Environment= / EnvironmentFile= 的**值**换成 ***，
+// 键名保留（`Environment="MAGPIE_WEB_KEY=***"`）。其余行原样——ExecStart、WorkingDirectory、
+// [Unit] 段本来就是用户要看的东西。
+//
+// 只用于**打印/预览**：真写盘的 unit 是原文（那才是 systemd 要读的）。
+// 契约 §2.1.1：env 的值在 plan 的任何输出里都不出现；`apply --dry-run` 打印 unit 全文时同样适用。
+func maskUnitEnvValues(unit []byte) string {
+	lines := strings.Split(string(unit), "\n")
+	for i, line := range lines {
+		lines[i] = maskUnitEnvLine(line)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// maskUnitEnvLine 处理一行；不是 Environment= / EnvironmentFile= 的行原样返回。
+func maskUnitEnvLine(line string) string {
+	trimmed := strings.TrimSpace(line)
+	switch {
+	case strings.HasPrefix(trimmed, "EnvironmentFile="):
+		// 值是一个文件路径：路径本身也可能暴露凭据来源，统一打码。
+		return "EnvironmentFile=***"
+	case strings.HasPrefix(trimmed, "Environment="):
+		return "Environment=" + maskEnvAssignments(strings.TrimPrefix(trimmed, "Environment="))
+	}
+	return line
+}
+
+// maskEnvAssignments 处理 `A=1 "B=2" C=3` 这种一串赋值：每个 token 保留键、值换 ***。
+func maskEnvAssignments(s string) string {
+	var out []string
+	i := 0
+	for i < len(s) {
+		switch c := s[i]; {
+		case c == ' ' || c == '\t':
+			i++
+		case c == '"':
+			j := i + 1
+			for j < len(s) && s[j] != '"' {
+				j++
+			}
+			out = append(out, `"`+maskAssignment(s[i+1:j])+`"`)
+			i = j + 1
+			if i > len(s) {
+				i = len(s)
+			}
+		default:
+			j := i
+			for j < len(s) && s[j] != ' ' && s[j] != '\t' {
+				j++
+			}
+			out = append(out, maskAssignment(s[i:j]))
+			i = j
+		}
+	}
+	return strings.Join(out, " ")
+}
+
+// maskAssignment 把 `KEY=value` 的 value 换成 ***；没有 = 的整个 token 也打码。
+func maskAssignment(a string) string {
+	if k, _, ok := strings.Cut(a, "="); ok {
+		return k + "=***"
+	}
+	return "***"
+}
+
+// looksLikeSecretKey 判断一个环境变量名看起来是不是凭据（用来把它的值加进打码表）。
+func looksLikeSecretKey(name string) bool {
+	up := strings.ToUpper(name)
+	for _, marker := range []string{"KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL"} {
+		if strings.Contains(up, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // unitDescription 去掉换行（unit 文件里 Description 只能占一行）。
 func unitDescription(s string) string {
 	s = strings.ReplaceAll(s, "\n", " ")
@@ -126,6 +202,14 @@ func (r *runner) ensureService(ctx context.Context, recipe *stack.Recipe) error 
 	unit := RenderUnit(recipe, execPath, args, r.pathEn)
 	unitPath := filepath.Join(unitDir(svc.Manager, r.home), unitName)
 
+	// 名字看起来是 secret 的 env 值也登记进打码表：万一将来哪条输出把它带出来，
+	// 兜底的 redact() 会替我们兜住（契约 §2.1.1：env 的值在任何输出里都不出现）。
+	for k, v := range svc.Env {
+		if looksLikeSecretKey(k) && v != stack.ServicePathPlaceholder {
+			r.rememberSecret(v)
+		}
+	}
+
 	scope := "user"
 	ctl := []string{"systemctl", "--user"}
 	if svc.Manager == stack.ServiceSystemdSystem {
@@ -163,7 +247,8 @@ func (r *runner) ensureService(ctx context.Context, recipe *stack.Recipe) error 
 			Title:  "写 unit " + unitName + "（" + unitPath + "）",
 			Do:     func(ctx context.Context) error { return r.writeUnit(unitPath, unit) },
 			Writes: []string{unitPath},
-			Show:   string(unit),
+			// dry-run 会把 unit 全文打到终端（甚至被贴进 issue）：env 的值必须打码。
+			Show: maskUnitEnvValues(unit),
 		})
 	} else {
 		r.printf("  service: unit %s 已就位（内容一致，未改动）\n", unitName)

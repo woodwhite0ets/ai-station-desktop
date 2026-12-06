@@ -113,6 +113,9 @@ agent 配置同理：`--agents <dir>` / `AI_STATION_AGENTS=<dir>`。
   配方里写死别人的 PATH 会在另一台机器上错，不写则 exec 自己再去调 `git` / `node` 时直接失败。
   **`env` 的值在 plan 的任何输出里都不出现**（`plan` / `--json` 只给键名，值一律打码）：真机上
   magpie 的 unit 就带 `MAGPIE_WEB_KEY`，终端回滚缓冲与日志里不该有它。
+  同一条也管 `apply`：**`--dry-run` 打印 unit 全文时，`Environment=` 与 `EnvironmentFile=` 的「值」一律打码成
+  `***`、只留键名**（`Environment="MAGPIE_WEB_KEY=***"`），其余行（`ExecStart` / `WorkingDirectory` / `[Unit]` 段）保持原文；
+  **真写盘的 unit 是原文**（systemd 要读到真值）。
 - `args` 里不允许空白与 shell 元字符（`;` `|` `$` `` ` `` 引号等）：args 本来就是分开的 argv，
   出现这些字符说明写的人脑子里还是 shell 字符串，加载阶段直接拒。
 - **args 里唯一允许的占位符是 `@LAN_ADDRESS@`**（本机局域网地址）。orca 的 LAN 配对需要
@@ -367,6 +370,11 @@ M6 落地后的实际形状（CLI、状态/日志文件、unit 模板、以及�
 
 ### 7.1 四段式与失败语义
 
+**用你自己的账号跑，别用 `sudo` 跑 `apply`**：`sudo` 会把 `HOME` 变成 `/root`，于是装到 `/root/.local`、
+unit 写到 `/root/.config/systemd/user`、agent 配置写进 `/root/.claude/...`——全部装给了 root，你自己的账号什么也没有。
+默认档（orca / magpie / 知识库）与 agent 接线**都是用户级、不需要 root**；只有配方里 `requiresRoot: true` 的组件
+才会对单条命令加 `sudo -n --`（内置配方没有这种组件）。
+
 每个组件固定四段：**detect → install → service → verify**。
 
 - `detect` 在位 → 打印证据并**跳过 install**（不重复下载/解包），随后仍会走 service（补齐 unit）与 verify；
@@ -410,6 +418,7 @@ WantedBy=default.target
 `@LAN_ADDRESS@` 取**默认路由那块网卡**的私有 IPv4（不是「排序第一个私有地址」：这台机器上 10.66.66.1 是隧道地址），
 取不到时用 `127.0.0.1` 并在输出里说明「只本机能配对」。
 
+**`--dry-run` 打印这份 unit 时，`Environment=` 的值打成 `***`**（只留键名），其余行原样——见 §2.1.1。
 **已有 unit 且内容不同 → 不覆盖，报错并给出行级差异**（`--dry-run` 下只提示「真跑会拒绝」，不判失败）。
 这是**要的行为，不是缺陷**：本机 `~/.config/systemd/user/{orca-serve,magpie}.service` 是主人自己维护的，
 装配不该悄悄把它换成配方版本。想用配方那一份，自己删掉或改一致，再重跑。

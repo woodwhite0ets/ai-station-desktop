@@ -675,6 +675,45 @@ rename 到软链路径会把软链换成普通文件——用户会看到「配�
 
 - `verify.kind=command` 的 argv 是裸命令名、按进程 PATH 解析；agent 的 `detect` 却用绝对路径 —— 装在 `/usr/local/bin`
   但 PATH 里没有它时，会出现「detect 说在位、verify 说找不到」的假失败（复审「残余风险 1」）。不在这次 5 条里，未改。
-- `--dry-run` 会打印 unit 全文（含 `service.env` 的值）；内置配方只有 PATH，未实际泄漏，但与 §2.1.1「env 值不出现在任何输出里」口径不一致（复审「残余风险 5」）。
-- tar 解包的相对 `..` 软链穿越、178 MB 全量读内存、服务清单每次重写、`r.sdReady` 不分 scope、`sudo` 下 HOME 变 `/root`：
+- ~~`--dry-run` 会打印 unit 全文（含 `service.env` 的值）~~ → **已修**（第三轮，见本节末「最后一轮」）：预览里
+  `Environment=` / `EnvironmentFile=` 的值一律打码，只留键名。
+- tar 解包的相对 `..` 软链穿越、178 MB 全量读内存、服务清单每次重写、`r.sdReady` 不分 scope：
   都按复审「残余风险」留着，没有动。
+- `sudo` 下 `HOME` 变 `/root`：**已降级为文档口径**（不再算残余风险）。默认档三件（orca / magpie / 知识库）
+  与 agent 接线**全部是用户级、不需要 root**：orca 与 magpie 的配方 `requiresRoot: false` 且 manager 是 `systemd-user`，
+  知识库只是建目录；`sudo -n --` 前缀只在 `requiresRoot: true` 时才会加，而内置配方里没有这种组件。
+  也就是说这条**只会发生在用户主动用 `sudo` 跑 `apply` 的时候**。已在 `docs/STACK-CONTRACT.md` §7.1 与
+  `ai-stationd stack apply --help` 里写明「用你自己的账号跑，别用 sudo」。
+
+### 最后一轮（第三轮）：`--dry-run` 打印 unit 时 env 的值打码
+
+规格原文：「key 绝不进日志、不进进度输出、不进 `--dry-run`（打码 `***`）」。此前 `--dry-run` 会把 unit 全文打到终端，
+`Environment="MAGPIE_WEB_KEY=…"` 里的值就跟着出去了——这是**唯一**一条 key 泄漏路径（用户把 dry-run 输出贴进 issue 就没了）。
+
+**做法**：新增 `maskUnitEnvValues`（`daemon/internal/apply/service.go`）：预览 unit 时把 `Environment=` 与
+`EnvironmentFile=` 的**值**换成 `***`、键名保留，其余行（`ExecStart`、`WorkingDirectory`、`[Unit]` 段）原文照打；
+**真写盘的 unit 仍是原文**（systemd 要读真值）。另外，名字看起来像凭据（`*KEY*` / `*SECRET*` / `*TOKEN*` /
+`*PASSWORD*`）的 `service.env` 值会登记进 `runner.secrets`，将来任何一处输出带出来都会被 `redact()` 兜住。
+
+真机 dry-run（临时配方，unit 里带一个 secret env；`enable=false`，所以只预览不启动）：
+
+```
+$ HOME=/tmp/m6envsb ai-stationd stack apply --stack m6env --recipes /tmp/m6env --dry-run
+...
+[1/1] m6env —— M6 验收：unit 里带一个 secret env
+  · [m6env/service] 写 unit m6env.service（/tmp/m6envsb/.config/systemd/user/m6env.service）
+      写   : /tmp/m6envsb/.config/systemd/user/m6env.service
+      | [Service]
+      | Type=simple
+      | ExecStart=/usr/bin/sleep 300
+      | Environment="MAGPIE_WEB_KEY=***"
+      | Environment="PATH=***"
+      | Restart=on-failure
+...
+$ grep -c 'sup3r-s3cret-web-key'   # 0
+$ grep -c 'MAGPIE_WEB_KEY=\*\*\*' # 1（键名可见）
+```
+
+测试：`TestMaskUnitEnvValues`（引号/非引号/一行多赋值/`EnvironmentFile` 全覆盖，其余行不动）、
+`TestDryRunMasksUnitEnvironmentValues`（走 dry-run：输出里有 `MAGPIE_WEB_KEY=***`、grep 不到 secret、
+`ExecStart` 原样；同一份配方**真跑**时落盘的 unit 里必须是**真值**、屏幕输出里仍不出现）。

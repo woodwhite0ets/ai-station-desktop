@@ -116,7 +116,10 @@ func usage(w io.Writer) {
   --agents <dir>      追加 agent 配置目录（可重复）
   --only <id,...>     只做指定组件（自动补上 dependsOn 必需闭包）
   --dry-run           打印每一步的 argv / 将写入的文件与 unit 内容，不执行任何一条
+                      （unit 预览里 Environment= 的值打码成 ***，只留键名）
   --yes               非交互环境必须加（tty 下会先打印计划再确认）
+
+注意：用你自己的账号跑，别用 sudo（sudo 会把 HOME 变成 /root，全部装给 root 账号）。
 
 退出码：0 全成功 / 1 有失败或必需缺失 / 2 用法或配方错误
 
