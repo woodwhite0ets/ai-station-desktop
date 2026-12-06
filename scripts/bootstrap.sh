@@ -381,6 +381,19 @@ if [ "$USER_NAME" = "root" ]; then CONFIG_DIR="/root/.config/ai-station"; fi
 SYSTEMD_READY=0
 if [ "$NO_SERVICE" -eq 0 ] && command -v systemctl >/dev/null 2>&1; then SYSTEMD_READY=1; fi
 
+# 已装过时 daemon 实际用的监听地址来自配置文件（脚本不覆盖已有配置），
+# --addr 只在首次生成配置时生效 —— 两者不一致时按配置里的来，免得探错了端口。
+CFG_ADDR=""
+CONFIG_EXISTS=0
+if [ -f "$CONFIG_DIR/config.json" ]; then
+  CONFIG_EXISTS=1
+  CFG_ADDR="$(sed -n 's/.*"addr"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CONFIG_DIR/config.json" 2>/dev/null | head -1)" || true
+fi
+if [ -n "$CFG_ADDR" ] && [ "$CFG_ADDR" != "$ADDR" ]; then
+  ADDR_KEPT="$ADDR"
+  ADDR="$CFG_ADDR"
+fi
+
 step "1/5 环境检查"
 say "  用户       : $USER_NAME"
 say "  监听地址   : $ADDR$([ "$ADDR" = "127.0.0.1:7777" ] && echo '（默认：仅本机可访问）')"
@@ -388,6 +401,10 @@ say "  令牌       : $([ -n "$TOKEN" ] && echo '已提供（写入配置，权�
 say "  二进制目标 : $BIN_DST"
 say "  参考清单   : ${STACK:-未指定（自动发现本机服务）}"
 say "  systemd    : $([ "$SYSTEMD_READY" -eq 1 ] && echo '可用' || echo '不可用（跳过服务注册；daemon 需要你手动启动，见第 4 步）')"
+if [ -n "${ADDR_KEPT:-}" ]; then
+  say "  注意       : 已存在配置，实际监听地址以配置为准：$ADDR（--addr $ADDR_KEPT 只在首次生成配置时生效）"
+  say "               要改就编辑 $CONFIG_DIR/config.json 的 addr，或先删掉该文件再重跑"
+fi
 [ "$DRY_RUN" -eq 1 ] || need_root
 
 # 端口预检：daemon 要自己 bind 这个地址。端口被别的进程占着时 bind 会失败，
@@ -417,7 +434,11 @@ else
   say "    占用者     : $PORT_OCCUPANT" >&2
   say "    处理办法：" >&2
   say "      · 先停掉上面那个服务，再重跑本脚本（幂等，不会重复装）" >&2
-  say "      · 或换端口：还没装过就用 --addr 127.0.0.1:<另一个端口>；已装过就改 $CONFIG_DIR/config.json 的 addr" >&2
+  if [ "$CONFIG_EXISTS" -eq 1 ]; then
+    say "      · 或换端口：改 $CONFIG_DIR/config.json 里的 addr 后重启 daemon（已有配置时 --addr 不生效）" >&2
+  else
+    say "      · 或换端口：加 --addr 127.0.0.1:<另一个端口> 重跑" >&2
+  fi
   if [ "$DRY_RUN" -eq 1 ]; then
     say "    [dry-run] 真跑时会在这里中止（exit 1）" >&2
   else
@@ -450,9 +471,7 @@ if [ -n "$STACK" ] && [ "$STACK" != "none" ]; then
   say "  已放置参考清单：$PROFILE_DST"
 fi
 
-CONFIG_EXISTS=0
 TOKEN_GENERATED=0
-[ -f "$CONFIG_DIR/config.json" ] && CONFIG_EXISTS=1
 # 不给令牌就自己造一个：公开仓的默认路径不该要求用户手搓随机串
 if [ "$CONFIG_EXISTS" -eq 0 ] && [ -z "$TOKEN" ]; then
   TOKEN="$(gen_token)"
