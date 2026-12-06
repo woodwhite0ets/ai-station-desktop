@@ -137,7 +137,6 @@ export default function App() {
               mode={station.mode}
               probes={probes}
               onSaveLinks={(next) => void station.saveLinks(next)}
-              tools={station.tools}
               fleet={{
                 rows: fleet.rows,
                 online: fleet.online,

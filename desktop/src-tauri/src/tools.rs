@@ -6,6 +6,8 @@
 use serde::Serialize;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -113,29 +115,58 @@ fn version_of(path: &PathBuf, arg: &str) -> Option<String> {
     }
 }
 
+// 缓存：Windows 上起一次子进程要几十到几百毫秒，19 个串起来就是秒级；
+// 扫描结果放 60 秒缓存，并且并行探测。
+static CACHE: Mutex<Option<(Instant, Vec<ToolInfo>)>> = Mutex::new(None);
+const CACHE_TTL: Duration = Duration::from_secs(60);
+
+fn scan_blocking() -> Vec<ToolInfo> {
+    let mut out: Vec<Option<ToolInfo>> = vec![None; ALLOWLIST.len()];
+    std::thread::scope(|scope| {
+        for (slot, spec) in out.iter_mut().zip(ALLOWLIST.iter()) {
+            scope.spawn(move || {
+                let path = which(spec.cmd);
+                let (installed, version, note) = match &path {
+                    Some(p) => match version_of(p, spec.arg) {
+                        Some(v) => (true, Some(v), None),
+                        None => (true, None, Some("已安装，版本读取失败".to_string())),
+                    },
+                    None => (false, None, None),
+                };
+                *slot = Some(ToolInfo {
+                    id: spec.id.to_string(),
+                    name: spec.name.to_string(),
+                    category: spec.category.to_string(),
+                    installed,
+                    version,
+                    path: path.map(|p| p.display().to_string()),
+                    note,
+                    hint: if installed { None } else { Some(spec.hint.to_string()) },
+                });
+            });
+        }
+    });
+    out.into_iter().flatten().collect()
+}
+
 #[tauri::command]
-pub fn scan_tools() -> Vec<ToolInfo> {
-    ALLOWLIST
-        .iter()
-        .map(|spec| {
-            let path = which(spec.cmd);
-            let (installed, version, note) = match &path {
-                Some(p) => match version_of(p, spec.arg) {
-                    Some(v) => (true, Some(v), None),
-                    None => (true, None, Some("已安装，版本读取失败".to_string())),
-                },
-                None => (false, None, None),
-            };
-            ToolInfo {
-                id: spec.id.to_string(),
-                name: spec.name.to_string(),
-                category: spec.category.to_string(),
-                installed,
-                version,
-                path: path.map(|p| p.display().to_string()),
-                note,
-                hint: if installed { None } else { Some(spec.hint.to_string()) },
+pub async fn scan_tools(force: Option<bool>) -> Result<Vec<ToolInfo>, String> {
+    let force = force.unwrap_or(false);
+    if !force {
+        if let Ok(guard) = CACHE.lock() {
+            if let Some((at, cached)) = guard.as_ref() {
+                if at.elapsed() < CACHE_TTL {
+                    return Ok(cached.clone());
+                }
             }
-        })
-        .collect()
+        }
+    }
+    // 放到阻塞线程池：命令本身异步返回，不占住 IPC / UI
+    let rows = tauri::async_runtime::spawn_blocking(scan_blocking)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((Instant::now(), rows.clone()));
+    }
+    Ok(rows)
 }
