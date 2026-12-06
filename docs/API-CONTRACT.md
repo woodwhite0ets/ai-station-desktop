@@ -2,6 +2,10 @@
 
 > 前后端唯一真源。所有接口默认返回 `application/json; charset=utf-8`。
 > 除 `/api/health` 外，若服务端设置了环境变量 `AI_STATION_TOKEN`，请求头必须携带 `Authorization: Bearer <token>`。
+>
+> 鉴权失败一律 `401`，但**文案必须分两句**（合并成一句就分不清「没带」还是「带错了」，排查时绕）：
+> - 请求头里没有 `Bearer`（压根没带）：``{"error":"这个接口需要 Bearer Token（请求头 `Authorization: Bearer <token>`）"}``
+> - 带了 `Bearer` 但与配置的 token 不匹配：``{"error":"Bearer Token 无效"}``
 
 ---
 
