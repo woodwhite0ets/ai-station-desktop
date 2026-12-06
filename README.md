@@ -28,6 +28,14 @@ curl -s 127.0.0.1:7777/api/health      # {"ok":true,...}
 **2. Windows 客户端** —— 打开 [Releases](../../releases) 页面，下载最新的
 `AI.Station_<version>_x64-setup.exe`（NSIS 安装包，< 10 MB）装上。
 
+Windows 安装包目前**没有代码签名**。首次运行时 Windows SmartScreen 会提示「已保护你的电脑」，点「更多信息」→「仍要运行」即可。介意的话可以用 Release 页的 `SHA256SUMS.txt` 校验下载是否完整（下载到同一目录后跑，全部通过才算完整）：
+
+```bash
+sha256sum -c SHA256SUMS.txt
+```
+
+为什么没签名：代码签名证书需要企业身份验证与年费，项目目前以 MIT 开源形式发布，接受这个取舍。
+
 首次启动走三步向导：工作站地址填 `http://10.0.0.10:7777`（换成你 Linux 的内网 IP）+ 第 1 步那串令牌 → 从服务清单勾选生成入口（默认不勾，追加不覆盖）→ 完成。跳过也行，界面先以离线样例预览。
 
 ## 能力一览
@@ -117,7 +125,8 @@ git tag vX.Y.Z && git push origin vX.Y.Z    # 触发 .github/workflows/release.y
 ```
 
 产出（挂在 GitHub Release 上）：`ai-stationd-linux-{amd64,arm64}`（静态二进制，版本号由 tag 注入）
-+ `AI.Station_<version>_x64-setup.exe`（Windows 原生编译的 NSIS 安装包）。
++ `AI.Station_<version>_x64-setup.exe`（Windows 原生编译的 NSIS 安装包）
++ `SHA256SUMS.txt`（上面全部资产的校验和，`sha256sum -c SHA256SUMS.txt` 可直接验）。
 也可以 Actions → release → Run workflow 手动演练流水线。本地等价命令：`just release-daemon`（双架构二进制）+ `just check`（发版前守门）。
 
 ## 文档索引

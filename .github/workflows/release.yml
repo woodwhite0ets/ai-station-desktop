@@ -5,6 +5,7 @@ name: release
 # 产出：
 #   - ai-stationd-linux-{amd64,arm64}（CGO_ENABLED=0 静态二进制，约 7 MB）
 #   - AI Station_<version>_x64-setup.exe（NSIS 安装包，Windows 原生编译）
+#   - SHA256SUMS.txt（上面全部可下载资产的校验和，`sha256sum -c` 可直接验）
 # 也支持手动触发（Actions → release → Run workflow），用于演练流水线。
 
 on:
@@ -108,6 +109,21 @@ jobs:
           merge-multiple: true
       - name: 列出产物
         run: ls -lhR artifacts | head -40
+      - name: 生成 SHA256SUMS.txt（这次 release 的全部可下载资产）
+        working-directory: artifacts
+        run: |
+          # 只用 runner 自带的 sha256sum，不引第三方 action。
+          # 文件名只取 basename：下载到同一目录后 `sha256sum -c SHA256SUMS.txt` 直接通过。
+          set -euo pipefail
+          : > SHA256SUMS.txt
+          while IFS= read -r -d '' f; do
+            printf '%s  %s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$(basename "$f")" >> SHA256SUMS.txt
+          done < <(find . -type f \
+                   \( -name 'ai-stationd-linux-*' -o -name '*.exe' -o -name '*.msi' \) \
+                   -print0 | sort -z)
+          # 空清单说明资产没下全，别发一个没意义的校验和文件
+          test -s SHA256SUMS.txt
+          cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v3
         with:
           # 手动触发没有 tag 时用它兜底，避免建出一个无版本号的 release
@@ -116,7 +132,10 @@ jobs:
           draft: false
           prerelease: false
           generate_release_notes: true
+          # 发布后需手工在 Release 说明里补一句「Windows 安装包未签名」的说明（见 README「最快上手」第 2 步），
+          # 因为 .github/release.yml 只能给自动生成的 notes 分类，放不了自由文本段落。
           files: |
             artifacts/ai-stationd-linux-*
             artifacts/**/*.exe
             artifacts/**/*.msi
+            artifacts/SHA256SUMS.txt
