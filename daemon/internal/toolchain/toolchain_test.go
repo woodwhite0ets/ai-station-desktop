@@ -112,3 +112,21 @@ func TestFirstLine(t *testing.T) {
 		t.Fatalf("超长未截断: %d", len(got))
 	}
 }
+
+// Cached 只读缓存：绝不触发扫描（doctor 靠它保证不产生子进程）。
+func TestCachedNeverScans(t *testing.T) {
+	lookCalls, execCalls := 0, 0
+	s := &Scanner{
+		LookPath: func(string) (string, error) { lookCalls++; return "", errors.New("not found") },
+		Exec: func(context.Context, string, ...string) ([]byte, error) {
+			execCalls++
+			return []byte("x"), nil
+		},
+	}
+	if _, ok := s.Cached(); ok {
+		t.Fatalf("没扫过时 Cached 应返回 ok=false")
+	}
+	if lookCalls != 0 || execCalls != 0 {
+		t.Fatalf("Cached 触发了探测：lookPath=%d exec=%d", lookCalls, execCalls)
+	}
+}

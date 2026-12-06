@@ -127,6 +127,17 @@ func firstLine(b []byte) string {
 	return strings.TrimSpace(s)
 }
 
+// Cached 只返回最近一次扫描结果，**不触发扫描**（doctor 用：它不能产生子进程）。
+// 从未扫描过时 ok=false；调用方应把这种情况展示成「稍后重试」而不是自己跑一遍。
+func (s *Scanner) Cached() (Response, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cached.Items == nil {
+		return Response{}, false
+	}
+	return s.cached, true
+}
+
 // Scan 返回白名单里每个工具的状态。
 func (s *Scanner) Scan(ctx context.Context) Response {
 	ttl := s.CacheTTL

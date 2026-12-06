@@ -201,8 +201,7 @@ func newServer(cfg settings.Config) *server {
 		links:    &links.Store{Path: cfg.LinksPath},
 		man:      &manifest.Store{Path: manifestPath},
 		tools:    tools,
-		// 体检复用同一个工具扫描器：它的 60 秒缓存也同时供 /api/tools 使用。
-		doctor: &doctor.Checker{Cfg: cfg, Probes: doctor.Probes{ScanTools: tools.Scan}},
+		doctor:   newDoctorChecker(cfg, tools),
 	}
 }
 
@@ -389,13 +388,16 @@ func (s *server) handleTools(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.tools.Scan(r.Context()))
 }
 
-// handleDoctor 返回只读体检结果：只读文件 / /proc / PATH，不执行任何命令（契约 §10）。
+// newDoctorChecker 装配体检器：只把工具扫描的**缓存读口**交给它，
+// doctor 因此不会产生子进程（契约 §10）。
+func newDoctorChecker(cfg settings.Config, tools *toolchain.Scanner) *doctor.Checker {
+	return &doctor.Checker{Cfg: cfg, Probes: doctor.Probes{CachedTools: tools.Cached}}
+}
+
+// handleDoctor 返回只读体检结果：只读文件 / /proc / PATH 与工具扫描缓存，
+// 不执行任何命令，也不触发扫描（契约 §10）。
 func (s *server) handleDoctor(w http.ResponseWriter, r *http.Request) {
-	if s.doctor == nil { // 装配漏了也不能把进程打挂：仍然给一份真实体检
-		writeJSON(w, http.StatusOK, (&doctor.Checker{Cfg: s.cfg}).Get(r.Context()))
-		return
-	}
-	writeJSON(w, http.StatusOK, s.doctor.Get(r.Context()))
+	writeJSON(w, http.StatusOK, s.doctor.Get())
 }
 
 func (s *server) handleWireguard(w http.ResponseWriter, r *http.Request) {

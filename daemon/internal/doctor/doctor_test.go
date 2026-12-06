@@ -1,7 +1,6 @@
 package doctor
 
 import (
-	"context"
 	"os"
 	"os/exec"
 	"strings"
@@ -34,24 +33,26 @@ const (
 
 // fixture 是一台「配好了的 Ubuntu 工作站」：所有探针都能注入。
 type fixture struct {
-	goos     string
-	goarch   string
-	read     map[string][]byte
-	stat     map[string]os.FileInfo
-	paths    map[string]string
-	uid      int
-	user     string // 真实账户名（os/user 按 uid 查到的）
-	envUser  string // 环境变量 $USER，可能不可信
-	tools    toolchain.Response
-	cfg      settings.Config
-	readCall int // ReadFile 调用计数（缓存测试用）
+	goos    string
+	goarch  string
+	read    map[string][]byte
+	stat    map[string]os.FileInfo
+	paths   map[string]string
+	uid     int
+	user    string // 真实账户名（os/user 按 uid 查到的）
+	envUser string // 环境变量 $USER，可能不可信
+	tools   toolchain.Response
+	// toolsCached=false 模拟 /api/tools 还没扫过（doctor 必须 skip，不能自己跑）
+	toolsCached bool
+	cfg         settings.Config
+	readCall    int // ReadFile 调用计数（缓存测试用）
 }
 
 func baseFixture() *fixture {
 	cfg := settings.Defaults()
 	cfg.ServicesPath = servicesPath
 	cfg.SelftestBin = selftestBin
-	cfg.Token = ""
+	cfg.Token = "demo-token" // 基线是「配好了」的机器：回环 + 有 token
 	if err := cfg.Validate(); err != nil {
 		panic(err)
 	}
@@ -88,11 +89,12 @@ func baseFixture() *fixture {
 			"node":      "/usr/bin/node",
 			"git":       "/usr/bin/git",
 		},
-		uid:     1000,
-		user:    "ubuntu",
-		envUser: "ubuntu",
-		tools:   toolchain.Response{Available: true, Items: agents},
-		cfg:     cfg,
+		uid:         1000,
+		user:        "ubuntu",
+		envUser:     "ubuntu",
+		tools:       toolchain.Response{Available: true, Items: agents},
+		toolsCached: true,
+		cfg:         cfg,
 	}
 }
 
@@ -122,8 +124,8 @@ func (f *fixture) checker() *Checker {
 		Geteuid:  func() int { return f.uid },
 		Getenv:   func(string) string { return f.envUser },
 		Username: func() (string, error) { return f.user, nil },
-		ScanTools: func(context.Context) toolchain.Response {
-			return f.tools
+		CachedTools: func() (toolchain.Response, bool) {
+			return f.tools, f.toolsCached
 		},
 		Now: func() time.Time { return fixedNow },
 	}}
@@ -148,18 +150,29 @@ func TestChecksTable(t *testing.T) {
 		want       Status
 		wantDetail string
 		wantFixCmd string
+		// wantFixSummary 非空时断言 fix.summary 含该片段（sudo 量级提示用）
+		wantFixSummary string
+		// wantNoFixCmd 断言 fix.command 缺省（散文 hint / 无命令可给）
+		wantNoFixCmd bool
 	}{
 		// platform
 		{name: "linux 达标", id: "os", want: StatusOK, wantDetail: "Ubuntu 24.04.1 LTS"},
-		{name: "非 linux 降级为 warn", mutate: func(f *fixture) { f.goos = "darwin"; f.goarch = "arm64" },
-			id: "os", want: StatusWarn, wantDetail: "本机模式"},
+		{name: "非 linux 不适用 skip", mutate: func(f *fixture) { f.goos = "darwin"; f.goarch = "arm64" },
+			id: "os", want: StatusSkip, wantDetail: "本机模式"},
 		{name: "systemd 齐全", id: "systemd", want: StatusOK},
-		{name: "没有 systemd 目录与 systemctl", mutate: func(f *fixture) {
+		{name: "没有 systemd 目录与 systemctl → skip", mutate: func(f *fixture) {
 			delete(f.stat, "/run/systemd/system")
 			delete(f.paths, "systemctl")
-		}, id: "systemd", want: StatusWarn, wantDetail: "不可判定", wantFixCmd: "sudo apt-get install -y systemd"},
+		}, id: "systemd", want: StatusSkip, wantDetail: "不可判定",
+			wantFixCmd: "sudo apt-get install -y systemd", wantFixSummary: "管理员权限"},
 		{name: "有目录没 systemctl 也不崩", mutate: func(f *fixture) { delete(f.paths, "systemctl") },
-			id: "systemd", want: StatusWarn, wantDetail: "PATH 里没有 systemctl"},
+			id: "systemd", want: StatusSkip, wantDetail: "PATH 里没有 systemctl"},
+		{name: "容器里没有 systemd 不教装 systemd", mutate: func(f *fixture) {
+			f.stat["/.dockerenv"] = fakeInfo{name: ".dockerenv"}
+			delete(f.stat, "/run/systemd/system")
+			delete(f.paths, "systemctl")
+		}, id: "systemd", want: StatusSkip, wantDetail: "不可判定",
+			wantFixSummary: "宿主机", wantNoFixCmd: true},
 		{name: "不在容器里", id: "container", want: StatusOK},
 		{name: "在容器里 warn", mutate: func(f *fixture) { f.stat["/.dockerenv"] = fakeInfo{name: ".dockerenv"} },
 			id: "container", want: StatusWarn, wantDetail: "docker"},
@@ -203,15 +216,35 @@ func TestChecksTable(t *testing.T) {
 		{name: "工具扫描不可用 skip", mutate: func(f *fixture) {
 			f.tools = toolchain.Response{Available: false, Reason: "工具扫描未启用"}
 		}, id: "agent-cli", want: StatusSkip, wantDetail: "工具扫描不可用"},
+		{name: "没有扫描缓存时 skip（不自己跑）", mutate: func(f *fixture) { f.toolsCached = false },
+			id: "agent-cli", want: StatusSkip, wantDetail: "还没有工具扫描结果"},
+		{name: "散文 hint 不进 fix.command", mutate: func(f *fixture) {
+			for i := range f.tools.Items {
+				f.tools.Items[i].Installed = false
+			}
+			f.tools.Items[0].Hint = "见 Cursor 官方文档"
+		}, id: "agent-cli", want: StatusWarn, wantNoFixCmd: true},
 
 		// config
-		{name: "回环无 token 也算达标", id: "token", want: StatusOK, wantDetail: "回环"},
-		{name: "0.0.0.0 无 token fail", mutate: func(f *fixture) { f.cfg.Addr = "0.0.0.0:7777" },
-			id: "token", want: StatusFail, wantDetail: "403", wantFixCmd: "head -c16 /dev/urandom | base64"},
+		{name: "回环 + 有 token 达标", id: "token", want: StatusOK, wantDetail: "Bearer"},
+		{name: "回环 + 无 token 只是 warn（反代后 token 是唯一一道门）", mutate: func(f *fixture) { f.cfg.Token = "" },
+			id: "token", want: StatusWarn, wantDetail: "反向代理", wantFixCmd: "head -c16 /dev/urandom | base64"},
+		{name: "空 host :7777 等同于所有网卡 + 无 token → fail", mutate: func(f *fixture) {
+			f.cfg.Addr = ":7777"
+			f.cfg.Token = ""
+		}, id: "token", want: StatusFail, wantDetail: ":7777", wantFixCmd: "head -c16 /dev/urandom | base64"},
+		{name: "[::1] 算回环", mutate: func(f *fixture) {
+			f.cfg.Addr = "[::1]:7777"
+			f.cfg.Token = ""
+		}, id: "token", want: StatusWarn, wantDetail: "[::1]:7777"},
+		{name: "0.0.0.0 + 无 token fail（直连 403，反代放行）", mutate: func(f *fixture) {
+			f.cfg.Addr = "0.0.0.0:7777"
+			f.cfg.Token = ""
+		}, id: "token", want: StatusFail, wantDetail: "403", wantFixCmd: "head -c16 /dev/urandom | base64"},
 		{name: "0.0.0.0 有 token 达标", mutate: func(f *fixture) {
 			f.cfg.Addr = "0.0.0.0:7777"
 			f.cfg.Token = "s3cret"
-		}, id: "token", want: StatusOK},
+		}, id: "token", want: StatusOK, wantDetail: "别只靠来源 IP"},
 		{name: "默认回环监听", id: "listen-addr", want: StatusOK, wantDetail: "127.0.0.1:7777"},
 		{name: "监听所有网卡 warn", mutate: func(f *fixture) { f.cfg.Addr = "0.0.0.0:7777" },
 			id: "listen-addr", want: StatusWarn, wantDetail: "所有网卡"},
@@ -242,7 +275,7 @@ func TestChecksTable(t *testing.T) {
 			if tc.mutate != nil {
 				tc.mutate(f)
 			}
-			res := f.checker().Run(context.Background())
+			res := f.checker().Run()
 			got := findCheck(t, res, tc.id)
 			if got.Status != tc.want {
 				t.Fatalf("%s status=%q，期望 %q（detail=%s）", tc.id, got.Status, tc.want, got.Detail)
@@ -259,12 +292,25 @@ func TestChecksTable(t *testing.T) {
 			if tc.wantFixCmd != "" && fixCommand(got.Fix) != tc.wantFixCmd {
 				t.Fatalf("%s fix.command=%q，期望 %q", tc.id, fixCommand(got.Fix), tc.wantFixCmd)
 			}
+			if tc.wantNoFixCmd && fixCommand(got.Fix) != "" {
+				t.Fatalf("%s 不该给 fix.command，实际 %q", tc.id, fixCommand(got.Fix))
+			}
+			if tc.wantFixSummary != "" && (got.Fix == nil || !strings.Contains(got.Fix.Summary, tc.wantFixSummary)) {
+				t.Fatalf("%s fix.summary 应含 %q，实际 %q", tc.id, tc.wantFixSummary, fixSummary(got.Fix))
+			}
 			// fail 项必须告诉用户怎么补（至少一句 summary）
 			if got.Status == StatusFail && (got.Fix == nil || got.Fix.Summary == "") {
 				t.Fatalf("%s 是 fail，必须给 fix.summary", tc.id)
 			}
 		})
 	}
+}
+
+func fixSummary(f *Fix) string {
+	if f == nil {
+		return ""
+	}
+	return f.Summary
 }
 
 func fixCommand(f *Fix) string {
@@ -281,7 +327,7 @@ func TestChecksAreComplete(t *testing.T) {
 		"curl", "docker", "node", "git", "agent-cli",
 		"token", "listen-addr", "services", "selftest",
 	}
-	res := baseFixture().checker().Run(context.Background())
+	res := baseFixture().checker().Run()
 	if len(res.Checks) != len(want) {
 		t.Fatalf("检查项数=%d，期望 %d", len(res.Checks), len(want))
 	}
@@ -308,7 +354,7 @@ func TestChecksAreComplete(t *testing.T) {
 func TestSummaryAndReady(t *testing.T) {
 	// 全部达标：ready 为 true
 	f := baseFixture()
-	res := f.checker().Run(context.Background())
+	res := f.checker().Run()
 	if res.Summary.OK != 14 || res.Summary.Warn != 0 || res.Summary.Fail != 0 || res.Summary.Skip != 0 {
 		t.Fatalf("全达标时 summary=%+v，期望 14 ok", res.Summary)
 	}
@@ -319,19 +365,28 @@ func TestSummaryAndReady(t *testing.T) {
 		t.Fatalf("generatedAt=%q", res.GeneratedAt)
 	}
 
-	// 只有 warn（docker 没装是 skip，node 没装是 warn）：ready 仍为 false
+	// 只有 warn（node 没装）：ready 仍为 false
 	f = baseFixture()
 	delete(f.paths, "node")
-	res = f.checker().Run(context.Background())
+	res = f.checker().Run()
 	if res.Summary.Warn != 1 || res.Summary.Fail != 0 || res.Summary.Ready {
 		t.Fatalf("只有 warn 时 summary=%+v，期望 ready=false", res.Summary)
+	}
+
+	// 回环 + 无 token 是 warn（不是 ok）：ready 必须为 false
+	f = baseFixture()
+	f.cfg.Token = ""
+	res = f.checker().Run()
+	if res.Summary.Warn != 1 || res.Summary.Fail != 0 || res.Summary.Ready {
+		t.Fatalf("回环无 token 时 summary=%+v，期望 1 warn、ready=false", res.Summary)
 	}
 
 	// 有 fail：ready 为 false，且计数加起来是 14
 	f = baseFixture()
 	f.cfg.Addr = "0.0.0.0:7777"
+	f.cfg.Token = ""
 	delete(f.paths, "node")
-	res = f.checker().Run(context.Background())
+	res = f.checker().Run()
 	if res.Summary.Fail != 1 || res.Summary.Warn != 2 || res.Summary.Ready {
 		t.Fatalf("fail=1 时 summary=%+v", res.Summary)
 	}
@@ -344,8 +399,8 @@ func TestSummaryAndReady(t *testing.T) {
 func TestCacheTenSeconds(t *testing.T) {
 	f := baseFixture()
 	c := f.checker()
-	first := c.Get(context.Background())
-	second := c.Get(context.Background())
+	first := c.Get()
+	second := c.Get()
 	if c.ProbeCount() != 1 {
 		t.Fatalf("缓存期内探测了 %d 次，期望 1 次", c.ProbeCount())
 	}
@@ -356,12 +411,22 @@ func TestCacheTenSeconds(t *testing.T) {
 	c.mu.Lock()
 	c.cacheAt = time.Now().Add(-11 * time.Second)
 	c.mu.Unlock()
-	third := c.Get(context.Background())
+	third := c.Get()
 	if c.ProbeCount() != 2 {
 		t.Fatalf("缓存过期后探测次数=%d，期望 2", c.ProbeCount())
 	}
 	if len(third.Checks) != 14 {
 		t.Fatalf("重新探测后检查项=%d", len(third.Checks))
+	}
+
+	// Run 强制探测并刷新缓存：紧接着的 Get 不应再探
+	_ = c.Run()
+	if c.ProbeCount() != 3 {
+		t.Fatalf("Run 后探测次数=%d，期望 3", c.ProbeCount())
+	}
+	_ = c.Get()
+	if c.ProbeCount() != 3 {
+		t.Fatalf("Run 刷新缓存后 Get 又探了一次：%d", c.ProbeCount())
 	}
 }
 
@@ -369,7 +434,7 @@ func TestPlatformFields(t *testing.T) {
 	f := baseFixture()
 	f.stat["/.dockerenv"] = fakeInfo{name: ".dockerenv"}
 	f.read["/proc/version"] = []byte("Linux version 6.6.1-microsoft-standard-WSL2\n")
-	res := f.checker().Run(context.Background())
+	res := f.checker().Run()
 	p := res.Platform
 	if p.OS != "linux" || p.Arch != "amd64" || p.Kernel != "6.8.0-45-generic" {
 		t.Fatalf("platform=%+v", p)
@@ -390,14 +455,14 @@ func TestNonLinuxDoesNotCrash(t *testing.T) {
 	f.stat = map[string]os.FileInfo{}
 	f.paths = map[string]string{}
 	f.tools = toolchain.Response{Available: true, Items: []toolchain.Tool{{ID: "claude", Category: toolchain.CatAgent}}}
-	res := f.checker().Run(context.Background())
+	res := f.checker().Run()
 	if len(res.Checks) != 14 {
 		t.Fatalf("检查项=%d", len(res.Checks))
 	}
-	if got := findCheck(t, res, "os"); got.Status != StatusWarn {
+	if got := findCheck(t, res, "os"); got.Status != StatusSkip {
 		t.Fatalf("os=%q", got.Status)
 	}
-	if got := findCheck(t, res, "systemd"); got.Status != StatusWarn {
+	if got := findCheck(t, res, "systemd"); got.Status != StatusSkip {
 		t.Fatalf("systemd=%q", got.Status)
 	}
 	if got := findCheck(t, res, "wsl"); got.Status != StatusOK {
@@ -429,7 +494,7 @@ func TestFixCommandsFollowDistro(t *testing.T) {
 				f.read["/etc/os-release"] = []byte(tc.osRel)
 			}
 			delete(f.paths, "curl")
-			res := f.checker().Run(context.Background())
+			res := f.checker().Run()
 			got := findCheck(t, res, "curl")
 			if got.Status != StatusFail {
 				t.Fatalf("status=%q", got.Status)
@@ -439,6 +504,12 @@ func TestFixCommandsFollowDistro(t *testing.T) {
 			}
 			if got.Fix.Command != tc.wantCmd {
 				t.Fatalf("command=%q，期望 %q", got.Fix.Command, tc.wantCmd)
+			}
+			if tc.wantCmd != "" && !strings.Contains(got.Fix.Summary, "管理员权限") {
+				t.Fatalf("带 sudo 的命令必须在 summary 里点明量级：%q", got.Fix.Summary)
+			}
+			if tc.wantCmd == "" && strings.Contains(got.Fix.Summary, "管理员权限") {
+				t.Fatalf("没有命令时不该提管理员权限：%q", got.Fix.Summary)
 			}
 		})
 	}

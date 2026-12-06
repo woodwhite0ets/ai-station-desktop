@@ -4,12 +4,12 @@
 //   - selftest 断言「现在是否正常」，结论是 OK / FAIL；
 //   - doctor 逐项说明「装了没 / 配了没 / 会不会出问题」，并给出怎么补。
 //
-// 安全边界：只读文件、/proc、系统状态与 PATH，**不执行任何命令**。
-// Fix.Command 只是给用户复制的文本，daemon 从不运行它。
+// 安全边界：**本包不产生任何子进程**——只读文件、/proc、系统状态与 PATH。
+// Fix.Command 只是给用户复制的文本，daemon 从不运行它；agent-cli 这一条也不触发
+// 工具扫描，只读 /api/tools 白名单扫描（internal/toolchain）的缓存。
 package doctor
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -104,9 +104,10 @@ type Probes struct {
 	Geteuid  func() int
 	Getenv   func(string) string
 	Username func() (string, error)
-	// ScanTools 复用 /api/tools 的扫描结果（同一个 Scanner 有 60 秒缓存）。
-	ScanTools func(ctx context.Context) toolchain.Response
-	Now       func() time.Time
+	// CachedTools 只读 /api/tools 的扫描缓存（同一个 Scanner 有 60 秒缓存）。
+	// 它绝不触发扫描：体检不产生子进程，没有缓存就 skip。
+	CachedTools func() (toolchain.Response, bool)
+	Now         func() time.Time
 }
 
 func (p Probes) withDefaults() Probes {
@@ -178,7 +179,7 @@ func (c *Checker) Cached() (Result, bool) {
 }
 
 // Get 返回体检结果；缓存期内直接复用，不重新探测。
-func (c *Checker) Get(ctx context.Context) Result {
+func (c *Checker) Get() Result {
 	ttl := c.CacheTTL
 	if ttl <= 0 {
 		ttl = DefaultCacheTTL
@@ -189,22 +190,24 @@ func (c *Checker) Get(ctx context.Context) Result {
 	if c.cached != nil && time.Since(c.cacheAt) < ttl {
 		return *c.cached
 	}
-	res := c.run(ctx)
+	res := c.run()
 	c.cached, c.cacheAt = &res, time.Now()
 	c.probed++
 	return res
 }
 
-// Run 强制探一遍（不走缓存），供测试与将来的「立即复查」用。
-func (c *Checker) Run(ctx context.Context) Result {
+// Run 强制探一遍（不看 TTL）并刷新缓存，供测试与将来的「立即复查」用。
+// 与 Get 唯一的区别是不复用旧结果，返回路径同样写缓存。
+func (c *Checker) Run() Result {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	res := c.run(ctx)
+	res := c.run()
+	c.cached, c.cacheAt = &res, time.Now()
 	c.probed++
 	return res
 }
 
-func (c *Checker) run(ctx context.Context) Result {
+func (c *Checker) run() Result {
 	p := c.Probes.withDefaults()
 	env := p.inspect(c.Cfg)
 
@@ -223,7 +226,7 @@ func (c *Checker) run(ctx context.Context) Result {
 		env.checkDocker(p),
 		env.checkNode(p),
 		env.checkGit(p),
-		env.checkAgentCLI(ctx, p),
+		env.checkAgentCLI(p),
 	)
 	// config 组
 	checks = append(checks,
@@ -421,6 +424,7 @@ func classifyHost(host string) (loopback, allIfaces bool) {
 }
 
 // pkgInstall 按本机发行版给出装包命令；探测不到发行版时只给 summary，不瞎猜。
+// 带 sudo 的命令一律在 summary 里点明量级（契约 §10）。
 func (e environment) pkgInstall(pkg, summary string) *Fix {
 	f := &Fix{Summary: summary}
 	id := e.distroID
@@ -432,6 +436,9 @@ func (e environment) pkgInstall(pkg, summary string) *Fix {
 	case strings.Contains(id, "fedora"), strings.Contains(id, "rhel"), strings.Contains(id, "centos"):
 		f.Command = "sudo dnf install -y " + pkg
 	}
+	if f.Command != "" {
+		f.Summary = summary + "（需要管理员权限，会修改系统）"
+	}
 	return f
 }
 
@@ -440,8 +447,9 @@ func (e environment) pkgInstall(pkg, summary string) *Fix {
 func (e environment) checkOS() Check {
 	c := Check{ID: "os", Group: GroupPlatform, Title: "操作系统与发行版"}
 	if e.goos != "linux" {
-		c.Status = StatusWarn
-		c.Detail = fmt.Sprintf("%s/%s：守护进程只面向 Linux，本机可用桌面端的本机模式", e.goos, e.goarch)
+		// 前提（Linux 工作站）不存在：这条不适用，不是「能用但不建议」。
+		c.Status = StatusSkip
+		c.Detail = fmt.Sprintf("本机是 %s/%s：守护进程只面向 Linux，桌面端的本机模式不需要它", e.goos, e.goarch)
 		return c
 	}
 	c.Status = StatusOK
@@ -464,19 +472,24 @@ func (e environment) checkSystemd() Check {
 		c.Detail = "systemd 可用：/run/systemd/system 存在，systemctl 在 " + e.systemctl
 		return c
 	}
-	c.Status = StatusWarn
+	// 前提（以 systemd 启动）不存在：这条不适用，服务状态改由端口探针判定。
+	c.Status = StatusSkip
 	switch {
 	case !e.systemdDir && e.systemctl == "":
-		c.Detail = "/run/systemd/system 不存在，PATH 里也没有 systemctl：这台机器没以 systemd 启动，服务状态不可判定（容器与 Alpine 常见）"
+		c.Detail = "/run/systemd/system 不存在，PATH 里也没有 systemctl：这台机器没以 systemd 启动，服务状态不可判定（容器与 Alpine 常见），清单里的 systemd 条目会显示不可用"
 	case e.systemdDir && e.systemctl == "":
 		c.Detail = "/run/systemd/system 存在，但 PATH 里没有 systemctl：服务状态不可判定（daemon 的 PATH 太窄时常见，检查 unit 里的 Environment=PATH=）"
 	default:
 		c.Detail = "systemctl 在 " + e.systemctl + "，但 /run/systemd/system 不存在：这台机器没以 systemd 启动（容器里常见）"
 	}
-	c.Fix = e.pkgInstall("systemd", "容器或非 systemd 环境里服务状态一律不可判定；要拿到完整能力，装 systemd 或以宿主机的身份跑 daemon")
-	if e.systemctl != "" {
-		// 装包帮不上忙（systemctl 已经在），别给误导性的 apt-get。
-		c.Fix = &Fix{Summary: "这台机器不是以 systemd 启动的：装 systemd 也没用，服务状态请改用端口探针判定"}
+	switch {
+	case e.container:
+		// 容器里没有 init 是常态，教人装 systemd 是错建议。
+		c.Fix = &Fix{Summary: "容器里没有 systemd 是常态，不要在里面装 systemd：把 daemon 跑在宿主机上，或接受服务状态改用端口探针判定"}
+	case e.systemctl != "":
+		c.Fix = &Fix{Summary: "这台机器装了 systemctl 但没以 systemd 启动（WSL/容器常见）：装包帮不上忙，服务状态请改用端口探针"}
+	default:
+		c.Fix = e.pkgInstall("systemd", "装 systemd 由它托管 daemon；不装则服务状态一律不可判定，只能用端口探针")
 	}
 	return c
 }
@@ -516,7 +529,7 @@ func (e environment) checkRuntimeUser() Check {
 	c.Status = StatusWarn
 	c.Detail = "以 root 运行：自检脚本依赖用户环境（HOME/PATH、systemctl --user），用 root 会大面积误报；按 packaging/ai-stationd.service 用工作站用户启动，只在需要时加两个 ambient caps"
 	c.Fix = &Fix{
-		Summary: "把 unit 的 User=/Group=/Environment=HOME 改成工作站用户后重启 daemon",
+		Summary: "把 unit 的 User=/Group=/Environment=HOME 改成工作站用户后重启 daemon（需要管理员权限，会改 systemd unit）",
 		Command: "sudo systemctl edit --full ai-stationd",
 	}
 	return c
@@ -588,14 +601,20 @@ func (e environment) checkSimpleDep(p Probes, id, bin, pkg, title, missing strin
 	return c
 }
 
-func (e environment) checkAgentCLI(ctx context.Context, p Probes) Check {
+func (e environment) checkAgentCLI(p Probes) Check {
 	c := Check{ID: "agent-cli", Group: GroupDeps, Title: "至少装了一个 AI agent CLI"}
-	if p.ScanTools == nil {
+	if p.CachedTools == nil {
 		c.Status = StatusSkip
-		c.Detail = "工具扫描未启用，无法判定装了哪些 AI agent"
+		c.Detail = "工具扫描缓存不可用，无法判定装了哪些 AI agent"
 		return c
 	}
-	resp := p.ScanTools(ctx)
+	resp, ok := p.CachedTools()
+	if !ok {
+		// 绝不为了这一条去跑 17 个 --version：只读 /api/tools 已经算好的缓存。
+		c.Status = StatusSkip
+		c.Detail = "还没有工具扫描结果，稍后重试：体检只读 /api/tools 的扫描缓存，不会为了这条结论去跑子进程"
+		return c
+	}
 	if !resp.Available {
 		c.Status = StatusSkip
 		c.Detail = "工具扫描不可用：" + resp.Reason
@@ -626,9 +645,10 @@ func (e environment) checkAgentCLI(ctx context.Context, p Probes) Check {
 	case len(installed) == 0:
 		c.Status = StatusWarn
 		c.Detail = fmt.Sprintf("一个 AI agent 都没装：白名单里 %d 个常见 agent 一个都没找到，这台工作站暂时没有可指挥的 agent", total)
-		c.Fix = &Fix{Summary: "先装最常用的一条（node 可用时用 npm），装完这条再按需加别的"}
-		if firstMissing != nil && strings.TrimSpace(firstMissing.Hint) != "" {
-			c.Fix.Command = firstMissing.Hint
+		c.Fix = &Fix{Summary: "先装最常用的一条（大多靠 npm，node 装不上时按官方文档来），装完再按需加别的"}
+		// toolchain 的 hint 里混着「见 X 官方文档」这类散文：只有真像命令才放进 command。
+		if firstMissing != nil && looksLikeCommand(firstMissing.Hint) {
+			c.Fix.Command = strings.TrimSpace(firstMissing.Hint)
 		}
 	case missing == 0:
 		c.Status = StatusOK
@@ -642,24 +662,58 @@ func (e environment) checkAgentCLI(ctx context.Context, p Probes) Check {
 
 // ---------- config 组 ----------
 
+// checkToken 只看「监听地址是否回环」+「有没有 token」，不猜代理：
+// daemon 只能按来源 IP 判断，前置反代之后所有来源都是回环，token 才是第二道门。
 func (e environment) checkToken(cfg settings.Config) Check {
 	c := Check{ID: "token", Group: GroupConfig, Title: "访问令牌（跨机访问必需）"}
+	hasToken := strings.TrimSpace(cfg.Token) != ""
 	switch {
-	case strings.TrimSpace(cfg.Token) != "":
+	case hasToken && e.loopback:
 		c.Status = StatusOK
-		c.Detail = "已设置 token：跨机请求需要 Authorization: Bearer"
+		c.Detail = "已设置 token：除 /api/health 外都要 Authorization: Bearer；监听回环，对外请走本机反向代理"
+	case hasToken:
+		c.Status = StatusOK
+		c.Detail = "已设置 token：跨机请求需要 Authorization: Bearer；注意前置反代时来源 IP 也是回环，鉴权别只靠来源 IP 判断"
 	case e.loopback:
-		c.Status = StatusOK
-		c.Detail = fmt.Sprintf("没有 token，但只监听回环 %s：只有本机能访问；要让别的机器连进来时先设 token", e.listenAddr)
+		// 回环 + 无 token：直连确实只有本机，但本仓推荐的部署就是本机反代，
+		// 那时来源 IP 全是回环，token 是唯一一道门——不能在这里给「放心」的结论。
+		c.Status = StatusWarn
+		c.Detail = fmt.Sprintf("没有 token：本机直连是安全的，但前面挂了反向代理 / Docker 网桥 / 内网穿透时，来源 IP 都会是回环，那时 token 就是唯一一道门（%s）", e.listenAddr)
+		c.Fix = tokenFix()
 	default:
+		// 非回环 + 无 token：直连会被挡成 403，但凡有本机反代就是对外零鉴权。
 		c.Status = StatusFail
-		c.Detail = fmt.Sprintf("监听 %s 且没有设置 token：跨机请求会被一律挡成 403（服务清单与日志都拿不到），配置等于没配；本机回环可用", e.listenAddr)
-		c.Fix = &Fix{
-			Summary: "生成一个随机令牌写进 config.json 的 token 字段，然后重启 daemon",
-			Command: "head -c16 /dev/urandom | base64",
-		}
+		c.Detail = fmt.Sprintf("监听 %s 且没有设置 token：daemon 只看来源 IP，同网段直连会被挡成 403；但前面挂了本机反向代理时来源就是回环、会被放行，对外等于零鉴权。设 token，或改回 127.0.0.1 监听", e.listenAddr)
+		c.Fix = tokenFix()
 	}
 	return c
+}
+
+func tokenFix() *Fix {
+	return &Fix{
+		Summary: "生成一个随机令牌写进 config.json 的 token 字段，然后重启 daemon",
+		Command: "head -c16 /dev/urandom | base64",
+	}
+}
+
+// looksLikeCommand 判断 toolchain 的 hint 能不能直接当命令给用户：
+// 必须是纯 ASCII 的一行，且以常见安装命令开头（白名单里的 hint 有「见 X 官方文档」这类散文）。
+func looksLikeCommand(hint string) bool {
+	h := strings.TrimSpace(hint)
+	if h == "" || strings.ContainsAny(h, "\n") {
+		return false
+	}
+	for _, r := range h {
+		if r > 127 {
+			return false // 中文一律按说明处理，不放进可复制的命令
+		}
+	}
+	switch strings.Fields(h)[0] {
+	case "npm", "npx", "pnpm", "yarn", "pip", "pip3", "pipx", "uv", "curl", "wget",
+		"brew", "apt", "apt-get", "pacman", "dnf", "zypper", "apk", "cargo", "go", "sudo":
+		return true
+	}
+	return false
 }
 
 func (e environment) checkListenAddr(cfg settings.Config) Check {

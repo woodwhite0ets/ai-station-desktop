@@ -75,10 +75,10 @@ func newTestServer(t *testing.T, cfg settings.Config) *server {
 		Geteuid:  func() int { return 1000 },
 		Getenv:   func(string) string { return "tester" },
 		Username: func() (string, error) { return "tester", nil },
-		ScanTools: func(context.Context) toolchain.Response {
+		CachedTools: func() (toolchain.Response, bool) {
 			return toolchain.Response{Available: true, Items: []toolchain.Tool{
 				{ID: "claude", Category: toolchain.CatAgent, Installed: true},
-			}}
+			}}, true
 		},
 		Now: func() time.Time { return time.Date(2026, 12, 6, 21, 4, 11, 0, time.FixedZone("CST", 8*3600)) },
 	}}
@@ -795,9 +795,79 @@ func TestDoctorEndpoint(t *testing.T) {
 		}
 	}
 
-	// 缓存 10 秒：连续两次请求拿到同一份结果（generatedAt 不变）。
+	// 缓存 10 秒：第二次请求不再走探测（计数探针，不靠 generatedAt）。
+	if got := s.doctor.ProbeCount(); got != 1 {
+		t.Fatalf("首次请求后探测次数=%d，期望 1", got)
+	}
 	second := get()
+	if got := s.doctor.ProbeCount(); got != 1 {
+		t.Fatalf("缓存期内第二次请求又探了一次：%d", got)
+	}
 	if first.GeneratedAt != second.GeneratedAt {
-		t.Fatalf("缓存期内不应重新探测：%q vs %q", first.GeneratedAt, second.GeneratedAt)
+		t.Fatalf("缓存命中应返回同一份结果：%q vs %q", first.GeneratedAt, second.GeneratedAt)
+	}
+}
+
+// TestDoctorNeverScansTools 守住「doctor 不产生子进程」：缓存为空时 agent-cli 只能 skip，
+// 且注入的 runner 一次都不该被调用（/api/tools 那条路径才跑 --version）。
+func TestDoctorNeverScansTools(t *testing.T) {
+	cfg := testConfig(t)
+	s := newTestServer(t, cfg)
+
+	execCalls := 0
+	scanner := &toolchain.Scanner{
+		LookPath: func(string) (string, error) { return "/usr/local/bin/tool", nil },
+		Exec: func(context.Context, string, ...string) ([]byte, error) {
+			execCalls++
+			return []byte("9.9.9"), nil
+		},
+	}
+	// 与 newServer 同一套装配（生产的接线方式），不是手工拼一个替身。
+	s.doctor = newDoctorChecker(cfg, scanner)
+	h := s.routes()
+
+	body := func() map[string]any {
+		w := do(t, h, "GET", "/api/doctor", "127.0.0.1:5555", nil, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("status=%d", w.Code)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatalf("响应不是合法 JSON: %v", err)
+		}
+		return got
+	}
+
+	got := body()
+	if execCalls != 0 {
+		t.Fatalf("缓存为空时 doctor 触发了 %d 次子进程调用，期望 0", execCalls)
+	}
+	found := false
+	for _, raw := range got["checks"].([]any) {
+		c := raw.(map[string]any)
+		if c["id"] != "agent-cli" {
+			continue
+		}
+		found = true
+		if c["status"] != "skip" {
+			t.Fatalf("缓存为空时 agent-cli 应为 skip，实际 %v（%v）", c["status"], c["detail"])
+		}
+		if d, _ := c["detail"].(string); !strings.Contains(d, "还没有工具扫描结果") {
+			t.Fatalf("detail=%q，应说明缓存为空", d)
+		}
+	}
+	if !found {
+		t.Fatalf("响应里没有 agent-cli")
+	}
+
+	// 对照组：/api/tools 会真跑一轮（证明计数探针有效），之后 doctor 复用缓存
+	s.tools = scanner
+	if resp := s.tools.Scan(context.Background()); !resp.Available || execCalls == 0 {
+		t.Fatalf("/api/tools 扫描应触发子进程：execCalls=%d", execCalls)
+	}
+	before := execCalls
+	_ = body()
+	if execCalls != before {
+		t.Fatalf("doctor 在缓存已有时又跑了 %d 次子进程", execCalls-before)
 	}
 }

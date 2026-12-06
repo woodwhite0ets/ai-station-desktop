@@ -215,9 +215,9 @@
 **就绪度体检**：回答「要把这台工作站装好配好，还差什么」。与 §5 的 `/api/selftest` 分工不同，不许合并：
 
 - `/api/selftest` 断言**现在是否正常**（磁盘水位、SSH 存活…），结论是 OK / FAIL；
-- `/api/doctor` 逐项说明**装了没 / 配了没 / 会不会出问题**，每一项都给出「怎么补」的一句话和一条命令。
+- `/api/doctor` 逐项说明**装了没 / 配了没 / 会不会出问题**，每一项都给出「怎么补」的一句话；能一条命令补上的再附上命令。
 
-**硬边界**：纯只读。只读文件、`/proc`、系统状态与 `PATH`；**daemon 不执行 `fix.command`**，它只是给用户复制的文本。
+**硬边界**：只读，且**不产生任何子进程**。只读文件、`/proc`、系统状态与 `PATH`；`agent-cli` 那一条也只读 `/api/tools` 白名单扫描的缓存——那套扫描会执行固定参数的 `--version`，属于 `/api/tools` 的既有能力，**doctor 绝不触发它**。**daemon 不执行 `fix.command`**，它只是给用户复制的文本。
 
 ```json
 {
@@ -234,7 +234,7 @@
       "group": "config",
       "title": "访问令牌（跨机访问必需）",
       "status": "fail",
-      "detail": "监听 0.0.0.0:7777 且没有设置 token：跨机请求会被一律挡成 403（服务清单与日志都拿不到），配置等于没配；本机回环可用",
+      "detail": "监听 0.0.0.0:7777 且没有设置 token：daemon 只看来源 IP，同网段直连会被挡成 403；但前面挂了本机反向代理时来源就是回环、会被放行，对外等于零鉴权。设 token，或改回 127.0.0.1 监听",
       "fix": { "summary": "生成一个随机令牌写进 config.json 的 token 字段，然后重启 daemon",
                "command": "head -c16 /dev/urandom | base64" }
     }
@@ -243,21 +243,25 @@
 ```
 
 ### 字段口径
-- `status` ∈ `ok` | `warn` | `fail` | `skip`：
-  - `ok` 已达要求；`warn` 能用但建议改；`fail` 装不成或跑不对；`skip` 本机不适用（**必须有 `detail` 解释为什么跳过**）。
+- `status` ∈ `ok` | `warn` | `fail` | `skip`，判据只有一条：
+  - `skip` = **本机不存在这个前提**（不是 Linux、没有 systemd、没装 docker、没配 `selftestBin`、工具扫描还没跑过）：**必须有 `detail` 解释**，不算就绪度缺口；
+  - `warn` = **前提存在但跑得不合建议**（在容器里、在 WSL 里、以 root 跑、监听所有网卡…）：能用，建议改；
+  - `fail` = **装不成、跑不对或数据不安全**；
+  - `ok` = 已达要求。
 - `group` ∈ `platform` | `deps` | `config`，前端按这三组显示，组内按下面的固定顺序。
 - `fix` 可缺省（`ok` / `skip` 通常没有）。给了 `fix` 就一定有 `summary`；`command` 可缺省，表示「没有一条命令能代劳，只能人工改配置」，前端不要渲染空代码框。
-- `fix.command` 必须是**针对本机真能跑**的：Debian 系给 `apt-get`、Arch 给 `pacman`、Fedora 给 `dnf`；探测不到发行版时只给 `summary`，不瞎猜命令。
+- `fix.command` 必须是**一行能直接粘进终端**的命令：Debian 系给 `apt-get`、Arch 给 `pacman`、Fedora 给 `dnf`；探测不到发行版、或只有一句说明（例如「见官方文档」）时**只给 `summary`**，绝不把中文说明塞进 `command`。
+- `fix.command` 含 `sudo` 时，`summary` 必须点明量级（「需要管理员权限，会修改系统」）。
 - `summary` 是四个状态的计数；`ready = (fail == 0 && warn == 0)`。有 `warn` 无 `fail` 时前端可以显示「能用，建议改进」。
 - 探测不到的字段留空字符串或 `false`（例如非 Linux 上的 `kernel`），不编造。
-- 结果缓存 **10 秒**（探测成本与 `/api/tools` 的 60 秒、`/api/services` 的 3 秒不同），缓存期内连续请求不再重新探测。
+- 结果缓存 **10 秒**（探测成本与 `/api/tools` 的 60 秒、`/api/services` 的 3 秒不同），缓存期内连续请求不再重新探测。配置项（`token` / `addr` / `servicesPath`…）由 daemon 启动时读一次，**改配置要重启 daemon**，与 10 秒缓存无关。
 
 ### 14 条检查（id 固定，v1 不增不减）
 
 | # | group | id | 达到要求 | 不满足 |
 | --- | --- | --- | --- | --- |
-| 1 | platform | `os` | Linux | 非 Linux → `warn`：守护进程只面向 Linux，本机可用桌面端的本机模式 |
-| 2 | platform | `systemd` | `/run/systemd/system` 存在且能查到 `systemctl` | 任一缺失 → `warn`（服务状态不可判定，容器/Alpine 常见） |
+| 1 | platform | `os` | Linux | 非 Linux → `skip`：本机不是 Linux，守护进程不适用（桌面端可用本机模式） |
+| 2 | platform | `systemd` | `/run/systemd/system` 存在且能查到 `systemctl` | 任一缺失 → `skip`：本机没有 systemd 这个前提，服务状态不可判定（容器/Alpine 常见），改由端口探针判定；在容器里不教装 systemd（建议把 daemon 跑在宿主机上） |
 | 3 | platform | `container` | 不在容器里 | 在容器里（`/.dockerenv` 或 `/proc/1/cgroup` 命中 `docker`/`lxc`/`kubepods`）→ `warn`，说明哪些能力降级 |
 | 4 | platform | `wsl` | 不是 WSL | `/proc/version` 含 `microsoft` → `warn`：WSL 里 systemd 要额外开启 |
 | 5 | platform | `runtime-user` | 非 root | root → `warn`（按 `packaging/ai-stationd.service` 用工作站用户 + 两个 ambient caps） |
@@ -265,10 +269,10 @@
 | 7 | deps | `docker` | `PATH` 里有 `docker` | 没有 → `skip`（不是所有人用容器） |
 | 8 | deps | `node` | `PATH` 里有 `node` | 没有 → `warn`（大多数 AI agent CLI 靠 npm） |
 | 9 | deps | `git` | `PATH` 里有 `git` | 没有 → `warn` |
-| 10 | deps | `agent-cli` | 至少装了一个 AI agent CLI | 一个都没装 → `warn`，`fix` 给最常用那条的安装命令；`detail` 只给计数与一句话，**不重复** §8 的完整列表 |
-| 11 | config | `token` | 有 token（无论监听地址）；或回环监听 + 无 token | 非回环监听 + 无 token → **`fail`**：跨机请求会被鉴权中间件一律挡成 403，配置等于没配 |
+| 10 | deps | `agent-cli` | 至少装了一个 AI agent CLI | 一个都没装 → `warn`，`fix` 给最常用那条的安装命令（只有真像命令的 hint 才进 `command`）；`detail` 只给计数与一句话，**不重复** §8 的完整列表；只读 `/api/tools` 的扫描缓存，没有缓存 → `skip`「还没有工具扫描结果，稍后重试」，绝不自己跑 `--version` |
+| 11 | config | `token` | 有 token（无论监听地址）→ `ok` | 回环 + 无 token → **`warn`**：直连安全，但挂了反向代理 / Docker 网桥 / 内网穿透后来源 IP 都是回环，token 是唯一一道门；非回环 + 无 token → **`fail`**：直连会被挡成 403，但只要本机反代一转就是对外零鉴权 |
 | 12 | config | `listen-addr` | 回环地址（默认 `127.0.0.1:7777`） | `0.0.0.0` / `::`（或其它非回环地址）→ `warn`：只应在前置了反代或内网防火墙时这样开 |
 | 13 | config | `services` | 配置了 `servicesPath` 且能解析出 > 0 条 | 未配置 / 文件不存在 → `warn`（会自动发现兜底，但用户可能以为配了）；文件读不出或不是合法 JSON → `fail`；能解析但 0 条 → `warn` |
 | 14 | config | `selftest` | 配置了 `selftestBin` 且文件存在、可执行 | 未配置 → `skip`（走内置四项：磁盘水位、内存水位、SSH 存活、容器运行时）；配置了但文件不存在/不可执行 → `fail` |
 
-探测不到一律 `skip` + `detail` 说明原因，不猜、不假装通过。
+不确定就不编：探测不到的字段留空；判定不了的项按上面的 `skip` / `warn` 口径写明原因，不猜、不假装通过。
