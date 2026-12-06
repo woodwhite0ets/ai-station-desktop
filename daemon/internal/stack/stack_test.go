@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"ai-station-desktop/daemon/internal/agents"
 )
 
 func TestBuiltinLoadsAndPlans(t *testing.T) {
@@ -251,6 +253,22 @@ func TestValidationRejects(t *testing.T) {
 		  "verify":[{"kind":"tcp","port":1}]}`, "必须显式写 PATH"},
 		{"orca 必须有 service", `{"schemaVersion":1,"id":"orca","title":"t","kind":"user","detect":{"binary":"orca"},
 		  "install":[{"installer":"manual","why":"x"}],"verify":[{"kind":"tcp","port":1}]}`, "必须写 service 块"},
+		{"paths 组件卸载不许用 paths", `{"schemaVersion":1,"id":"k","title":"t","kind":"paths","detect":{"dir":"~/kb"},
+		  "install":[{"installer":"paths","paths":["~/kb"]}],"verify":[{"kind":"path","path":"~/kb"}],
+		  "uninstall":{"installer":"paths","paths":["~/kb"]}}`, "只能用 templates"},
+		{"templates 卸载要列文件", `{"schemaVersion":1,"id":"k","title":"t","kind":"paths","detect":{"dir":"~/kb"},
+		  "install":[{"installer":"paths","paths":["~/kb"]}],"verify":[{"kind":"path","path":"~/kb"}],
+		  "uninstall":{"installer":"templates","paths":["~/kb"]}}`, "要列出我们放进去的文件"},
+		{"模板文件必须存在", `{"schemaVersion":1,"id":"k","title":"t","kind":"paths","detect":{"dir":"~/kb"},
+		  "install":[{"installer":"paths","paths":["~/kb"]}],"templates":[{"from":"kb/nope.md","to":"README.md"}],
+		  "verify":[{"kind":"path","path":"~/kb"}]}`, "没有这份文件"},
+		{"模板目标不许带目录", `{"schemaVersion":1,"id":"k","title":"t","kind":"paths","detect":{"dir":"~/kb"},
+		  "install":[{"installer":"paths","paths":["~/kb"]}],"templates":[{"from":"kb/README.md","to":"../x.md"}],
+		  "verify":[{"kind":"path","path":"~/kb"}]}`, "不能带目录"},
+		{"args 占位符必须闭合", `{"schemaVersion":1,"id":"x","title":"t","kind":"user","detect":{"binary":"x"},
+		  "install":[{"installer":"manual","why":"x"}],
+		  "service":{"manager":"systemd-user","unit":"x","exec":"/usr/bin/x","args":["serve","a@b"],"env":{"PATH":"/usr/bin"}},
+		  "verify":[{"kind":"tcp","port":1}]}`, "占位符没写完整"},
 	}
 	// manager=none 不算错：容器自带 restart 策略，确实不需要 unit。
 	noneOK := []byte(`{"schemaVersion":1,"id":"x","title":"t","kind":"docker","detect":{"container":"x"},
@@ -482,5 +500,198 @@ func writeFile(t *testing.T, path, body string) {
 	}
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatalf("写文件失败：%v", err)
+	}
+}
+
+// TestTemplatesAreEmbedded 守住「模板必须打进二进制」：打包后的 M6 在目标机器上
+// 没有源码树，模板只能从 embed 里取。顺带钉住内置配方引用的模板真的存在。
+func TestTemplatesAreEmbedded(t *testing.T) {
+	body, err := ReadTemplate("kb/README.md")
+	if err != nil {
+		t.Fatalf("内置模板读不到（没 embed 进去？）：%v", err)
+	}
+	if !strings.Contains(string(body), "# 知识库索引") {
+		t.Fatalf("模板内容不对：%q", string(body[:40]))
+	}
+	names := strings.Join(TemplateNames(), ",")
+	if !strings.Contains(names, "kb/README.md") {
+		t.Fatalf("模板清单里应有 kb/README.md，实际 %q", names)
+	}
+	set, err := Load()
+	if err != nil {
+		t.Fatalf("加载失败：%v", err)
+	}
+	kb := set.Recipes["kb"]
+	if len(kb.Templates) != 1 || kb.Templates[0].From != "kb/README.md" || kb.Templates[0].To != "README.md" {
+		t.Fatalf("kb 的 templates 形状不对：%+v", kb.Templates)
+	}
+}
+
+// TestServiceEnvIsRedactedInPlan 守住最容易泄露的一条：service.env 的值不许出现在
+// plan 的任何输出里（真机 magpie 的 unit 就带 MAGPIE_WEB_KEY）。
+func TestServiceEnvIsRedactedInPlan(t *testing.T) {
+	dir := t.TempDir()
+	const secret = "sekret-value-should-never-appear"
+	writeFile(t, filepath.Join(dir, "x.json"), `{
+	  "schemaVersion": 1, "id": "x", "title": "带 key 的 service", "kind": "user",
+	  "detect": { "binary": "x" },
+	  "install": [ { "installer": "manual", "why": "x" } ],
+	  "service": { "manager": "systemd-user", "unit": "x", "exec": "/usr/bin/x",
+	    "args": ["serve"], "env": { "PATH": "/usr/bin", "MAGPIE_WEB_KEY": "`+secret+`" }, "enable": true },
+	  "verify": [ { "kind": "tcp", "port": 1 } ] }`)
+	dir2 := t.TempDir()
+	writeFile(t, filepath.Join(dir2, "stacks", "s.json"),
+		`{"schemaVersion":1,"id":"s","title":"档","components":[{"id":"x","role":"required"}]}`)
+
+	var out, errBuf strings.Builder
+	if code := RunCLI([]string{"plan", "--stack", "s", "--recipes", dir, "--recipes", dir2, "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("plan 退出码 %d，stderr=%s", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), secret) {
+		t.Fatalf("plan --json 里出现了 service.env 的明文值：%s", out.String())
+	}
+	if !strings.Contains(out.String(), "MAGPIE_WEB_KEY") {
+		t.Fatalf("键名应保留（用户要知道会设哪些环境变量）：%s", out.String())
+	}
+	if !strings.Contains(out.String(), "\"envKeys\"") {
+		t.Fatalf("对外形状应是 envKeys（只有键名）：%s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := RunCLI([]string{"plan", "--stack", "s", "--recipes", dir, "--recipes", dir2}, &out, &errBuf); code != 0 {
+		t.Fatalf("plan 退出码 %d，stderr=%s", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), secret) {
+		t.Fatalf("plan 文本里出现了 service.env 的明文值：%s", out.String())
+	}
+	if !strings.Contains(out.String(), "env: MAGPIE_WEB_KEY、PATH") {
+		t.Fatalf("文本里应只报键名：%s", out.String())
+	}
+}
+
+// TestUninstallKeepsKnowledgeBaseNotes 守住数据安全：知识库卸载只删我们放的模板，
+// 目录与用户笔记一律保留，而且必须把「保留了哪儿」说出来。
+func TestUninstallKeepsKnowledgeBaseNotes(t *testing.T) {
+	set, err := Load()
+	if err != nil {
+		t.Fatalf("加载失败：%v", err)
+	}
+	plan, err := set.BuildUninstallPlan(DefaultStackID)
+	if err != nil {
+		t.Fatalf("卸载预览失败：%v", err)
+	}
+	// 倒序：先卸依赖者，最后动被依赖的。
+	if len(plan.Items) != 3 || plan.Items[0].ID != "kb" || plan.Items[2].ID != "orca" {
+		t.Fatalf("卸载顺序应反过来（kb → magpie → orca）：%+v", plan.Items)
+	}
+	kb := plan.Items[0]
+	joined := strings.Join(kb.Actions, " · ")
+	if !strings.Contains(joined, "README.md（仅当内容仍是装配时放的模板）") {
+		t.Fatalf("kb 卸载只允许删模板文件，实际：%v", kb.Actions)
+	}
+	if strings.Contains(joined, "删除 ~/ai-workstation/kb") {
+		t.Fatalf("kb 卸载不许删目录：%v", kb.Actions)
+	}
+	keep := strings.Join(kb.Keeps, " · ")
+	if !strings.Contains(keep, "知识库目录保留了你的笔记：~/ai-workstation/kb") {
+		t.Fatalf("必须明说保留了哪里的笔记，实际：%v", kb.Keeps)
+	}
+	orcaItem := plan.Items[2]
+	if !strings.Contains(strings.Join(orcaItem.Actions, " · "), "停用并删除 unit orca-serve.service") {
+		t.Fatalf("orca 卸载应停掉 unit：%v", orcaItem.Actions)
+	}
+
+	// 文本输出：给用户看的那一句必须在
+	var out, errBuf strings.Builder
+	if code := RunCLI([]string{"uninstall"}, &out, &errBuf); code != 0 {
+		t.Fatalf("uninstall 退出码 %d，stderr=%s", code, errBuf.String())
+	}
+	text := out.String()
+	if !strings.Contains(text, "知识库目录保留了你的笔记：~/ai-workstation/kb") {
+		t.Fatalf("卸载预览没说明保留笔记：%s", text)
+	}
+	if !strings.Contains(text, "这是预览，不是执行") {
+		t.Fatalf("卸载预览必须明说不执行：%s", text)
+	}
+}
+
+// TestArgsPlaceholderAndDotDot 守住两条口径：args 只允许 @LAN_ADDRESS@ 一种占位符，
+// 路径一律不许出现 `..`（service.exec / verify.path / detect.dir 同一把尺子）。
+func TestArgsPlaceholderAndDotDot(t *testing.T) {
+	good := t.TempDir()
+	writeFile(t, filepath.Join(good, "x.json"), `{
+	  "schemaVersion": 1, "id": "x", "title": "LAN 占位符", "kind": "user",
+	  "detect": { "binary": "x" },
+	  "install": [ { "installer": "manual", "why": "x" } ],
+	  "service": { "manager": "systemd-user", "unit": "x", "exec": "/usr/bin/x",
+	    "args": ["serve", "--pairing-address", "@LAN_ADDRESS@"], "env": { "PATH": "/usr/bin" }, "enable": true },
+	  "verify": [ { "kind": "tcp", "port": 1 } ] }`)
+	if _, err := Load(good); err != nil {
+		t.Fatalf("@LAN_ADDRESS@ 应当合法：%v", err)
+	}
+
+	bad := t.TempDir()
+	writeFile(t, filepath.Join(bad, "x.json"), `{
+	  "schemaVersion": 1, "id": "x", "title": "别的占位符", "kind": "user",
+	  "detect": { "binary": "x" },
+	  "install": [ { "installer": "manual", "why": "x" } ],
+	  "service": { "manager": "systemd-user", "unit": "x", "exec": "/usr/bin/x",
+	    "args": ["serve", "--pairing-address", "@EVIL@@"], "env": { "PATH": "/usr/bin" }, "enable": true },
+	  "verify": [ { "kind": "tcp", "port": 1 } ] }`)
+	if _, err := Load(bad); err == nil || !strings.Contains(err.Error(), "只允许 @LAN_ADDRESS@") {
+		t.Fatalf("别的 @…@ 占位符应被拒，实际 err=%v", err)
+	}
+
+	for _, c := range []struct{ name, body, want string }{
+		{"service.exec 含 ..", `{"schemaVersion":1,"id":"x","title":"t","kind":"user","detect":{"binary":"x"},
+		  "install":[{"installer":"manual","why":"x"}],
+		  "service":{"manager":"systemd-user","unit":"x","exec":"~/../../etc/passwd","env":{"PATH":"/usr/bin"}},
+		  "verify":[{"kind":"tcp","port":1}]}`, "不许写裸命令名"},
+		{"verify.path 含 ..", `{"schemaVersion":1,"id":"x","title":"t","kind":"paths","detect":{"dir":"~/kb"},
+		  "install":[{"installer":"paths","paths":["~/kb"]}],"verify":[{"kind":"path","path":"~/../../etc"}]}`, "绝对路径"},
+		{"detect.dir 含 ..", `{"schemaVersion":1,"id":"x","title":"t","kind":"paths","detect":{"dir":"~/../etc"},
+		  "install":[{"installer":"paths","paths":["~/kb"]}],"verify":[{"kind":"path","path":"~/kb"}]}`, "不许出现"},
+	} {
+		d := t.TempDir()
+		writeFile(t, filepath.Join(d, "x.json"), c.body)
+		if _, err := Load(d); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Fatalf("%s：应被拒且错误含 %q，实际 err=%v", c.name, c.want, err)
+		}
+	}
+}
+
+// TestPlanViewIncludesAgentsAndService 守住 HTTP 面与 CLI 同源：
+// PlanView 的 service / agents 与 stack plan 是同一份数据（不另算）。
+func TestPlanViewIncludesAgentsAndService(t *testing.T) {
+	set, err := Load()
+	if err != nil {
+		t.Fatalf("加载失败：%v", err)
+	}
+	agSet, err := agents.Load()
+	if err != nil {
+		t.Fatalf("agent 配置加载失败：%v", err)
+	}
+	view, err := set.PlanView(DefaultStackID, agSet)
+	if err != nil {
+		t.Fatalf("出视图失败：%v", err)
+	}
+	if len(view.Agents) != len(agSet.Agents) {
+		t.Fatalf("agents 区块条数不对：%d vs %d", len(view.Agents), len(agSet.Agents))
+	}
+	byID := map[string]PlanStepView{}
+	for _, s := range view.Steps {
+		byID[s.ComponentID] = s
+	}
+	orcaStep := byID["orca"]
+	if orcaStep.Service == nil || orcaStep.Service.Unit != "orca-serve.service" {
+		t.Fatalf("orca 步骤应带规范化后的 service（unit 带 .service）：%+v", orcaStep.Service)
+	}
+	if len(orcaStep.Service.EnvKeys) != 1 || orcaStep.Service.EnvKeys[0] != "PATH" {
+		t.Fatalf("service.env 对外只给键名：%+v", orcaStep.Service)
+	}
+	// nil 也不许崩：HTTP 层在某些路径上没有 agent 配置
+	if _, err := set.PlanView(DefaultStackID, nil); err != nil {
+		t.Fatalf("ag=nil 应当可用：%v", err)
 	}
 }

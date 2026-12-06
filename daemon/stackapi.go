@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 
+	"ai-station-desktop/daemon/internal/agents"
 	"ai-station-desktop/daemon/internal/stack"
 )
 
@@ -36,6 +37,8 @@ type stackPlanResponse struct {
 	AvailableStacks []stack.StackInfo    `json:"availableStacks"`
 	Stack           stack.StackView      `json:"stack"`
 	Steps           []stack.PlanStepView `json:"steps"`
+	// Agents 是「配置」区块：把已装的 agent 接到网关，不是安装步（契约 §13）。
+	Agents []agents.PlanStep `json:"agents"`
 }
 
 // stackStatusResponse 是 GET /api/stack/status 的响应体。
@@ -54,6 +57,7 @@ func stackGeneratorOf() stackGenerator {
 type stackQuery struct {
 	Stack   string
 	Recipes []string
+	Agents  []string
 }
 
 // parseStackQuery 解析 ?stack=&recipes=。
@@ -73,7 +77,36 @@ func parseStackQuery(r *http.Request) stackQuery {
 	if env := strings.TrimSpace(os.Getenv("AI_STATION_RECIPES")); env != "" {
 		q.Recipes = append(q.Recipes, env)
 	}
+	for _, dir := range r.URL.Query()["agents"] {
+		if dir = strings.TrimSpace(dir); dir != "" {
+			q.Agents = append(q.Agents, dir)
+		}
+	}
+	if env := strings.TrimSpace(os.Getenv("AI_STATION_AGENTS")); env != "" {
+		q.Agents = append(q.Agents, env)
+	}
 	return q
+}
+
+// loadAgentSet 读 agent 配置（内置 + 用户目录）。不合规同样整份拒（400）：
+// 配置写错了却「跳过那一条」会让 plan 少列一份，用户以为已经接上了。
+func (s *server) loadAgentSet(w http.ResponseWriter, q stackQuery) (*agents.Set, bool) {
+	set, err := agents.Load(q.Agents...)
+	if err == nil {
+		return set, true
+	}
+	var ve *agents.ValidationError
+	if errors.As(err, &ve) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error":  ve.Error(),
+			"detail": "agent 配置不合规：整个请求被拒，不跳过、不降级解析。",
+			"file":   ve.File,
+			"field":  ve.Field,
+		})
+		return nil, false
+	}
+	writeErr(w, http.StatusInternalServerError, err.Error())
+	return nil, false
 }
 
 // loadStackSet 加载配方并把错误映射成 HTTP 状态码：
@@ -132,6 +165,10 @@ func (s *server) handleStackPlan(w http.ResponseWriter, r *http.Request) {
 	// 一个档位都没有是**合法但为空**的状态，不是配方错误：回 200 + availableStacks: []，
 	// 界面据此显示「没有找到任何档位」（契约 §13）。这时没有「生效档位」，
 	// stack 是空壳（id/title/desc 空串、components 为 []），steps 为 []。
+	agSet, ok := s.loadAgentSet(w, q)
+	if !ok {
+		return
+	}
 	if !set.HasStacks() {
 		empty := stack.EmptyPlanView()
 		writeJSON(w, http.StatusOK, stackPlanResponse{
@@ -139,6 +176,7 @@ func (s *server) handleStackPlan(w http.ResponseWriter, r *http.Request) {
 			AvailableStacks: set.StackList(),
 			Stack:           empty.Stack,
 			Steps:           empty.Steps,
+			Agents:          empty.Agents,
 		})
 		return
 	}
@@ -146,7 +184,7 @@ func (s *server) handleStackPlan(w http.ResponseWriter, r *http.Request) {
 		writeStackNotFound(w, set, q.Stack)
 		return
 	}
-	view, err := set.PlanView(q.Stack)
+	view, err := set.PlanView(q.Stack, agSet)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -156,6 +194,7 @@ func (s *server) handleStackPlan(w http.ResponseWriter, r *http.Request) {
 		AvailableStacks: set.StackList(),
 		Stack:           view.Stack,
 		Steps:           view.Steps,
+		Agents:          view.Agents,
 	})
 }
 

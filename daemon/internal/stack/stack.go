@@ -21,8 +21,42 @@ import (
 	"strings"
 )
 
-//go:embed assets/recipes/*.json assets/recipes/stacks/*.json
+//go:embed assets/recipes/*.json assets/recipes/stacks/*.json assets/templates/*/*
 var builtin embed.FS
+
+// ReadTemplate 读内置模板（路径相对 assets/templates，例如 kb/README.md）。
+//
+// 模板必须 embed 进二进制：否则打包后 M6 在目标机器上「建目录时复制进去」没有来源
+// （源码树不在那儿）。配方的 templates 字段指向这里的路径。
+func ReadTemplate(name string) ([]byte, error) {
+	return builtin.ReadFile("assets/templates/" + name)
+}
+
+// TemplateNames 列出内置模板名（排序后），供列举与测试。
+func TemplateNames() []string {
+	entries, err := builtin.ReadDir("assets/templates")
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		files, err := builtin.ReadDir("assets/templates/" + e.Name())
+		if err != nil {
+			continue
+		}
+		for _, f := range files {
+			if f.IsDir() {
+				continue
+			}
+			out = append(out, e.Name()+"/"+f.Name())
+		}
+	}
+	sort.Strings(out)
+	return out
+}
 
 // SchemaVersion 是配方文件格式版本。不认识的版本直接拒绝，不猜。
 // HTTP 响应里的 generator.schemaVersion 也报这一份（契约 §13），前端据此判断能不能读。
@@ -46,7 +80,20 @@ const (
 	InstallerDockerImage   = "docker-image"
 	InstallerPaths         = "paths"
 	InstallerManual        = "manual"
+	// InstallerTemplates 只用于卸载：删掉「我们放进去的模板文件」，目录本身永不删。
+	// 它和 paths 分开是故意的——paths 的语义是「删这些路径」，
+	// 而 kind=paths 的组件（知识库）里放的是用户数据，不允许有那条路径。
+	InstallerTemplates = "templates"
 )
+
+// Template 是一份「装配时放进目录」的模板文件（知识库的索引 README 就是这一类）。
+//
+// From 是内置模板名（assets/templates 下，例如 kb/README.md）；To 是目标目录里的文件名。
+// 它存在的理由：模板要能被打包进二进制，而不是只在源码树里躺着。
+type Template struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
 
 // Recipe 是一个组件的装配配方。
 type Recipe struct {
@@ -61,6 +108,7 @@ type Recipe struct {
 	DependsOn     []string     `json:"dependsOn"`
 	Detect        Detect       `json:"detect"`
 	Install       []Step       `json:"install"`
+	Templates     []Template   `json:"templates"`
 	Service       *ServiceSpec `json:"service"`
 	Verify        []Check      `json:"verify"`
 	Notes         string       `json:"notes"`
@@ -118,6 +166,9 @@ type Step struct {
 
 	// paths
 	Paths []string `json:"paths"`
+	// Files 只用于卸载（installer=templates）：装配时我们放进那个目录的文件（相对文件名）。
+	// 它们是「自己装的东西」，但删之前仍要逐字节比对模板（见契约 §2.7）。
+	Files []string `json:"files"`
 
 	// manual / 通用说明
 	Doc   string `json:"doc"`
@@ -150,6 +201,13 @@ const (
 // 但 exec 自己再去调 `git` / `node` 时全靠 PATH。本机 magpie 的 unit 就是踩过这个坑才补的。
 const ServicePathPlaceholder = "<启动时的 PATH>"
 
+// ServiceLANAddressPlaceholder 是 args 里唯一允许的占位符：本机局域网地址。
+//
+// 为什么需要它：orca 的 LAN 配对要 `--pairing-address <局域网地址>`，而这个地址不能写进
+// 仓库（配方会进 git）。M6 装配时把它替换成本机局域网地址；取不到时用 127.0.0.1 并在
+// 输出里明说「只本机能配对」。args 禁 shell 元字符，所以占位符用 @…@ 这种不会撞车的写法。
+const ServiceLANAddressPlaceholder = "@LAN_ADDRESS@"
+
 // ServiceSpec 说清「装完之后怎么常驻」。
 //
 // 没有这一块，装配只到「装包」：二进制在磁盘上，但没在跑、开机也不起。
@@ -159,7 +217,21 @@ type ServiceSpec struct {
 	Exec    string            `json:"exec"`    // 必须绝对路径或 ~ 开头（不许裸命令名）
 	Args    []string          `json:"args"`
 	Env     map[string]string `json:"env"`
-	Enable  bool              `json:"enable"`
+	// Enable 的语义：true = 写 unit 并 `enable --now`（开机自起）；
+	// false = 只写 unit + daemon-reload，不 enable、不启动（用户自己决定什么时候起）。
+	Enable bool `json:"enable"`
+}
+
+// UnitName 是 M6 实际要在 systemd 里写的 unit 名：没带 .service 就补上。
+// 配方允许两种写法，规范化只在这里做一次，别让 M6 各写一份。
+func (svc *ServiceSpec) UnitName() string {
+	if svc == nil || svc.Unit == "" {
+		return ""
+	}
+	if strings.HasSuffix(svc.Unit, ".service") {
+		return svc.Unit
+	}
+	return svc.Unit + ".service"
 }
 
 // Component 是档位里的一行：组件 + 角色（必须装 / 建议装 / 可选）。
@@ -206,11 +278,12 @@ func (e *RecipesDirError) Error() string {
 }
 
 var (
-	idPattern    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
-	repoPattern  = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`)
-	portMapRegex = regexp.MustCompile(`^\d{1,5}:\d{1,5}$`)
-	unitPattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9@._-]{0,63}$`)
-	envKeyRegex  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	idPattern           = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
+	repoPattern         = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`)
+	portMapRegex        = regexp.MustCompile(`^\d{1,5}:\d{1,5}$`)
+	unitPattern         = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9@._-]{0,63}$`)
+	envKeyRegex         = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	argPlaceholderRegex = regexp.MustCompile(`@[A-Z_]+@`)
 )
 
 // forbiddenArgChars 是 args 里不允许出现的字符。
@@ -432,6 +505,9 @@ func (r *Recipe) validate() error {
 	if !r.Detect.any() {
 		return &ValidationError{File: file, Field: "detect", Msg: "至少给一条判据（binary / unit / container / port）"}
 	}
+	if r.Detect.Dir != "" && !isAbsOrHomePath(r.Detect.Dir) {
+		return &ValidationError{File: file, Field: "detect.dir", Msg: "必须是绝对路径或以 ~/ 开头，且不许出现 ..：" + r.Detect.Dir}
+	}
 	if r.Detect.Unit != "" {
 		switch r.Detect.UnitScope {
 		case "", "system", "user":
@@ -455,10 +531,27 @@ func (r *Recipe) validate() error {
 			return &ValidationError{File: file, Field: fmt.Sprintf("verify[%d]", i), Msg: err.Msg}
 		}
 	}
+	for i, t := range r.Templates {
+		if err := t.validate(fmt.Sprintf("templates[%d]", i)); err != nil {
+			return &ValidationError{File: file, Field: err.Field, Msg: err.Msg}
+		}
+	}
+	if len(r.Templates) > 0 && r.Kind != KindPaths {
+		return &ValidationError{File: file, Field: "templates", Msg: "v1 只允许 kind=paths 的组件带模板（目录形态才有「放进目录」这件事）"}
+	}
 	if r.Uninstall != nil {
 		if err := r.Uninstall.validate("uninstall", false); err != nil {
 			return &ValidationError{File: file, Field: err.Field, Msg: err.Msg}
 		}
+	}
+	// 契约 §2.7 的通则：kind=paths 的组件，卸载**永不删除用户数据**。
+	// 结构上就不给它删目录的能力：卸载只能用 templates（只删我们放进去的文件），
+	// 不许用 paths（那会被理解为「删这个目录」）。
+	if r.Kind == KindPaths && r.Uninstall != nil && r.Uninstall.Installer != InstallerTemplates {
+		return &ValidationError{File: file, Field: "uninstall.installer", Msg: "kind=paths 的组件卸载只能用 templates installer（只删我们放进去的文件，目录永不删）"}
+	}
+	if r.Kind != KindPaths && r.Uninstall != nil && r.Uninstall.Installer == InstallerTemplates {
+		return &ValidationError{File: file, Field: "uninstall.installer", Msg: "templates 卸载只用于 kind=paths 的组件"}
 	}
 	if r.Service != nil {
 		if err := r.Service.validate("service"); err != nil {
@@ -467,6 +560,31 @@ func (r *Recipe) validate() error {
 	}
 	if requiresService[r.ID] && r.Service == nil {
 		return &ValidationError{File: file, Field: "service", Msg: "这个组件必须写 service 块（装完要真在跑，怎么跑是契约的一部分）"}
+	}
+	return nil
+}
+
+func (t Template) validate(field string) *ValidationError {
+	if t.From == "" {
+		return &ValidationError{Field: field + ".from", Msg: "要给内置模板名（例如 kb/README.md）"}
+	}
+	if _, err := ReadTemplate(t.From); err != nil {
+		return &ValidationError{Field: field + ".from", Msg: "内置模板里没有这份文件：" + t.From}
+	}
+	if err := checkPlainFileName(t.To); err != nil {
+		return &ValidationError{Field: field + ".to", Msg: err.Msg}
+	}
+	return nil
+}
+
+// checkPlainFileName 只放行「一个文件名」：不许目录分隔符、不许 .. ——
+// 模板只能落在组件自己的目录里，不能顺着相对路径跑到别处。
+func checkPlainFileName(name string) *ValidationError {
+	if name == "" || name == "." || name == ".." {
+		return &ValidationError{Msg: "文件名不能为空、. 或 ..：" + name}
+	}
+	if strings.ContainsAny(name, "/\\") {
+		return &ValidationError{Msg: "只能是文件名，不能带目录：" + name}
 	}
 	return nil
 }
@@ -490,6 +608,16 @@ func (svc *ServiceSpec) validate(field string) *ValidationError {
 	for i, a := range svc.Args {
 		if strings.ContainsAny(a, forbiddenArgChars) {
 			return &ValidationError{Field: fmt.Sprintf("%s.args[%d]", field, i), Msg: "不允许 shell 元字符或空白（args 是分开的 argv，不经 shell）：" + a}
+		}
+		// args 里唯一允许的占位符是「本机局域网地址」；别的 @…@ 一律拒。
+		for _, ph := range argPlaceholderRegex.FindAllString(a, -1) {
+			if ph != ServiceLANAddressPlaceholder {
+				return &ValidationError{Field: fmt.Sprintf("%s.args[%d]", field, i), Msg: "args 里只允许 " + ServiceLANAddressPlaceholder + " 一种占位符，实际 " + ph}
+			}
+		}
+		// 占位符没闭合（只有前半个 @）也当错：那会被原样写进 unit。
+		if rest := argPlaceholderRegex.ReplaceAllString(a, ""); strings.Count(rest, "@")%2 != 0 {
+			return &ValidationError{Field: fmt.Sprintf("%s.args[%d]", field, i), Msg: "占位符没写完整（应当是 " + ServiceLANAddressPlaceholder + " 这种形式）：" + a}
 		}
 	}
 	for k := range svc.Env {
@@ -534,10 +662,19 @@ func (c Check) validate() *ValidationError {
 	return nil
 }
 
-// isAbsOrHomePath 是「这个路径能直接交给执行器」的唯一判据：绝对路径或 ~ 开头。
+// isAbsOrHomePath 是「这个路径能直接交给执行器」的唯一判据：绝对路径或 ~ 开头，
+// 且**不许出现 `..` 段**（`~/../../etc/passwd` 这种能绕过「只在自己家目录里写」的假设）。
 // 裸名字一律不算——那会让执行结果取决于谁在什么环境里跑。
 func isAbsOrHomePath(p string) bool {
-	return strings.HasPrefix(p, "/") || strings.HasPrefix(p, "~/")
+	if !strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "~/") {
+		return false
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func (s Step) validate(field string, needImage bool) *ValidationError {
@@ -572,7 +709,28 @@ func (s Step) validate(field string, needImage bool) *ValidationError {
 		}
 	case InstallerPaths:
 		if len(s.Paths) == 0 {
-			return &ValidationError{Field: field, Msg: "paths 要给出要删的路径"}
+			return &ValidationError{Field: field, Msg: "paths 要给出要建/删的路径"}
+		}
+	case InstallerTemplates:
+		// 只用于卸载：template 组件（知识库）里，我们放进去的只有这些文件。
+		if needImage {
+			return &ValidationError{Field: field, Msg: "templates 只能用于卸载，不能当安装器"}
+		}
+		if len(s.Files) == 0 {
+			return &ValidationError{Field: field + ".files", Msg: "templates 卸载要列出我们放进去的文件（例如 README.md）"}
+		}
+		if len(s.Paths) == 0 {
+			return &ValidationError{Field: field, Msg: "templates 卸载要给出目标目录（用来定位与提示保留了哪里的笔记）"}
+		}
+		for _, f := range s.Files {
+			if err := checkPlainFileName(f); err != nil {
+				return &ValidationError{Field: field + ".files", Msg: err.Msg}
+			}
+		}
+		for _, p := range s.Paths {
+			if !isAbsOrHomePath(p) {
+				return &ValidationError{Field: field + ".paths", Msg: "必须是绝对路径或以 ~/ 开头，且不许出现 ..：" + p}
+			}
 		}
 	case InstallerManual:
 		if s.Doc == "" && s.Why == "" {

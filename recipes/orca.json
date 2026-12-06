@@ -3,9 +3,9 @@
   "id": "orca",
   "title": "Orca 工作台（host）",
   "kind": "user",
-  "desc": "常开站的工作台：仓库、worktree、终端和 agent 会话都在 host 上，Windows 客户端只是 UI。orca 档的主轴组件。",
+  "desc": "常开站的工作台：仓库、worktree、终端和 agent 会话都在 host 上，Windows 客户端只是 UI。orca 档的主轴组件，装的是 stablyai/orca 发布的 server-only tarball。",
   "requiresRoot": false,
-  "sizeMB": 90,
+  "sizeMB": 178,
   "ports": [
     6768
   ],
@@ -30,8 +30,9 @@
       },
       "sha256Asset": "orca-server-sha256sums.txt",
       "format": "tar.gz",
-      "extractTo": "/opt/orca",
-      "link": "/usr/local/bin/orca"
+      "extractTo": "~/.local/opt/orca",
+      "link": "~/.local/bin/orca-ide",
+      "notes": "实测 v1.4.292（ubuntu:24.04 容器）：tarball 里只有唯一顶层目录 orca-server-1.4.292-linux-x64/，可执行文件是它下面的 bin/orca-ide（524 B 启动器，按自身位置定位同级的 runtimes/node 与 orcad/），所以解包要剥掉那层顶层目录（--strip-components=1），落到 ~/.local/opt/orca/{bin,orcad,out,runtimes}；解完 178 MB（含自带 node 24 运行时）。link 指向包内 bin/orca-ide：启动器会 readlink -f 自己，经符号链接也能找到正确的根。"
     }
   ],
   "service": {
@@ -40,6 +41,10 @@
     "exec": "~/.local/bin/orca-ide",
     "args": [
       "serve",
+      "--bind",
+      "0.0.0.0",
+      "--pairing-address",
+      "@LAN_ADDRESS@",
       "--port",
       "6768"
     ],
@@ -52,14 +57,20 @@
     {
       "kind": "tcp",
       "port": 6768
+    },
+    {
+      "kind": "http",
+      "url": "http://127.0.0.1:6768/",
+      "expectStatus": 200,
+      "bodyContains": "Orca Web"
     }
   ],
-  "notes": "上游资产是 headless server（orca-server-*），桌面客户端另算。装完必须注册成 user 级 unit 并 enable --now——只把二进制放下不算装配完成。exec 用绝对路径（user unit 的 PATH 不可靠，PR #18 复审实测：清空 PATH 后探测从 4/4 掉到 2/4），env.PATH 显式写：M6 生成 unit 时把它替换成当时的 PATH。",
+  "notes": "service.exec 就是 install.link 落地的那个文件（~/.local/bin/orca-ide → 安装目录里的 bin/orca-ide）：装的东西与跑的东西必须是同一个。args 按本机真实 unit 逐字对齐（serve --bind 0.0.0.0 --pairing-address <局域网地址> --port 6768）——这条 unit 的存在理由就是 LAN 配对，少了 --pairing-address Windows 客户端连不上；@LAN_ADDRESS@ 由 M6 换成本机局域网地址（取不到时用 127.0.0.1，并在输出里说明只本机能配对）。--bind 0.0.0.0 是为跨机配对，防火墙仍需放行；只本机用可以改 127.0.0.1。env.PATH 写占位值：user unit 不继承登录 shell 的 PATH，裸命令名与依赖 PATH 的子进程都会踩坑。",
   "uninstall": {
     "installer": "paths",
     "paths": [
-      "/opt/orca",
-      "/usr/local/bin/orca"
+      "~/.local/opt/orca",
+      "~/.local/bin/orca-ide"
     ]
   }
 }

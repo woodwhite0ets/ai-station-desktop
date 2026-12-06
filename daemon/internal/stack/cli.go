@@ -29,6 +29,8 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 		return runPlan(args[1:], stdout, stderr)
 	case "status":
 		return runStatus(args[1:], stdout, stderr)
+	case "uninstall":
+		return runUninstall(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		usage(stdout)
 		return 0
@@ -44,9 +46,10 @@ func usage(w io.Writer) {
 用法：ai-stationd stack <子命令> [选项]
 
 子命令（都是只读的，不改系统）：
-  list     列出可用档位与组件数
-  plan     打印某个档位的装配计划（步骤、体积、端口、权限、验收）
-  status   探测这个档位里每个组件现在装没装
+  list      列出可用档位与组件数
+  plan      打印某个档位的装配计划（步骤、体积、端口、权限、运行方式、验收、agent 配置）
+  status    探测这个档位里每个组件现在装没装
+  uninstall 预览卸载会动什么、会保留什么（本版只预览，不删任何东西）
 
 公共选项：
   --stack <id>       档位 id（默认 orca）
@@ -59,6 +62,47 @@ func usage(w io.Writer) {
   ai-stationd stack plan --stack minimal
   ai-stationd stack status --json | jq '.components[] | select(.installed==false)'
 `)+"\n")
+}
+
+// runUninstall 只做预览：把「会停什么、会删什么、会保留什么」摊开，绝不执行。
+//
+// 单独给这条命令的理由是最容易出事的地方不是安装而是卸载——知识库目录里放的是
+// 用户自己的笔记，任何人都不该在没看见这句话的情况下点「卸载」。
+func runUninstall(args []string, stdout, stderr io.Writer) int {
+	cf, ok := parseCommon("uninstall", args, stderr)
+	if !ok {
+		return 2
+	}
+	set := loadSet(cf, stderr)
+	if set == nil {
+		return 1
+	}
+	plan, err := set.BuildUninstallPlan(cf.stack)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if cf.asJSON {
+		return writeJSON(stdout, stderr, plan)
+	}
+	printUninstall(stdout, plan)
+	return 0
+}
+
+func printUninstall(w io.Writer, plan *UninstallPlan) {
+	fmt.Fprintf(w, "档位 %s 的卸载预览：%s\n", plan.Stack, plan.Title)
+	fmt.Fprintln(w, "这是预览，不是执行：本版不会删除或停用任何东西（真删在 M6）。")
+	fmt.Fprintln(w)
+	for _, it := range plan.Items {
+		fmt.Fprintf(w, "%d. %s —— %s  [%s]\n", it.Order, it.ID, it.Title, it.Kind)
+		if len(it.Actions) > 0 {
+			fmt.Fprintf(w, "   会做 : %s\n", strings.Join(it.Actions, " · "))
+		}
+		for _, keep := range it.Keeps {
+			fmt.Fprintf(w, "   保留 : %s\n", keep)
+		}
+		fmt.Fprintln(w)
+	}
 }
 
 type commonFlags struct {
@@ -226,11 +270,13 @@ func printPlan(w io.Writer, plan *Plan) {
 	fmt.Fprintln(w, "这是计划，不是执行：本版没有任何改动系统的动作（安装与接线都在 M6）。")
 }
 
-// describeService 把 service 块压成一行人话。env 里只报 PATH 是否显式写：
-// 别的环境变量可能带 key（例如 MAGPIE_WEB_KEY），不进终端。
-func describeService(svc *ServiceSpec) string {
+// describeService 把 service 块压成一行人话。
+//
+// env 只报键名（值一律打码）：真机上 magpie 的 unit 就带 MAGPIE_WEB_KEY，
+// 终端回滚缓冲里不该出现它。enable=false 的语义也在这里说清，M6 不用猜。
+func describeService(svc *ServiceView) string {
 	if svc.Manager == ServiceNone {
-		return "不需要服务管理器（容器自带 restart 策略）"
+		return "不需要服务管理器（容器自带 restart 策略，或这本身不是服务）"
 	}
 	line := svc.Manager + " " + svc.Unit
 	if svc.Exec != "" {
@@ -239,11 +285,13 @@ func describeService(svc *ServiceSpec) string {
 			line += " " + strings.Join(svc.Args, " ")
 		}
 	}
-	if svc.Env["PATH"] != "" {
-		line += "（env.PATH 已显式写）"
+	if len(svc.EnvKeys) > 0 {
+		line += "（env: " + strings.Join(svc.EnvKeys, "、") + "，值打码）"
 	}
 	if svc.Enable {
 		line += " · enable --now"
+	} else {
+		line += " · 只写 unit 不 enable（enable=false）"
 	}
 	return line
 }

@@ -10,7 +10,8 @@
 默认档 `orca` 只有三件：**Orca 工作台 + magpie 模型网关 + 一个 markdown 知识库**，三件全部来自公开渠道；
 装配完还会把本机已装的 agent 接到网关上（M6）。**不装向量库、不装 embedding 模型**——知识库是文件，
 agent 直接读。`ai-stationd stack status` 如实报每个组件现在装没装。配方是数据不是脚本
-（installer 只有五种枚举），`service` 块说「装完怎么让它真在跑」，`agents/` 说「怎么把 agent 接上网关」，
+（安装器是枚举，卸载另有 `templates` 专用——知识库卸载永不删你的笔记），`service` 块说「装完怎么让它真在跑」，
+`agents/` 说「怎么把 agent 接上网关」，
 怎么搭配见 [`docs/STACK-CONTRACT.md`](docs/STACK-CONTRACT.md)；真的按计划装（`apply`）是下一步 M6。
 
 **它解决一件很具体的事**：家里或办公室那台常开的 Linux 上跑着一堆东西（SSH、容器、模型网关、知识库、反向代理……），你想知道「谁在线、还剩多少磁盘、昨天那次自检过没过、nginx 最近报什么错」时，得挨个 `ssh` 上去敲 `systemctl` / `docker ps` / `journalctl`。这个项目把它们收进一个窗口。

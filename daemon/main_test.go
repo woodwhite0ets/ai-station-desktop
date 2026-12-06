@@ -1722,9 +1722,28 @@ type stackPlanJSON struct {
 		Ports        []int    `json:"ports"`
 		SizeMB       int      `json:"sizeMB"`
 		RequiresRoot bool     `json:"requiresRoot"`
-		Verify       []string `json:"verify"`
-		Notes        string   `json:"notes"`
+		Service      *struct {
+			Manager string   `json:"manager"`
+			Unit    string   `json:"unit"`
+			Exec    string   `json:"exec"`
+			Args    []string `json:"args"`
+			EnvKeys []string `json:"envKeys"`
+			Enable  bool     `json:"enable"`
+		} `json:"service"`
+		Verify []string `json:"verify"`
+		Notes  string   `json:"notes"`
 	} `json:"steps"`
+	Agents []struct {
+		Order  int    `json:"order"`
+		ID     string `json:"id"`
+		Title  string `json:"title"`
+		Path   string `json:"path"`
+		Format string `json:"format"`
+		Keys   []struct {
+			Key   string `json:"key"`
+			Value string `json:"value"`
+		} `json:"keys"`
+	} `json:"agents"`
 }
 
 type stackStatusJSON struct {
@@ -1833,6 +1852,33 @@ func TestStackPlanEndpoint(t *testing.T) {
 	}
 	if _, ok := pos["ai-stationd"]; ok {
 		t.Fatalf("ai-stationd 是执行者本身，不该出现在装配计划里：%v", pos)
+	}
+	// service / agents 与 CLI 是同一份数据（契约 §13）：界面要能看到「运行」与「配置」。
+	orcaStep := got.Steps[pos["orca"]]
+	if orcaStep.Service == nil {
+		t.Fatal("orca 步骤缺 service（界面看不到怎么跑）")
+	}
+	if orcaStep.Service.Unit != "orca-serve.service" {
+		t.Fatalf("unit 应规范化成带 .service：%q", orcaStep.Service.Unit)
+	}
+	if len(orcaStep.Service.Args) < 5 || orcaStep.Service.Args[4] != "@LAN_ADDRESS@" {
+		t.Fatalf("args 应与真 unit 对齐（含 --pairing-address 占位符）：%v", orcaStep.Service.Args)
+	}
+	if strings.Join(orcaStep.Service.EnvKeys, ",") != "PATH" {
+		t.Fatalf("service.env 对外只给键名：%v", orcaStep.Service.EnvKeys)
+	}
+	if len(got.Agents) != 6 {
+		t.Fatalf("agents 应有 6 份配置，实际 %d", len(got.Agents))
+	}
+	for _, a := range got.Agents {
+		if a.ID == "" || a.Path == "" || a.Format == "" || len(a.Keys) == 0 {
+			t.Fatalf("agent 配置形状不全：%+v", a)
+		}
+		for _, kv := range a.Keys {
+			if strings.Contains(kv.Value, "{{gateway.key}}") {
+				t.Fatalf("agent 配置里 key 必须打码：%+v", kv)
+			}
+		}
 	}
 
 	// minimal 档只有一步，换档位走同一份查询参数。

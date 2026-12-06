@@ -8,6 +8,7 @@ import { StatusDot, type DotState } from '../components/StatusDot'
 import {
   formatMB,
   planAsText,
+  serviceLine,
   planTotalMB,
   roleLabel,
   stackHeadline,
@@ -300,10 +301,52 @@ export function StackPage({
         </Panel>
       ) : null}
 
-      {/* 04 状态明细 */}
-      {live && status && !isEmpty ? (
+      {/* 04 配置：把已装的 agent 接到网关。这是配置，不是安装步；key 只以打码形态出现 */}
+      {live && plan && !isEmpty && (plan.agents ?? []).length > 0 ? (
         <Panel
           index="04"
+          title="配置"
+          unit="AGENTS"
+          bodyClassName="p-0"
+          actions={
+            <span className="meta text-[10px]">
+              {plan.agents.length} 份 · 写入在 M6
+            </span>
+          }
+        >
+          {plan.agents.map((a) => (
+            <div key={a.id} className="border-b border-line/60 px-4 py-2.5 last:border-0 hover:bg-panel-2/40">
+              <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+                <span className="mono text-[10px] text-line-3">{String(a.order).padStart(2, '0')}</span>
+                <span className="text-[12.5px] text-ink">{a.title}</span>
+                <span className="mono text-[9.5px] tracking-[0.1em] text-line-3">{a.id}</span>
+                <span className="mono text-[10px] text-accent">{a.format}</span>
+                <span className="mono min-w-0 truncate text-[10.5px] text-muted" title={a.path}>
+                  {a.path}
+                </span>
+              </div>
+              <div className="mono mt-1 flex flex-wrap gap-x-3 gap-y-1 pl-[26px] text-[10.5px]">
+                {(a.keys ?? []).map((kv) => (
+                  <span key={kv.key} className="text-muted">
+                    {kv.key}
+                    <span className="text-line-3"> = </span>
+                    <span className={kv.value === '***' ? 'text-line-3' : 'text-ink'}>{kv.value}</span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          ))}
+          <p className="mono border-t border-line px-4 py-2 text-[10px] leading-relaxed text-line-3">
+            这些不是安装步：agent 由你自己的渠道装，装配只负责接线（只改点名的键、写前备份、幂等、
+            解析失败停手）。key 一律打码，真值只在执行时从 magpie 读。
+          </p>
+        </Panel>
+      ) : null}
+
+      {/* 05 状态明细 */}
+      {live && status && !isEmpty ? (
+        <Panel
+          index="05"
           title="现状"
           unit="STATUS"
           bodyClassName="p-0"
@@ -322,10 +365,10 @@ export function StackPage({
         </Panel>
       ) : null}
 
-      {/* 05 执行面：M6 才做。这里只有禁用按钮 + 一条可复制的纯文本计划 */}
+      {/* 06 执行面：M6 才做。这里只有禁用按钮 + 一条可复制的纯文本计划 */}
       {live && plan && !isEmpty ? (
         <Panel
-          index="05"
+          index="06"
           title="执行"
           unit="APPLY · M6"
           actions={
@@ -413,7 +456,11 @@ function PlanRow({ step, open, onToggle }: { step: StackStep; open: boolean; onT
 
       {open ? (
         <div className="border-t border-line/60 bg-ground-2/60 px-4 py-2.5 pl-[46px]">
-          <p className="meta text-[9px] tracking-[0.12em]">
+          <p className="meta text-[9px] tracking-[0.12em]">运行方式 · SERVICE</p>
+          <p className="mt-1 text-[11.5px] leading-relaxed text-ink">
+            {serviceLine(step.service) || '配方没写 service 块：装完不会自动跑起来，需要自己起。'}
+          </p>
+          <p className="meta mt-2.5 text-[9px] tracking-[0.12em]">
             验收判据 · {verify.length ? `${verify.length} 条` : '无'}
           </p>
           {verify.length === 0 ? (

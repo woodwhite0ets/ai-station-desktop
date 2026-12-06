@@ -328,6 +328,35 @@ export type AvailableStack = {
 /** required / recommended / optional 来自档位文件；dependency = 档位没写、被 dependsOn 补进来的 */
 export type StackRole = 'required' | 'recommended' | 'optional' | 'dependency'
 
+/** 装完之后怎么常驻（契约 §13 `service`）。envKeys 只有键名：值一律不出现在 HTTP 响应里 */
+export type StackService = {
+  /** systemd-user | systemd-system | none */
+  manager: string
+  /** 已规范化成带 .service 的名字 */
+  unit: string
+  exec: string
+  args: string[]
+  /** 只有键名（PATH / MAGPIE_WEB_KEY 之类）；值打码，执行时才用真值 */
+  envKeys: string[]
+  /** true = enable --now；false = 只写 unit 不启动 */
+  enable: boolean
+}
+
+/** 一份 agent 配置里要设的一个键。value 已打码：含 key 的显示 *** */
+export type StackAgentKey = { key: string; value: string }
+
+/** 「把已装的 agent 接到网关」的一条配置（契约 §13 `agents`）。它是配置，不是安装步 */
+export type StackAgentConfig = {
+  order: number
+  id: string
+  title: string
+  path: string
+  /** json-merge | toml-merge | yaml-merge | env-append */
+  format: string
+  keys: StackAgentKey[]
+  notes?: string
+}
+
 /** 计划里的一步（拓扑序）。installer / verify 是压成一行的说明文本，不是可执行字符串 */
 export type StackStep = {
   order: number
@@ -341,6 +370,8 @@ export type StackStep = {
   ports: number[]
   sizeMB: number
   requiresRoot: boolean
+  /** 只有配方写了 service 块才有（当前 orca / magpie 一定有） */
+  service?: StackService
   verify: string[]
   notes: string
 }
@@ -357,6 +388,8 @@ export type StackPlanResponse = {
   /** 本次请求实际生效的档位（`stack` 参数缺省时就是默认档） */
   stack: StackView
   steps: StackStep[]
+  /** 配置区块：怎么把本机已装的 agent 接到网关（与 steps 并列，不是安装步） */
+  agents: StackAgentConfig[]
 }
 
 /** 状态里的档位引用：只要 id 与标题 */

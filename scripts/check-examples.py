@@ -37,6 +37,11 @@ AGENT_FILES = [
     "agents/qwen.json",
 ]
 INSTALLERS = ("package", "release-binary", "docker-image", "paths", "manual")
+# 只用于卸载的安装器：删「我们放进去的模板文件」，目录永不删（kind=paths 的知识库专用）
+UNINSTALL_ONLY_INSTALLERS = ("templates",)
+ARG_PLACEHOLDERS = ("@LAN_ADDRESS@",)
+# 仓库根 templates/ 是模板真源，daemon 内嵌副本必须一致（打包后的二进制从这里取）
+TEMPLATE_FILES = ["templates/kb/README.md"]
 KINDS = ("system", "user", "docker", "binary", "paths")
 SERVICE_MANAGERS = ("systemd-user", "systemd-system", "none")
 MERGE_FORMATS = ("json-merge", "toml-merge", "yaml-merge", "env-append")
@@ -135,6 +140,34 @@ def main() -> int:
             if step.get("installer") not in INSTALLERS:
                 print(f"❌ {rel}: install[{i}].installer 非法 {step.get('installer')!r}（只能是 {'/'.join(INSTALLERS)}）")
                 failed = True
+        uninstall = data.get("uninstall")
+        uninstall_steps = uninstall if isinstance(uninstall, list) else ([uninstall] if uninstall else [])
+        for step in uninstall_steps:
+            inst = step.get("installer")
+            if inst not in INSTALLERS + UNINSTALL_ONLY_INSTALLERS:
+                print(f"❌ {rel}: uninstall.installer 非法 {inst!r}")
+                failed = True
+            if inst in UNINSTALL_ONLY_INSTALLERS and not (step.get("files") or []):
+                print(f"❌ {rel}: {inst} 卸载必须列出我们放进去的 files")
+                failed = True
+            for f in step.get("files", []) or []:
+                if "/" in f or "\\" in f or f in (".", ".."):
+                    print(f"❌ {rel}: uninstall.files 只能是文件名（不许目录或 ..）：{f!r}")
+                    failed = True
+        # 数据安全：kind=paths 的组件卸载只能用 templates，且不许把目录当删除目标
+        if data.get("kind") == "paths" and data.get("uninstall"):
+            if (data.get("uninstall") or {}).get("installer") != "templates":
+                print(f"❌ {rel}: kind=paths 的组件卸载只能用 templates（否则会删用户笔记）")
+                failed = True
+        for i, tpl in enumerate(data.get("templates", []) or []):
+            src = tpl.get("from", "")
+            if not (root / "templates" / src).exists():
+                print(f"❌ {rel}: templates[{i}].from 指向不存在的模板 templates/{src}")
+                failed = True
+            to = tpl.get("to", "")
+            if "/" in to or "\\" in to or to in ("", ".", ".."):
+                print(f"❌ {rel}: templates[{i}].to 只能是文件名：{to!r}")
+                failed = True
         if not data.get("verify"):
             print(f"❌ {rel}: 没有验收判据（verify）")
             failed = True
@@ -191,6 +224,10 @@ def main() -> int:
             if any(ch in FORBIDDEN_ARG_CHARS for ch in arg):
                 print(f"❌ {rel}: service.args[{j}] 含 shell 元字符或空白：{arg!r}")
                 failed = True
+            for ph in re.findall(r"@[A-Z_]+@", arg):
+                if ph not in ARG_PLACEHOLDERS:
+                    print(f"❌ {rel}: service.args[{j}] 用了不允许的占位符 {ph!r}（只允许 {ARG_PLACEHOLDERS}）")
+                    failed = True
         if not (svc.get("env") or {}).get("PATH"):
             print(f"❌ {rel}: service.env.PATH 必须显式写出（user unit 不继承登录 shell 的 PATH）")
             failed = True
@@ -233,6 +270,20 @@ def main() -> int:
                 failed = True
         if not (configure.get("set") or {}):
             print(f"❌ {rel}: configure.set 不能为空")
+            failed = True
+
+    # 模板：仓库 templates/ 是真源，内嵌副本必须一字不差（打包后二进制只认内嵌那份）
+    for rel in TEMPLATE_FILES:
+        src = root / rel
+        embedded = root / "daemon/internal/stack/assets" / rel
+        if not src.exists():
+            print(f"❌ 缺模板：{rel}")
+            failed = True
+        elif not embedded.exists():
+            print(f"❌ 缺内嵌模板：{embedded.relative_to(root)}（跑 `just sync-recipes`）")
+            failed = True
+        elif src.read_bytes() != embedded.read_bytes():
+            print(f"❌ 内嵌模板与仓库模板不一致：{rel}\n   跑 `just sync-recipes` 后再提交")
             failed = True
 
     if failed:

@@ -110,7 +110,9 @@ func (e *ValidationError) Error() string {
 var (
 	idPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
 	// 点号路径：每段非空，只允许字母数字下划线连字符。
-	keyPattern         = regexp.MustCompile(`^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$`)
+	keyPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$`)
+	// env-append 的键就是环境变量名本身：单段、不能有点号（写成 a.b 会被当成名字含点的变量）
+	envNamePattern     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	placeholderPattern = regexp.MustCompile(`\{\{[^{}]*\}\}`)
 )
 
@@ -258,7 +260,12 @@ func (a *Agent) validate() error {
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		if !keyPattern.MatchString(k) {
+		if a.Configure.Format == FormatEnvAppend {
+			// 环境变量名：单段，不许点号。写 a.b 既不是合法变量名，也会被 M6 当成两段。
+			if !envNamePattern.MatchString(k) {
+				return &ValidationError{File: file, Field: "configure.set", Msg: "env-append 的键必须是环境变量名（单段，字母/下划线开头，如 GEMINI_API_KEY），不能写点号路径：" + k}
+			}
+		} else if !keyPattern.MatchString(k) {
 			return &ValidationError{File: file, Field: "configure.set", Msg: "键必须是点号路径或单个名字（字母数字下划线连字符）：" + k}
 		}
 		if err := checkValue(a.Configure.Set[k]); err != nil {

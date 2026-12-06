@@ -1,6 +1,8 @@
 import type {
+  StackAgentConfig,
   StackComponentStatus,
   StackPlanResponse,
+  StackService,
   StackStep,
   StackSummary,
   StackVerifyResult,
@@ -48,6 +50,29 @@ export function roleLabel(role: string): string {
     default:
       return role
   }
+}
+
+/**
+ * 「运行方式」一行：装完怎么常驻。env 只给键名——值一律不出现在这里
+ * （真机 magpie 的 unit 带 MAGPIE_WEB_KEY，界面与复制文本都不该带它）。
+ */
+export function serviceLine(service: StackService | undefined): string {
+  if (!service) return ''
+  if (service.manager === 'none') return '不需要服务管理器（容器自带 restart 策略，或这本身不是服务）'
+  const parts = [`${service.manager} ${service.unit}`]
+  if (service.exec) {
+    const args = service.args?.length ? ` ${service.args.join(' ')}` : ''
+    parts.push(`← ${service.exec}${args}`)
+  }
+  if (service.envKeys?.length) parts.push(`env: ${service.envKeys.join('、')}（值打码）`)
+  parts.push(service.enable ? 'enable --now' : '只写 unit 不 enable')
+  return parts.join(' · ')
+}
+
+/** 一份 agent 配置压成一行：写到哪个文件、按哪种方式合并 */
+export function agentConfigLine(agent: StackAgentConfig): string {
+  const keys = (agent.keys ?? []).map((kv) => `${kv.key} = ${kv.value}`).join('、')
+  return `${agent.path}（${agent.format}）${keys ? `：${keys}` : ''}`
 }
 
 /** 计划里一步的验收到行：带判据类型的一句人话（展开那一行时显示） */
@@ -164,11 +189,20 @@ export function planAsText(plan: StackPlanResponse): string {
       }`,
     )
     out.push(`   依赖：${s.dependsOn && s.dependsOn.length ? s.dependsOn.join(', ') : '—'}`)
+    const service = serviceLine(s.service)
+    if (service) out.push(`   运行：${service}`)
     if (s.verify && s.verify.length) {
       out.push('   验收：')
       for (const v of s.verify) out.push(`     · ${v}`)
     }
     if (s.notes) out.push(`   备注：${s.notes}`)
+    out.push('')
+  }
+
+  const agents = plan.agents ?? []
+  if (agents.length) {
+    out.push(`配置（把本机已装的 agent 接到网关，共 ${agents.length} 份；这是配置，不是安装步）`)
+    for (const a of agents) out.push(`  ${a.order}. ${a.title}（${a.id}）  ${agentConfigLine(a)}`)
     out.push('')
   }
 

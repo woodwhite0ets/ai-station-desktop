@@ -19,6 +19,7 @@ sync-recipes:
     cp recipes/*.json daemon/internal/stack/assets/recipes/
     cp recipes/stacks/*.json daemon/internal/stack/assets/recipes/stacks/
     cp agents/*.json daemon/internal/agents/assets/
+    cp templates/kb/README.md daemon/internal/stack/assets/templates/kb/README.md
     @echo "✅ 装配配方与 agent 配置已同步"
 
 # 仓库样例是唯一真源；内嵌副本必须一致，否则二进制里的模板会和文档分叉

@@ -81,7 +81,7 @@ func TestPlanViewTopoOrderAndDependencyRole(t *testing.T) {
 	if err != nil {
 		t.Fatalf("加载失败：%v", err)
 	}
-	view, err := set.PlanView("chatonly")
+	view, err := set.PlanView("chatonly", nil)
 	if err != nil {
 		t.Fatalf("出视图失败：%v", err)
 	}

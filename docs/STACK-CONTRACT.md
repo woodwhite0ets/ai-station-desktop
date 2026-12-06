@@ -94,17 +94,29 @@ agent 配置同理：`--agents <dir>` / `AI_STATION_AGENTS=<dir>`。
 }
 ```
 
-语义（M6 照此执行）：
+语义（M6 照此执行，逐条都是可实现的硬规则）：
 
-- `manager: systemd-user` —— 生成 `~/.config/systemd/user/<unit>.service`，然后
-  `systemctl --user daemon-reload && enable --now`；`systemd-system` 同理，写 `/etc/systemd/system/`。
-- `manager: none` —— 不靠服务管理器常驻（容器自带 `restart` 策略，或就是个目录）。
-- **`exec` 必须是绝对路径（或 `~` 展开后的绝对路径），不许裸命令名**。这不是洁癖：PR #18 复审实测过，
-  清空 PATH 后探测从 4/4 掉到 2/4——user unit 不继承登录 shell 的环境，裸名字能不能解析全看运气。
+- `manager: systemd-user` —— 生成 `~/.config/systemd/user/<unit>.service`；`systemd-system` 写 `/etc/systemd/system/`。
+- **`unit` 规范化**：配方允许 `orca-serve` 或 `orca-serve.service` 两种写法，M6 一律写
+  **`<unit>.service`**（已经带后缀就不重复加）。`plan` 对外显示的也是规范化后的名字，两种写法不会
+  出现两份不同的输出。
+- **`enable: true`** = 写完 unit 后 `systemctl --user daemon-reload && enable --now`（开机自起并立即启动）；
+  **`enable: false`** = 只写 unit + `daemon-reload`，**不 enable、不启动**（用户自己决定什么时候起）。
+  不存在「enable=false 就不写 unit」这第三种解释。
+- `manager: none` —— 不靠服务管理器常驻（容器自带 `restart` 策略，或这本身就不是服务）。
+- **`exec` 必须指向 `install` 真正落地的那个文件**：`release-binary` 装出来的东西 = `link` 指的路径，
+  `exec` 就得是同一个路径。装的和跑的不是同一个，等于没装。exec 必须是绝对路径（或 `~` 展开后的绝对路径），
+  **不许裸命令名**——PR #18 复审实测过，清空 PATH 后探测从 4/4 掉到 2/4（user unit 不继承登录 shell 的环境）。
+  路径里**不许出现 `..` 段**（`~/../../etc/passwd` 能绕过「只在自己家目录里写」的假设）。
 - **`env.PATH` 必须显式写出**。值是占位符 `"<启动时的 PATH>"`，M6 生成 unit 时替换成当时的 PATH：
   配方里写死别人的 PATH 会在另一台机器上错，不写则 exec 自己再去调 `git` / `node` 时直接失败。
+  **`env` 的值在 plan 的任何输出里都不出现**（`plan` / `--json` 只给键名，值一律打码）：真机上
+  magpie 的 unit 就带 `MAGPIE_WEB_KEY`，终端回滚缓冲与日志里不该有它。
 - `args` 里不允许空白与 shell 元字符（`;` `|` `$` `` ` `` 引号等）：args 本来就是分开的 argv，
   出现这些字符说明写的人脑子里还是 shell 字符串，加载阶段直接拒。
+- **args 里唯一允许的占位符是 `@LAN_ADDRESS@`**（本机局域网地址）。orca 的 LAN 配对需要
+  `--pairing-address <局域网地址>`，而这个地址不能写进仓库；M6 装配时替换，取不到时用 `127.0.0.1`
+  并在输出里说明「只本机能配对」。别的 `@…@` 一律拒绝。
 
 ### 2.2 `detect`：怎么判断它已经在本机（至少给一条）
 
@@ -186,16 +198,36 @@ v1 只有两个档：`minimal`（只有 `ai-stationd`，防呆）与 `orca`（�
 
 **合并语义（M6 照此执行）——这是整个契约里最危险的部分，逐条定死：**
 
-1. **只改 `set` 里点名的键**，其余原样保留（注释、顺序、缩进尽量保持）；
+1. **只改 `set` 里点名的键；未点名的键与值一律不动**。文本层面（注释、顺序、缩进）按格式分别定死，
+   **不写「尽量」**——「尽量」M6 没法实现，也没法验收：
+   - `json-merge`：严格 JSON（`encoding/json`）。**不接受 `//` 注释与尾逗号**，遇到就算「解析失败」
+     （规则 4），不猜、不剥注释。重写时缩进统一 2 空格、键顺序按库的顺序（不保证与原文一致），
+     所以**原文靠备份保留**，输出里要告知这一点。
+   - `toml-merge`：解析后重写，**注释与键顺序会丢**（M6 用标准库或最简单的写入器即可）。
+     这是明知的代价：写前备份，并在结果里输出一句「TOML 重写后注释会丢，原文在 <path>.bak-<时间戳>」。
+   - `yaml-merge`：同上，**注释、锚点、键顺序会丢**，同样备份 + 告知。
+   - `env-append`：**文本级追加两行**（`KEY=value`），不动任何既有行，所以注释天然保留；
+     同名键已存在且值相同就跳过（幂等），值不同则报冲突停手（不静默改用户的环境变量）。
 2. 写前**备份**成 `<path>.bak-<UTC 时间戳>`，模式 0600；
 3. **幂等**：目标键已是目标值就不写、不备份；
 4. **解析失败就停手**：文件存在但解析不出（JSON/TOML/YAML 坏）→ 报错并指出文件与行，
    **绝不「当空的」覆盖**；
-5. 文件不存在则创建（含父目录），模式 0600；
+5. 文件不存在则创建（含父目录），模式 0600。**文件已存在时的权限**：如果这次要写的值里含
+   `{{gateway.key}}`，先把文件权限收紧到 0600（原权限记进日志）——本机 `~/.gemini/.env` 就是 0644
+   且里面放着 key；不含 key 的值则**保持原权限**，不改用户已有文件的模式；
 6. 新键以**点号路径**表达（`env.ANTHROPIC_BASE_URL` = 在 `env` 对象里设子键）；
-   `env-append` 例外：键就是环境变量名本身（单段）；
-7. `{{gateway.baseUrl}}` / `{{gateway.key}}` 由装配时从 magpie 读出填充；
-   **`key` 绝不进日志、不进 `stack plan` 输出、界面只显示打码**。
+   `env-append` 例外：键就是环境变量名本身（**单段**，加载阶段校验，写 `a.b` 会被拒）；
+7. `{{gateway.baseUrl}}` / `{{gateway.key}}` 由装配时从 magpie 读出填充，**来源写死在这里**：
+   - **key**：`~/.config/magpie/caller-keys.json`（JSON 数组，条目形如
+     `{"id":…,"name":…,"lan":true,"secret":"…"}`）。选取规则：**`lan: true` 且 `secret` 非空的第一条**；
+     没有这种条目时取**第一条 `secret` 非空的**；一条都没有则报错停手。
+   - **权限校验**：该文件必须是当前用户所有、且 **mode 0600**（组/其他位必须为 0）。不满足就停手报错，
+     **不读内容、不降级**。
+   - **baseUrl**：`http://127.0.0.1:3425`（magpie 网关的默认端口；同一进程的 web 页面在 3430）。
+     配方 `service.args` 里若显式出现 `--gateway=<host:port>`，以它为准。
+   - **失败处理**：magpie 没装 / key 文件不存在 / 没有可用条目 → **只跳过 agent 接线**，在结果里说清
+     「服务装配完成，agent 未接线（原因）」；不因此把整次装配判失败。
+   - **`key` 绝不进日志、不进 `stack plan` 输出、界面只显示打码**。
 
 校验（加载阶段就拒，不静默降级）：
 
@@ -209,6 +241,10 @@ v1 只有两个档：`minimal`（只有 `ai-stationd`，防呆）与 `orca`（�
 **这一版只定形状**：6 份配方 + 加载与校验 + 在 `stack plan` 里以「配置」形态出现在尾部独立区块
 （**不是安装步**），**不写任何文件**。
 
+`agents` 区块**不随档位变化**：它描述的是「本机已装的 agent → 网关」这条接线，跟这一档装几件无关
+（`minimal` 档也会列）。所以它的前提是**网关得存在**：默认档 `orca` 里有 magpie；用别的档位时，
+要么自己已经有网关，要么先把这个档补上。
+
 ### 2.7 知识库的三种形态：默认零服务
 
 | 配方 | 形态 | 内容在哪 | 谁读得懂 |
@@ -218,15 +254,42 @@ v1 只有两个档：`minimal`（只有 `ai-stationd`，防呆）与 `orca`（�
 | `kb-memos` | docker，端口 5230 | SQLite（`memos-data` 卷） | **只走 API**，`rg` 读不到 |
 
 `kb` 的判据：`detect.dir` = 目录存在且至少 1 个 `.md`；`verify` = 目录可读。
-README 索引模板在 `templates/kb/README.md`，M6 建目录时复制进去。
 `.obsidian/` 不预建：Obsidian 打开目录会自己建。
+
+**索引模板是结构字段，不是 notes 里的一句话**：
+
+```json
+"templates": [ { "from": "kb/README.md", "to": "README.md" } ]
+```
+
+`from` 是内置模板名，模板文件被 `//go:embed` 进二进制（`ReadTemplate` 读得到，有测试钉住）——
+打包后在目标机器上没有源码树，只写在 notes 里的模板等于不存在。v1 只允许 `kind: paths` 的组件带模板。
+
+**卸载（这是最容易出数据事故的一步）：**
+
+- **通则：`kind: paths` 的组件，卸载永不删除用户数据。**
+- `kb` 的卸载用专门的 installer：
+
+  ```json
+  "uninstall": { "installer": "templates", "paths": ["~/ai-workstation/kb"], "files": ["README.md"] }
+  ```
+
+  - `files`：我们放进去的文件，**只有内容与内置模板逐字节一致时才删**（用户改过就是用户的）；
+  - `paths` 只用来**定位目录**并生成保留提示，**永不当删除目标**；
+  - 目录本身：只有删完模板后**仍然是空目录**才删；非空一律保留；
+  - 输出必须包含一句：**「知识库目录保留了你的笔记：<路径>」**。
+- `paths` installer（普通组件用）的语义仍然是「删这些路径」，但**不许**用在 `kind: paths` 的组件上
+  （加载阶段就拒），所以「删知识库目录」在结构上就写不出来。
+- `stack uninstall` 是本版新增的**只读预览**：把「会停什么、会删什么、会保留什么」摊开，不执行删除
+  （真删在 M6）。
 
 ## 3. CLI（M5 已实现，只读）
 
 ```sh
-ai-stationd stack list                     # 可用档位（--json 的字段与 GET /api/stack 的 availableStacks 同一份：id/title/desc/isDefault，见 docs/API-CONTRACT.md §13）
-ai-stationd stack plan  [--stack orca] [--recipes DIR] [--agents DIR] [--json]
-ai-stationd stack status [--stack orca] [--recipes DIR] [--json]
+ai-stationd stack list      [--recipes DIR] [--json]   # 可用档位（字段与 GET /api/stack 的 availableStacks 同一份，见 docs/API-CONTRACT.md §13）
+ai-stationd stack plan      [--stack orca] [--recipes DIR] [--agents DIR] [--json]
+ai-stationd stack status    [--stack orca] [--recipes DIR] [--json]
+ai-stationd stack uninstall [--stack orca] [--recipes DIR] [--json]   # 只读预览，不删任何东西
 ```
 
 - `plan`：打印有序步骤、安装方式、端口、体积、依赖、**运行方式（service）**、验收判据、备注；
@@ -234,10 +297,14 @@ ai-stationd stack status [--stack orca] [--recipes DIR] [--json]
   `--json` 给结构化同一份数据，agent 配置在 `agents` 字段里（与 `steps` 并列，不混入安装步）。
 - `status`：逐组件探测并列出证据（二进制路径 / unit 状态 / 容器状态 / 端口应答 / 版本）。
   退出码：`0` = 必需组件都在位；`1` = 有必需组件缺失或参数/配方错误；`2` = 用法错误。
+- `uninstall`：**只读预览**——按依赖倒序列出每个组件「会停什么 unit、会删什么、会保留什么」，
+  知识库那句「知识库目录保留了你的笔记：<路径>」必定出现。本版不执行删除（真删在 M6）。
 - 本版**没有 `apply`**：`ai-stationd stack apply` 直接返回用法错误（2），免得有人以为已经能一键装。
 - 同一份数据的 HTTP 面（桌面端「装配」页用）：`GET /api/stack` 与 `GET /api/stack/status`，
   形状见 `docs/API-CONTRACT.md` §13；`status` 在 HTTP 面有 10 秒缓存，`plan` 不缓存。
   两个端点都只读，与 CLI 共用 `BuildPlan` / `recipeStatus` / `Verify`，不另算一遍。
+  `GET /api/stack` 的每个 step 带 `service`（env 只有键名）、响应体带 `agents`（配置区块），
+  与 `stack plan --json` 是同一份数据——界面能看到「运行」与「配置」两类信息，不用另算。
 
 ## 4. 安全边界（不可协商）
 
@@ -257,6 +324,8 @@ ai-stationd stack status [--stack orca] [--recipes DIR] [--json]
    plan / status / 审计日志里一律打码。`agents/` 的 `{{gateway.key}}` 在 plan 输出里显示为 `***`——
    地址要看得见，key 不落回滚缓冲。
 5. **只动自己装的东西**：`uninstall` 只删配方里写明的路径/容器/包；不猜、不递归删。
+   **`kind: paths` 的组件（知识库）永不删用户数据**：卸载只能用 `templates` installer，
+   只删「我们放进去且内容仍是模板原样」的文件；目录非空就保留（契约 §2.7）。
 6. **幂等 + 可续跑**：每步先 `detect`，在位就跳过并打印「已在位」；失败非零退出，重跑从断点继续。
 
 ## 5. 与既有契约的关系
@@ -275,7 +344,7 @@ ai-stationd stack status [--stack orca] [--recipes DIR] [--json]
 | 阶段 | 内容 | 验收 |
 | --- | --- | --- |
 | **M5（已完成）** | 本文件 + `recipes/` + `stack list/plan/status` | 干净机器上 `plan` 出默认三件、`status` 如实报未安装；`go test ./...` 绿 |
-| **M6** | `apply`：受控执行器逐 step 幂等安装、超时重试、日志落 `~/.local/state/ai-station/`、失败非零；**并完成「串起来」两件事**：按 `service` 块生成 unit 并 `enable --now`、按 `agents/` 配方把已装 agent 接到网关 | 干净 `ubuntu:24.04` 容器里从零装到 `status` 全 ✓、`verify` 全过，且 `orca` / `magpie` 都在跑、任一 agent 能请求到模型 |
+| **M6** | `apply`：受控执行器逐 step 幂等安装、超时重试、日志落 `~/.local/state/ai-station/`、失败非零；**并完成「串起来」两件事**：按 `service` 块生成 unit（`@LAN_ADDRESS@` 与 `env.PATH` 在装配时替换）并按 `enable` 决定是否 `enable --now`、按 `agents/` 配方把已装 agent 接到网关（key 从 `~/.config/magpie/caller-keys.json` 取，0600 校验）| 干净 `ubuntu:24.04` 容器里从零装到 `status` 全 ✓、`verify` 全过，且 `orca` / `magpie` 都在跑、任一 agent 能请求到模型 |
 | **M7** | 桌面端「装配」页：选档 → plan 预览（含「配置」区块）→ 复制那条 sudo 命令 → 回来刷状态 | 界面能跑完一次真实装配 |
 
 M6 / M7 的具体参数不在本文件里写死：`apply` 的 CLI 形状、日志位置、审计字段、unit 模板的具体写法，
