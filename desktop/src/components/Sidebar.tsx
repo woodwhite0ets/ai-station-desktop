@@ -28,7 +28,7 @@ export function Sidebar({
 }: {
   page: PageKey
   onNavigate: (key: PageKey) => void
-  mode: 'live' | 'mock'
+  mode: 'live' | 'mock' | 'local'
   hostname: string
   uptimeSec: number
   version: string
@@ -79,9 +79,13 @@ export function Sidebar({
       <div className="border-t border-line px-4 py-3">
         <div className="mb-2 flex items-center justify-between">
           <span className="flex items-center gap-1.5">
-            <StatusDot state={mode === 'live' ? 'ok' : 'warn'} pulse={mode === 'live'} />
-            <span className={`mono text-[10px] tracking-[0.16em] ${mode === 'live' ? 'text-ok' : 'text-warn'}`}>
-              {mode === 'live' ? 'LIVE' : 'MOCK'}
+            <StatusDot state={mode === 'live' ? 'ok' : mode === 'local' ? 'skip' : 'warn'} pulse={mode === 'live'} />
+            <span
+              className={`mono text-[10px] tracking-[0.16em] ${
+                mode === 'live' ? 'text-ok' : mode === 'local' ? 'text-faint' : 'text-warn'
+              }`}
+            >
+              {mode === 'live' ? 'LIVE' : mode === 'local' ? 'LOCAL' : 'MOCK'}
             </span>
           </span>
           <button

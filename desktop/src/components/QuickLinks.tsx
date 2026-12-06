@@ -55,7 +55,7 @@ export function QuickLinks({
   stationHost,
 }: {
   links: LinksFile
-  mode: 'live' | 'mock'
+  mode: 'live' | 'mock' | 'local'
   probes: Record<string, LinkProbe>
   canOpen: boolean
   onSave: (next: LinksFile) => void
@@ -209,7 +209,11 @@ export function QuickLinks({
         </div>
         <div className="flex items-center gap-2">
           <span className="meta hidden sm:inline">
-            {mode === 'mock' ? '离线预览 · 改动存本地' : '已同步 daemon'}
+            {mode === 'live'
+              ? '已同步 daemon'
+              : mode === 'local'
+                ? '本机保存（未连工作站）'
+                : '离线预览 · 改动存本地'}
           </span>
           <button
             className={`cut border px-2.5 py-1 text-[12px] transition-colors ${

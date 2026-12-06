@@ -22,7 +22,7 @@ export function OverviewPage({
   overview: OverviewData
   services: ServicesResponse
   links: LinksFile
-  mode: 'live' | 'mock'
+  mode: 'live' | 'mock' | 'local'
   probes: Record<string, LinkProbe>
   onSaveLinks: (next: LinksFile) => void
 }) {
@@ -48,6 +48,17 @@ export function OverviewPage({
         }
       />
 
+      {mode === 'local' ? (
+        <div className="crop relative border border-line bg-panel px-4 py-6 text-center">
+          <p className="font-serif text-[13.5px] font-light text-ink">本机模式：只有启动台</p>
+          <p className="meta mt-2 leading-relaxed">
+            硬件水位、服务矩阵、自检都需要一台 Linux 工作站——没有就不显示，也不拿样例数据充数。
+            <br />
+            想接工作站：设置里填地址，或按 docs/BOOTSTRAP.md 一条命令把某台 Linux 变成工作站。
+          </p>
+        </div>
+      ) : null}
+
       <QuickLinks
         links={links}
         mode={mode}
@@ -58,6 +69,7 @@ export function OverviewPage({
         stationHost={stationHost()}
       />
 
+      {mode !== 'local' ? (
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1.15fr_1fr]">
         <Panel index="02" title="硬件水位" unit="HARDWARE" bodyClassName="py-5">
           <div className="flex flex-wrap items-start justify-around gap-6">
@@ -169,6 +181,7 @@ export function OverviewPage({
           </div>
         </Panel>
       </div>
+      ) : null}
 
       {opened ? <ServiceDrawer item={opened} onClose={() => setOpened(null)} /> : null}
 

@@ -67,6 +67,7 @@ export function SettingsPage({
       baseUrl: form.baseUrl.trim(),
       token: form.token.trim(),
       forceMock: form.forceMock,
+      localOnly: form.localOnly,
     })
     onSaved()
   }
@@ -123,11 +124,20 @@ export function SettingsPage({
             <label className="flex items-center gap-2 pt-1 text-[12.5px] text-muted">
               <input
                 type="checkbox"
+                checked={form.localOnly}
+                onChange={(e) => setForm((f) => ({ ...f, localOnly: e.target.checked }))}
+                className="h-3.5 w-3.5 accent-[#a9bcc3]"
+              />
+              只在本机当启动台用（不连工作站，也不显示任何样例指标）
+            </label>
+            <label className="flex items-center gap-2 text-[12.5px] text-muted">
+              <input
+                type="checkbox"
                 checked={form.forceMock}
                 onChange={(e) => setForm((f) => ({ ...f, forceMock: e.target.checked }))}
                 className="h-3.5 w-3.5 accent-[#a9bcc3]"
               />
-              强制离线预览（不请求 daemon，只用样例数据）
+              强制离线预览（用样例数据看界面长什么样）
             </label>
 
             <div className="flex flex-wrap items-center gap-2 border-t border-line pt-3">

@@ -108,6 +108,7 @@ export function SetupWizard({ onFinish }: { onFinish: () => void }) {
     baseUrl: mode === 'same-origin' ? '' : customUrl.trim(),
     token: token.trim(),
     forceMock: false,
+    localOnly: false,
   })
 
   const test = async () => {
@@ -187,7 +188,13 @@ export function SetupWizard({ onFinish }: { onFinish: () => void }) {
   }
 
   const startOffline = () => {
-    saveSettings({ baseUrl: '', token: '', forceMock: true })
+    saveSettings({ baseUrl: '', token: '', forceMock: true, localOnly: false })
+    finish()
+  }
+
+  // 只在本机用：不连工作站，启动台照常可用，其他页面如实显示「未连接」
+  const startLocalOnly = () => {
+    saveSettings({ baseUrl: '', token: '', forceMock: false, localOnly: true })
     finish()
   }
 
@@ -367,9 +374,14 @@ just release-daemon`}
             </div>
 
             <div className="mt-5 flex items-center justify-between border-t border-line pt-3">
-              <button onClick={startOffline} className="meta underline-offset-4 hover:text-muted hover:underline">
-                先不连，离线看看界面 ›
-              </button>
+              <div className="flex flex-wrap items-center gap-4">
+                <button onClick={startLocalOnly} className="meta underline-offset-4 hover:text-muted hover:underline">
+                  只在本机当启动台用 ›
+                </button>
+                <button onClick={startOffline} className="meta underline-offset-4 hover:text-muted hover:underline">
+                  先不连，离线看看界面 ›
+                </button>
+              </div>
               <button
                 onClick={goLinks}
                 disabled={!health}

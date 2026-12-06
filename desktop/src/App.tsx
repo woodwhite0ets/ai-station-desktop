@@ -94,6 +94,21 @@ export default function App() {
       />
 
       <main className="grid-bg min-w-0 flex-1 overflow-y-auto">
+        {station.mode === 'local' ? (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-line bg-panel/60 px-6 py-2">
+            <span className="mono text-[10px] tracking-[0.14em] text-faint">本机模式</span>
+            <span className="text-[12px] text-muted">
+              只当启动台用：不连工作站，所以没有硬件水位与服务矩阵（也不给你看假数据）
+            </span>
+            <button
+              className="mono ml-auto text-[11px] text-accent underline-offset-4 hover:underline"
+              onClick={() => setPage('settings')}
+            >
+              连工作站 ›
+            </button>
+          </div>
+        ) : null}
+
         {station.mode === 'mock' && station.error ? (
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-warn/30 bg-warn-dim px-6 py-2">
             <span className="mono text-[10px] tracking-[0.14em] text-warn">离线预览</span>

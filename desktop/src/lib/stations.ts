@@ -46,6 +46,6 @@ export function ensureCurrentStation(name?: string): Station[] {
 }
 
 export function switchStation(station: Station) {
-  saveSettings({ baseUrl: station.baseUrl, token: station.token, forceMock: false })
+  saveSettings({ baseUrl: station.baseUrl, token: station.token, forceMock: false, localOnly: false })
   localStorage.setItem(ACTIVE_KEY, station.id)
 }

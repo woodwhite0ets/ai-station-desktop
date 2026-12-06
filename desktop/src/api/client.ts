@@ -13,7 +13,13 @@ import type {
 
 const SETTINGS_KEY = 'ai-station.settings'
 
-export type Settings = { baseUrl: string; token: string; forceMock: boolean }
+export type Settings = {
+  baseUrl: string
+  token: string
+  forceMock: boolean
+  /** 只在本机当启动台用：不连工作站、不显示任何假指标 */
+  localOnly: boolean
+}
 
 /* 默认永远是同源（空字符串）：所有环境都按 /api/... 请求。
    本机开发由 vite 的 /api 代理转到 daemon；部署由 nginx 反代；
@@ -22,6 +28,7 @@ export const defaultSettings: Settings = {
   baseUrl: '',
   token: '',
   forceMock: false,
+  localOnly: false,
 }
 
 export function loadSettings(): Settings {
@@ -34,6 +41,7 @@ export function loadSettings(): Settings {
       baseUrl: typeof parsed.baseUrl === 'string' ? parsed.baseUrl : defaultSettings.baseUrl,
       token: typeof parsed.token === 'string' ? parsed.token : '',
       forceMock: parsed.forceMock === true,
+      localOnly: parsed.localOnly === true,
     }
   } catch {
     return { ...defaultSettings }

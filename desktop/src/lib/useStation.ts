@@ -10,7 +10,7 @@ import type {
   WireguardStatus,
 } from '../api/types'
 
-export type StationMode = 'live' | 'mock'
+export type StationMode = 'live' | 'mock' | 'local'
 
 export type StationState = {
   mode: StationMode
@@ -42,6 +42,8 @@ function writeLocalLinks(file: LinksFile) {
   localStorage.setItem(LINKS_LOCAL_KEY, JSON.stringify(file))
 }
 
+const emptyLinks: LinksFile = { groups: [{ id: 'local', title: '本机入口', items: [] }] }
+
 const initial: StationState = {
   mode: 'mock',
   health: mockHealth,
@@ -65,6 +67,20 @@ export function useStation() {
   const refresh = useCallback(async () => {
     if (inFlight.current) return
     const settings = loadSettings()
+    // 本机模式：只当启动台，不发任何请求，也不显示样例指标（避免假数据）
+    if (settings.localOnly) {
+      setState((s) => ({
+        ...s,
+        settings,
+        mode: 'local',
+        error: null,
+        loading: false,
+        lastSync: Date.now(),
+        services: { items: [] },
+        links: s.mode === 'local' ? s.links : (readLocalLinks() ?? emptyLinks),
+      }))
+      return
+    }
     if (settings.forceMock) {
       setState((s) => ({ ...s, settings, mode: 'mock', loading: false, error: null, lastSync: Date.now() }))
       return
