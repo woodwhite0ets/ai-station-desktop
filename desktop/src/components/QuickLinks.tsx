@@ -8,6 +8,7 @@ import { openExternalUrl } from '../lib/tauri'
 import { LinkEditor, type Draft } from './LinkEditor'
 import { StatusDot, type DotState } from './StatusDot'
 import type { LinkProbe } from '../lib/useLinkHealth'
+import { bumpUsage, loadUsage, sortByUsage, type UsageMap } from '../lib/linkUsage'
 
 const ICON_MAP: Record<string, typeof Terminal> = {
   terminal: Terminal,
@@ -67,6 +68,15 @@ export function QuickLinks({
 }) {
   const [hint, setHint] = useState<string | null>(null)
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
+  // 常用优先（默认开）；关掉就回到配置里的顺序
+  const [usageFirst, setUsageFirst] = useState(() => localStorage.getItem('ai-station.usageFirst') !== '0')
+  // 排序用「快照」：点击只落盘计数，不立刻重排——否则卡片会在鼠标底下跳走。
+  // 下次进入/切换数据时再按最新计数排序。
+  const [usage, setUsage] = useState<UsageMap>(() => loadUsage())
+
+  useEffect(() => {
+    if (usageFirst) setUsage(loadUsage())
+  }, [links, usageFirst])
   const emptyGroup = (): LinksFile => ({
     groups: [{ id: 'local', title: '本机入口', items: [] }],
   })
@@ -120,12 +130,19 @@ export function QuickLinks({
   const dragRef = useRef<{ groupId: string; index: number } | null>(null)
   const [dragOver, setDragOver] = useState<string | null>(null)
 
-  const flat = useMemo(
+  // 每组按使用频率排序（关闭开关则保持配置顺序）
+  const groupsView = useMemo(
     () =>
-      links.groups.flatMap((g) =>
-        g.items.map((item) => ({ groupId: g.id, item })),
-      ),
-    [links],
+      links.groups.map((g) => ({
+        ...g,
+        items: usageFirst ? sortByUsage(g.items, usage) : g.items,
+      })),
+    [links, usage, usageFirst],
+  )
+
+  const flat = useMemo(
+    () => groupsView.flatMap((g) => g.items.map((item) => ({ groupId: g.id, item }))),
+    [groupsView],
   )
 
   // Ctrl/Cmd + 1..9：按扁平顺序打开第 n 个入口
@@ -216,6 +233,17 @@ export function QuickLinks({
           <span className="meta">QUICK LINKS</span>
         </div>
         <div className="flex items-center gap-2">
+          <button
+            onClick={() => {
+              const next = !usageFirst
+              setUsageFirst(next)
+              localStorage.setItem('ai-station.usageFirst', next ? '1' : '0')
+            }}
+            className={`meta hidden sm:inline hover:text-ink ${usageFirst ? 'text-accent' : ''}`}
+            title="按点击次数排序；关掉则是配置里的顺序"
+          >
+            {usageFirst ? '常用优先' : '配置顺序'}
+          </button>
           <span className="meta hidden sm:inline">
             {mode === 'live'
               ? '已同步 daemon'
@@ -275,7 +303,7 @@ export function QuickLinks({
             {hint ? <p className="mono mt-3 text-[10.5px] text-warn">{hint}</p> : null}
           </div>
         ) : null}
-        {links.groups.map((group) => (
+        {groupsView.map((group) => (
           <div key={group.id}>
             <div className="mb-2 flex items-baseline gap-3">
               <h3 className="mono text-[11px] tracking-[0.16em] text-muted">{group.title}</h3>
@@ -333,7 +361,9 @@ export function QuickLinks({
                       href={item.url}
                       onClick={(e) => {
                         e.preventDefault()
-                        if (!editing && canOpen) openExternal(item.url)
+                        if (editing || !canOpen) return
+                        openExternal(item.url)
+                        bumpUsage(item.id) // 只记数，排序留给下次进入
                       }}
                       draggable={false}
                       className="scan-line relative block px-3 py-2.5"
@@ -354,15 +384,19 @@ export function QuickLinks({
                       <p className="mt-1 line-clamp-1 text-[11.5px] leading-[1.5] text-faint" title={item.desc ?? ''}>
                         {item.desc ?? item.url.replace(/^https?:\/\//, '')}
                       </p>
-                      <div className="mt-2 flex items-center justify-between">
+                      <div className="mt-1.5 flex items-center justify-between">
                         <span className="mono text-[10px] tracking-[0.1em] text-line-3">
                           {item.url.replace(/^https?:\/\//, '').split('/')[0]}
                         </span>
-                        {item.shortcut ? (
-                          <span className="mono border border-line px-1.5 py-0.5 text-[10px] text-faint">
-                            {item.shortcut}
-                          </span>
-                        ) : null}
+                        {(() => {
+                          const idx = flat.findIndex((f) => f.item.id === item.id && f.groupId === group.id)
+                          const hint = idx >= 0 && idx < 9 ? `Ctrl+${idx + 1}` : item.shortcut
+                          return hint ? (
+                            <span className="mono border border-line px-1.5 py-0.5 text-[10px] text-faint">
+                              {hint}
+                            </span>
+                          ) : null
+                        })()}
                       </div>
                     </a>
 
