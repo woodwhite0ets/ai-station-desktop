@@ -627,6 +627,15 @@ func mergeFlatText(old []byte, set map[string]string, format textFormat) ([]byte
 	text := string(old)
 	lines := strings.Split(text, "\n")
 
+	// 先把「配方本身错」的情况挡掉：点号路径在文本级合并里没有正确语义
+	// （把一个 a.b 当字面键名写进顶层，读的人会以为是嵌套）。
+	// 放在看文件内容之前：配方写错了，跟目标文件长什么样无关。
+	for _, key := range sortedKeys(set) {
+		if strings.Contains(key, ".") {
+			return nil, false, fmt.Errorf("键 %s 是点号路径：%s 的文本级合并只支持单段顶层键（不重写嵌套结构），停手，原文未改", key, map[textFormat]string{formatTOML: "TOML", formatYAML: "YAML"}[format])
+		}
+	}
+
 	pattern := tomlKeyPattern
 	if format == formatYAML {
 		pattern = yamlKeyPattern
@@ -683,22 +692,28 @@ func mergeFlatText(old []byte, set map[string]string, format textFormat) ([]byte
 	}
 	if len(appendKeys) > 0 {
 		insertAt := len(lines)
+		beforeTable := false
 		if format == formatTOML && tableStart < len(lines) {
+			// TOML：写在 [table] 之后就变成那个表的键了，所以必须插在表头之前。
 			insertAt = tableStart
+			beforeTable = true
 		}
 		// 收掉尾部空行，把新键插在最后一条有效行的后面。
 		for insertAt > 0 && strings.TrimSpace(lines[insertAt-1]) == "" {
 			insertAt--
 		}
 		var newLines []string
+		if insertAt > 0 && format == formatTOML {
+			newLines = append(newLines, "") // 与上面内容空一行（纯排版）
+		}
 		for _, key := range appendKeys {
 			newLines = append(newLines, renderKeyLine(key, set[key], format))
 		}
-		if insertAt > 0 && format == formatTOML {
-			newLines = append([]string{""}, newLines...)
+		if beforeTable && insertAt == tableStart {
+			// 表头前面原本一行空行都没有，补一行；原来就有空行的话让它留着，不重复补。
 			newLines = append(newLines, "")
 		}
-		lines = append(lines[:insertAt], append(newLines, lines[insertAt:]...)...)
+		lines = append(lines[:insertAt:insertAt], append(newLines, lines[insertAt:]...)...)
 		changed = true
 	}
 	if !changed {

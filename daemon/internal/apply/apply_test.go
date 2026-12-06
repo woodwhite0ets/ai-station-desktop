@@ -528,3 +528,153 @@ func fakeDetector(installed bool) *stack.Detector {
 		Home: "/home/u",
 	}
 }
+
+// ---------- toml / yaml：逐字保留（注释 / 缩进 / 空行 / 表） ----------
+
+// TestMergeFlatTextKeepsEveryOtherLineByteIdentical 是「只改点名的键」这句话的直接证据：
+// 除了被替换的那一行与被插入的新行，其余每一行都必须**逐字节**留在原位。
+func TestMergeFlatTextKeepsEveryOtherLineByteIdentical(t *testing.T) {
+	cases := []struct {
+		name   string
+		format textFormat
+		old    string
+		target string // 这次要改的键（文件里已经存在的那一个）
+		want   string
+	}{
+		{
+			name:   "toml 有注释/空行/缩进的多行数组/表",
+			format: formatTOML,
+			old: "# 顶部注释（要保留）\n" +
+				"model = \"gpt-5\"\n" +
+				"items = [\n" +
+				"  1,\n" +
+				"  2,\n" +
+				"]\n" +
+				"\n" +
+				"# 表前注释\n" +
+				"[profiles.fast]\n" +
+				"  model = \"cheap\"\n" +
+				"  timeout = 30\n",
+			target: "openai_base_url",
+			want:   "http://127.0.0.1:3425/backend-api/codex",
+		},
+		{
+			name:   "yaml 有注释/空行/缩进块",
+			format: formatYAML,
+			old: "# 顶部注释\n" +
+				"openai-api-base: http://old/v1\n" +
+				"openai-api-key: old-key\n" +
+				"\n" +
+				"read:\n" +
+				"  - README.md\n" +
+				"  - docs/*.md\n",
+			target: "openai-api-base",
+			want:   "http://127.0.0.1:3425/v1",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			out, changed, err := mergeFlatText([]byte(c.old), map[string]string{c.target: c.want}, c.format)
+			if err != nil {
+				t.Fatalf("不该失败：%v", err)
+			}
+			if !changed {
+				t.Fatal("应当报告改动")
+			}
+			oldLines := strings.Split(strings.TrimSuffix(c.old, "\n"), "\n")
+			newLines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+			// 结论要证的是「没有行被删、被改，只有新增 + 目标行被替换」：
+			// 把原文里除目标行以外的每一行按顺序在结果里找一个一字不差的原位。
+			var originals []string
+			for _, line := range oldLines {
+				if strings.HasPrefix(line, c.target) {
+					continue // 这一行允许被替换
+				}
+				originals = append(originals, line)
+			}
+			i := 0
+			for _, want := range originals {
+				found := false
+				for i < len(newLines) {
+					if newLines[i] == want {
+						found = true
+						i++
+						break
+					}
+					i++
+				}
+				if !found {
+					t.Fatalf("这行不见了或被改了：%q\n完整结果：\n%s", want, out)
+				}
+			}
+			// 目标键只出现一次（既没写出两行，也没把原来的留下）
+			n := 0
+			for _, line := range newLines {
+				if strings.HasPrefix(line, c.target) {
+					n++
+				}
+			}
+			if n != 1 {
+				t.Fatalf("目标键应当恰好出现一次，实际 %d 次：\n%s", n, out)
+			}
+			// 注释与缩进的具体断言（把「逐字保留」这句话钉住）
+			for _, must := range []string{"# 顶部注释", "  - README.md", "  timeout = 30", "  model = \"cheap\"", "  1,"} {
+				if strings.Contains(c.old, must) && !strings.Contains(string(out), must) {
+					t.Fatalf("这行必须原样保留：%q\n%s", must, out)
+				}
+			}
+		})
+	}
+}
+
+// TestMergeFlatTextIsIdempotentAfterAppend：第二次跑必须一个字节都不变（不重复追加、不重排）。
+func TestMergeFlatTextIsIdempotentAfterAppend(t *testing.T) {
+	old := "# 注释\nmodel = \"gpt-5\"\n\n[profiles.fast]\nmodel = \"cheap\"\n"
+	set := map[string]string{"model_provider": "magpie", "openai_base_url": "http://127.0.0.1:3425/x"}
+	out, changed, err := mergeFlatText([]byte(old), set, formatTOML)
+	if err != nil || !changed {
+		t.Fatalf("第一次应当写入：%v %v", err, changed)
+	}
+	out2, changed2, err := mergeFlatText(out, set, formatTOML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed2 || !bytes.Equal(out, out2) {
+		t.Fatalf("第二次必须幂等：\n第一次：\n%s\n第二次：\n%s", out, out2)
+	}
+}
+
+// TestMergeTOMLAppendPlacement 固定「新键落在表头之前、且结尾只有一个换行」这两件事。
+func TestMergeTOMLAppendPlacement(t *testing.T) {
+	old := "model = \"gpt-5\"\n\n[profiles.fast]\nmodel = \"cheap\"\n"
+	out, _, err := mergeFlatText([]byte(old), map[string]string{"model_provider": "magpie"}, formatTOML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "model = \"gpt-5\"\n\nmodel_provider = \"magpie\"\n\n[profiles.fast]\nmodel = \"cheap\"\n"
+	if string(out) != want {
+		t.Fatalf("插入位置/空行不对：\n实际：%q\n期望：%q", out, want)
+	}
+	// 没有表头时：接在最后一条内容后面，结尾保持一个换行
+	out2, _, err := mergeFlatText([]byte("model = \"gpt-5\"\n"), map[string]string{"model_provider": "magpie"}, formatTOML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want2 := "model = \"gpt-5\"\n\nmodel_provider = \"magpie\"\n"
+	if string(out2) != want2 {
+		t.Fatalf("没有表头时插入不对：\n实际：%q\n期望：%q", out2, want2)
+	}
+}
+
+// TestMergeFlatTextRejectsDottedKey：点号路径在文本级合并里没有正确语义，必须停手而不是写个字面键名。
+func TestMergeFlatTextRejectsDottedKey(t *testing.T) {
+	for _, format := range []textFormat{formatTOML, formatYAML} {
+		_, _, err := mergeFlatText([]byte("a = 1\n"), map[string]string{"env.A": "1"}, format)
+		if err == nil {
+			t.Fatalf("点号路径必须停手（format=%v）", format)
+		}
+		if !strings.Contains(err.Error(), "点号路径") {
+			t.Fatalf("错误要说清原因：%v", err)
+		}
+	}
+}

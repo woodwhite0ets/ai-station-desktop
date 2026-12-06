@@ -35,22 +35,36 @@
 
 1. **`recipes/orca.json` 原来的 verify 永远不可能通过**：它装的是 `orca-server-linux-*-tar.gz`（server-only 版），
    而 `GET /` 在这个 tarball 上一律 **404**（`orcad/out` 里只有 `cli` 与 `mobile-web`，没有 web 客户端 bundle）——
-   旧判据「http 200 且响应体含 `Orca Web`」只对**桌面版**安装成立。我改成 `tcp 6768` + `orca-ide --version`
-   （内置配方才允许 command 判据），并写进了配方 notes 与 §7.4。**这是数据面的改动，请确认**：
-   不改的话，干净机器上默认档永远装不绿。
+   旧判据「http 200 且响应体含 `Orca Web`」只对**桌面版**安装成立。已改成 `tcp 6768` + `orca-ide --version`
+   （内置配方才允许 command 判据），**为什么这么改**写进了配方 `notes`、`docs/STACK-CONTRACT.md` §7.4 与
+   `docs/API-CONTRACT.md` §13 的示例——一个永远不成立的 verify 会把每次安装都判成失败，比没有 verify 更糟；
+   端口证明它跑起来了，版本证明跑的是我们刚装的那个。
 2. **这台开发机不能直接跑 `apply`**：`~/.config/systemd/user/orca-serve.service` 与 `magpie.service` 是你自己维护的
-   （`/usr/bin/orca-ide`、带 `MAGPIE_WEB_KEY`），必然与配方渲染的不同，按契约 §2.1.1 会走「不覆盖 + 给差异」那条路
-   （第 5 条有 dry-run 的差异原文）。我**没有**在你的真实 HOME 上执行过写操作；真 systemd 的验证用的是临时探针 unit（验完已删并 daemon-reload）。
+   （`/usr/bin/orca-ide`、带 `MAGPIE_WEB_KEY`），必然与配方渲染的不同，apply 会走「不覆盖 + 给差异」（第 5-c 条有 dry-run 的差异原文）——**这是要的行为，不是缺陷**：
+   装配不该把你自己的 unit 悄悄换成配方版本。我**没有**在你的真实 HOME 上执行过写操作；真 systemd 的验证用的是临时探针 unit（验完已删并 daemon-reload）。
 3. 知识库（`kind=paths`，零服务）**不进服务清单**：清单条目必须有 `unit`，硬塞只会多一条永远「端口无应答」的噪声。
    契约没写这一点，我选了「只登记有 service 块的组件」，输出里说「2 条」（orca + magpie）。
-4. 容器没有公网出口（这台机器 ufw `FORWARD` 是 DROP，`172.17.0.0/16` 出不去）。为了**不动防火墙**，验收用**本地 TLS 镜像**顶替
-   GitHub Release：容器内 `/etc/hosts` 把 `github.com` 指到镜像容器，`SSL_CERT_FILE` 指向自签 CA。
-   下载/重试/sha256 校验/tar 剥顶层目录那段代码路径完全没变，只是字节来自本地。镜像与临时容器验收后已清理。
+4. 容器没有公网出口（这台机器 ufw `FORWARD` 是 DROP，`172.17.0.0/16` 出不去）。为了**不动防火墙**，验收用**本地 TLS 镜像**
+   顶替 GitHub Release：容器内 `/etc/hosts` 把 `github.com` 指到镜像容器，`SSL_CERT_FILE` 指向自签 CA，镜像里放的是
+   **从 GitHub 真下载下来的原始资产与官方 `sha256sums`/`SHA256SUMS`**。账要分两笔记：
+
+   **已真实验证（代码路径）**
+   - `release-binary` 的整条执行链：HTTPS 请求 → 200 → 读 body → 取 sha256 清单 → 解析 → 比对 → `tar.gz` 解包 → 剥顶层目录 → 建 `~/.local/bin/orca-ide` 符号链接 → `orca-ide --version` 能跑出 1.4.292；magpie 的裸 ELF 落 0755 后 `magpie --version` 出 0.1.5848。
+   - **sha256 是拿真实字节对真实官方清单比过的**（镜像里的 sum 文件是 GitHub 原件），不是跳过校验。
+   - TLS 握手本身也真跑（自签 CA 经 `SSL_CERT_FILE` 信任），不是明文 HTTP。
+
+   **未验证（真实 GitHub 端到端）**
+   - GitHub 侧的 DNS/TLS 链、`/releases/latest/download/` 的 **302 跳转到 objects.githubusercontent.com**、CDN 限速与中途断线后的重试时序、企业代理/证书拦截——这些**没有**在容器里经过真实 GitHub。
+   - 资产名与"上游确实有这几个文件"是在宿主机用 `gh api repos/stablyai/orca/releases/latest` / `repos/yetone/magpie/releases/latest` 核过的（`v1.4.292` / `v0.1.5847`、`orca-server-linux-x64.tar.gz`、`orca-server-sha256sums.txt`、`magpie-cli-linux-amd64`、`SHA256SUMS`），但容器内那几次下载打的是镜像。
+   - 结论：**"下载器在三重跳转/慢链路下的行为"没有实测**；首次真机装配时值得盯一眼第一步下载（`--dry-run` 会先打印完整 URL）。
 
 ## 四、验收（9 条，原始输出）
 
 环境：`ubuntu:24.04`，无 systemd、`/root` 干净，PATH=`/usr/local/bin:/usr/bin:/bin:/root/.local/bin`，
 二进制为 `CGO_ENABLED=0 go build -trimpath -ldflags "-s -w"`（linux/amd64）。
+**注意范围**：容器里 `https://github.com/...` 由本地 TLS 镜像应答（原因见第三节第 4 条）——
+下面「验收通过」指的是**我们的代码路径**（含 sha256 比对、解包、建链接、起服务、验收判据），
+**不是**「真实 GitHub 端到端」；两者别混成一句。
 
 ### 1) `stack apply --stack orca --dry-run` —— 全部步骤都打印，且没有任何副作用
 
@@ -511,6 +525,15 @@ apply exit=0
 | 所有审计日志里 key 明文次数 | `0`（两个日志文件都是 0） |
 | `settings.json` 里除点名的两个键外 | 其它键与值不变；原文留在 `settings.json.bak-<UTC>`（0600） |
 
+## 五、复审对照（针对四条意见的回应，便于逐条核对）
+
+| 你的意见 | 落在哪里 |
+| --- | --- |
+| ① orca 的 verify 改对了，配方 notes 与 §7.4 的说明要保留 | `recipes/orca.json` 的 `notes`（含「M6 实测（2026-12，干净 ubuntu:24.04）…」那段）、`docs/STACK-CONTRACT.md` §7.4 最后一行、`docs/API-CONTRACT.md` §13 示例，三处都在，且内嵌副本与仓库真源一致（`check-examples.py` 会拦住分叉） |
+| ② 报告要分开写「代码路径已验证」与「真实 GitHub 端到端未验证」 | 本报告第三节第 4 条（分两小节列清），第四节表头也补了范围声明，第五节再列一次「没被真实验证」 |
+| ③ 真 HOME 零写操作、临时探针 unit 验完即删；`apply` 走「不覆盖 + 给差异」是要的行为 | 第三节第 2 条（明确写成「要的行为，不是缺陷」）；`docs/STACK-CONTRACT.md` §7.3 也把这条固化成契约措辞 |
+| ④ 契约措辞要与实现逐字一致；toml/yaml 必须回答「注释会不会丢、缩进会不会变、有没有测试」 | 新增 `docs/STACK-CONTRACT.md` **§7.5**：逐条列出行为 + 对应测试（注释不丢、未点名行逐字节不变、插入位置、幂等、点号路径/多行值/同名键/看不出格式各自停手）；代码侧同步收紧了三条：点号路径改为**在解析文件之前**就停手、新键插入位置与结尾换行固定、空行不重复补 |
+
 ## 五、没做 / 留给下一步
 
 - **`desktop/` 一行没动**（装配页接线是下一步）。
@@ -519,4 +542,9 @@ apply exit=0
 - `install: manual` 的组件不执行（只计数 + 结束时提醒）；内置配方里没有走这条路径的，所以它是「有代码没数据」的状态。
 - 真机 `apply` 的完整流程没在你的 HOME 上跑过（见「三、发现的问题」第 2 条）：真 systemd 的 unit 生成/`enable --now`
   是拿渲染出来的 unit 原文单独验证的，`systemctl --user is-active orca-serve magpie` 是既有服务本来就 active。
+- **真实 GitHub 端到端没有验证**（见第三节第 4 条）：容器里下载打的是本地 TLS 镜像；302 跳转、CDN 限速、
+  中途断线的重试时序、代理/证书拦截这几段留给首次真机装配。
+- `toml-merge` / `yaml-merge` 的边界（注释不丢/缩进不动/写不了的形状停手）现在逐条写在
+  `docs/STACK-CONTRACT.md` §7.5，每一条都有对应用例；内置配方里只有 codex（TOML）与 aider（YAML）走这条路。
+
 

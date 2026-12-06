@@ -365,6 +365,7 @@ M6 落地后的实际形状（CLI、状态/日志文件、unit 模板、以及�
 - `detect` 在位 → 打印证据并**跳过 install**（不重复下载/解包），随后仍会走 service（补齐 unit）与 verify；
 - `verify` 不全绿 ⇒ 这个组件失败，**本次装配立即停**，依赖它的组件不再继续，退出码 `1`；
 - 全部 `install` 都是 `manual` 的组件：打印「人工」，**不算失败**，结束时单独提醒「人工 N 项」；
+  这类组件**不跑 service、也不跑 verify**（没有东西可验，跑了必然红——那等于用一个伪判据把装配判死）；
 - 失败组件**不会**出现在状态文件里（状态文件 = 已经验收通过的东西）。
 
 ### 7.2 状态与日志
@@ -402,12 +403,34 @@ WantedBy=default.target
 `@LAN_ADDRESS@` 取**默认路由那块网卡**的私有 IPv4（不是「排序第一个私有地址」：这台机器上 10.66.66.1 是隧道地址），
 取不到时用 `127.0.0.1` 并在输出里说明「只本机能配对」。
 
+**已有 unit 且内容不同 → 不覆盖，报错并给出行级差异**（`--dry-run` 下只提示「真跑会拒绝」，不判失败）。
+这是**要的行为，不是缺陷**：本机 `~/.config/systemd/user/{orca-serve,magpie}.service` 是主人自己维护的，
+装配不该悄悄把它换成配方版本。想用配方那一份，自己删掉或改一致，再重跑。
+
 ### 7.4 契约没写清、M6 必须自己定的三处（都写进代码注释与本表）
 
 | 情形 | M6 的选择 | 理由 |
 | --- | --- | --- |
 | 本机没有可用的 `systemd --user`（容器） | **明确降级**：不写 unit，直接按 `exec` + `args` 后台拉起（`Setsid` 脱离终端，日志与 pid 落在状态目录），输出里说明「不随开机自启」 | 契约只写了「systemd-user → 生成 unit」，没说本来就没有 systemd 时怎么办；不降级的话干净容器里 `apply` 必失败、也无法验收 |
-| `toml-merge` / `yaml-merge` | **文本级合并**：只改列 0 的顶层标量键（`key = value` / `key: value`），其余行（含注释、缩进、表）原样保留；目标键是多行/集合/下面带嵌套块、或同名键出现两次、或文件看不出是这种格式 → **停手并指出行号**，原文不动 | `go.mod` 零依赖是硬线，标准库没有 TOML/YAML；自己写完整解析器写坏了是用户配置的数据事故。文本级合并能证明「只改点名的键」，比「解析后重写」更保守（注释都不丢） |
+| `toml-merge` / `yaml-merge` | **文本级合并**（详见 §7.5）：只处理**单段、列 0** 的顶层标量键（`key = value` / `key: value`）；其余行（注释、空行、缩进、表）**逐字节保留**；写不了的形状一律**停手**、原文不动 | `go.mod` 零依赖是硬线，标准库没有 TOML/YAML；自己写完整解析器写坏了是用户配置的数据事故。文本级合并能证明「只改点名的键」，比「解析后重写」更保守（注释都不丢） |
 | `release-binary` 的 `tar.zst` / `tar.xz` | **加载能过、执行时明确拒绝**，提示改用 `bin` / `tar.gz` | 标准库没有 zstd/xz，调外部 `tar` 等于把「能不能装」押在目标机器装了什么；宁可说清楚 |
 | `orca` 配方的 `verify` 原来是「`GET /` 200 且响应体含 `Orca Web`」 | M6 实测后改成 **`tcp 6768` + `orca-ide --version`** | server-only tarball 的 `orcad` 只提供 WS 中继（`GET /` 一律 404，`orcad/out` 里只有 `cli` 与 `mobile-web`），旧判据只对桌面版安装成立、对这条配方装出来的东西**永远不成立**——不改就会在干净机器上永远装配失败 |
 
+
+### 7.5 `toml-merge` / `yaml-merge` 的准确边界（逐条对应代码与测试）
+
+实现：`daemon/internal/apply` 的 `mergeFlatText`；测试：`mergeFlatText*` 系列（下表的每一行都有对应用例）。
+
+| 行为 | 具体是什么 | 测试 |
+| --- | --- | --- |
+| 注释 | **不会丢**（只替换点名的整行、其余行不碰） | `TestMergeTOMLKeepsCommentsAndOtherLines`、`TestMergeYAMLUpdatesOnlyPointedKey`、`TestMergeFlatTextKeepsEveryOtherLineByteIdentical` |
+| 缩进 | 未点名的行**一个字节都不变**（含缩进的数组元素、嵌套块、表里的键）；被点名的行重写成列 0 的 `key = value` / `key: value`，缩进的同名行不算目标（不会被改） | 同上 |
+| 键的顺序 | 未点名的行保持原顺序；新键插在「最后一条顶层内容之后」：TOML 在**第一个 `[table]` 之前**（写在表后面会变成那个表的键），YAML 在文末 | `TestMergeTOMLAppendPlacement` |
+| 幂等 | 第二次跑一个字节都不变（不重复追加、不重排） | `TestMergeFlatTextIsIdempotentAfterAppend` |
+| 点号路径（`env.A`） | **停手**并说明「文本级合并只支持单段顶层键」——把 `a.b` 当字面键名写进顶层是错的语义，不猜 | `TestMergeFlatTextRejectsDottedKey` |
+| 目标键的值是多行 / 集合 / 下面带嵌套块 | **停手**，错误里给键名与行号 | `TestMergeYAMLRefusesNestedBlock`（`第 1 行`） |
+| 同名键出现两次 | **停手**，错误里给两处行号 | `TestMergeTOMLRefusesDuplicateKey` |
+| 文件看不出是这种格式 | **停手**，不往陌生文件里追加（这种情况没有「具体某一行」可指，错误里不撒谎说行号） | `TestMergeFlatTextRefusesWrongFormat` |
+| 空文件 | 直接写出（`TestMergeFlatTextCreatesWhenEmpty`） | — |
+
+一句话：**注释不丢、缩进不动、只改点名的键；写不了的形状停手并给行号，绝不猜。**
