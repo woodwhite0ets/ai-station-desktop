@@ -919,13 +919,16 @@ func (e environment) checkSudoRule(p Probes) Check {
 
 	switch {
 	case grant.all:
-		detail := "提权规则比需要的更宽：sudo -n -l 里有 NOPASSWD: ALL（整机免密 root），这份窄规则等于白装"
+		// 这台机器本来就有整机免密 root：本前提不存在（skip），但要把 code 说成 wider，
+		// 免得动作目录把它当成「规则已装」。也不压 ready —— 这条 warn 按建议做也消不掉。
+		detail := "本机用户本来就有整机免密 root（sudo -n -l 里有 NOPASSWD: ALL）：这份窄规则不会增加任何限制，可以跳过"
 		if others := len(grant.commands) + len(grant.wildcard); others > 0 {
 			detail += "；另有 " + strconv.Itoa(others) + " 条免密条目"
 		}
-		c.Status = StatusWarn
+		c.Status = StatusSkip
 		c.Code = "wider"
 		c.Detail = detail
+		c.Fix = &Fix{Summary: "不需要处理：本机已有整机免密 root，最小规则没有额外价值；想让它真正起作用，得先把那条 NOPASSWD: ALL 从 sudoers 里删掉（那是另一件事）"}
 	case grant.alias:
 		c.Status = StatusOK
 		c.Code = "installed"
@@ -936,11 +939,13 @@ func (e environment) checkSudoRule(p Probes) Check {
 		c.Code = "wider"
 		c.Detail = "提权规则比需要的更宽：多出 " + strings.Join(limitList(wildcardCovering), "、") +
 			"（通配覆盖了本规则要的命令）；请只保留 " + want.Path + " 里那几条固定命令"
+		c.Fix = &Fix{Summary: "把 /etc/sudoers.d/ 里多余的通配免密条目删掉或收窄，只留项目那几条固定命令；不打算收窄就忽略本项（不影响四个动作可用）"}
 	case len(extras) > 0:
 		c.Status = StatusWarn
 		c.Code = "wider"
 		c.Detail = "提权规则比需要的更宽：多出 " + strings.Join(limitList(extras), "、") +
 			"；请只保留 " + want.Path + " 里那几条固定命令（多出来的也可能是本机以前装的其它免密规则，核对后再决定）"
+		c.Fix = &Fix{Summary: "核对上面多出来的免密条目：与本项目无关就删掉/收窄；确认是自己要的权限就忽略本项（不影响四个动作可用）"}
 	case fileExists && len(grant.commands) == 0 && len(grant.wildcard) == 0:
 		c.Status = StatusWarn
 		c.Code = "stale"
@@ -1040,10 +1045,14 @@ type sudoGrant struct {
 
 // parseSudoGrant 只关心 NOPASSWD 条目：带密码的既有 sudo 权限（发行版默认的
 // 「sudo 组 ALL」）不在本检查的判定范围内，否则每台正常主机都会误报「更宽」。
+//
+// 先做折行合并：sudo 会按终端宽度把长命令列表折成多行（续行缩进更深、续行里没有
+// "NOPASSWD:" 标记）。不合并就会把「已经装好的规则」判成只认出两条 → skip/missing，
+// 用户按提示装完仍然不行（复审实测的 B11）。
 func parseSudoGrant(out, alias string) sudoGrant {
 	var g sudoGrant
 	const marker = "NOPASSWD:"
-	for _, line := range strings.Split(out, "\n") {
+	for _, line := range joinSudoLines(out) {
 		idx := strings.Index(line, marker)
 		if idx < 0 {
 			continue
@@ -1067,6 +1076,46 @@ func parseSudoGrant(out, alias string) sudoGrant {
 		}
 	}
 	return g
+}
+
+// joinSudoLines 把 sudo -l 的折行还原成逻辑行。
+//
+// 规则：sudo 把「(runas) 命令列表」排在 4 个空格，把折行的续行排在 8 个空格；
+// 部分发行版/终端宽度下续行也可能只有 4 个空格——所以再加一条：上一行是 NOPASSWD
+// 条目且以逗号结尾时，任何缩进行都算续行。
+func joinSudoLines(out string) []string {
+	var logical []string
+	for _, raw := range strings.Split(out, "\n") {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		if len(logical) > 0 && isSudoContinuation(raw, logical[len(logical)-1]) {
+			logical[len(logical)-1] += " " + strings.TrimSpace(raw)
+			continue
+		}
+		logical = append(logical, raw)
+	}
+	return logical
+}
+
+// isSudoContinuation 判断这一行是不是上一条权限条目的折行续行。
+func isSudoContinuation(line, prev string) bool {
+	indent := 0
+	for _, r := range line {
+		if r != ' ' && r != '\t' {
+			break
+		}
+		indent++
+	}
+	if indent == 0 {
+		return false
+	}
+	// 续行比条目行更深（sudo 常规是 8 空格 vs 4 空格）。
+	if indent >= 8 {
+		return true
+	}
+	// 兜底：上一行是 NOPASSWD 条目且以逗号结尾（说明列表没结束）。
+	return strings.Contains(prev, "NOPASSWD:") && strings.HasSuffix(strings.TrimSpace(prev), ",")
 }
 
 // sameCommandSet 判断 sudo -l 里展开出来的命令集合与我们要的完全一致。

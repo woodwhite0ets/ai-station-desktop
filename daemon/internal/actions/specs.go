@@ -263,9 +263,13 @@ func privilegedPlan(env Env) Plan {
 	if err != nil {
 		return Plan{Blocked: err.Error()}
 	}
-	if env.Privilege.Mode == PrivilegeRule && env.Privilege.Status == "ok" {
+	switch env.Privilege.Mode {
+	case PrivilegeInstalled:
 		return Plan{Skip: true, SkipReason: "提权规则已装且与当前生成一致（sha256 " + rule.ShortSHA() +
 			"…）；要重新生成，先 " + rule.RevertCommand}
+	case PrivilegeWider:
+		return Plan{Skip: true, SkipReason: "这台机器的用户本来就能免密执行任意命令（sudo -n -l 里有更宽的免密条目）：" +
+			"这份最小规则没有额外价值，可以跳过；确实想让它生效，得先收窄 /etc/sudoers.d/ 里更宽的免密规则"}
 	}
 	return Plan{Steps: []Step{{
 		Title: "生成 sudoers 片段（不写盘、不安装）",

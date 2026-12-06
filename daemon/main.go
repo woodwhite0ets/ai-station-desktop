@@ -244,10 +244,44 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("PUT /api/links", s.handleLinksPut)
 	mux.HandleFunc("GET /api/manifest", s.handleManifestGet)
 	mux.HandleFunc("PUT /api/manifest", s.handleManifestPut)
-	return s.cors(s.auth(mux))
+	// 顺序：CORS（处理预检）→ 跨站守卫（所有非 GET/HEAD）→ 鉴权 → 路由。
+	// 守卫放在鉴权之前：跨站请求无论带不带 token 都先被拒，也不会泄露「token 对不对」。
+	return s.cors(s.sameOriginGuard(s.auth(mux)))
 }
 
 // ---------- 中间件 ----------
+
+// sameOriginGuard 是契约 §12 的跨站守卫：**所有非 GET/HEAD 请求**都要过三关。
+//
+//  1. Content-Type 必须是 application/json（跨站页面的「简单请求」发不出这个类型，
+//     带它必然触发预检，预检被 CORS 中间件拒）；
+//  2. Origin 存在时必须在 allowedOrigins 里，且不能是 null；
+//  3. Sec-Fetch-Site 存在时只能是 same-origin / none。
+//
+// GET/HEAD 不动：读接口没有副作用，且预检/探测依赖它们。
+func (s *server) sameOriginGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if err := requireJSONContentType(r); err != nil {
+			writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{
+				"error":  err.Error(),
+				"detail": "改状态的接口（POST/PUT/PATCH/DELETE）只接受 Content-Type: application/json；跨站表单/简单请求一律 415。",
+			})
+			return
+		}
+		if err := s.guardCrossSite(r); err != nil {
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error":  err.Error(),
+				"detail": "只接受同源页面或原生客户端（curl / 桌面端）的请求；网页跨站调用一律拒绝。",
+			})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
 
 // auth：设置 Token 时只认 Bearer；未设置时只允许回环地址访问（契约要求）。
 func (s *server) auth(next http.Handler) http.Handler {
@@ -473,8 +507,8 @@ func (s *server) handleActions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.acts.Catalog())
 }
 
-// handleActionRun 执行一个动作。顺序固定：404（查不到）→ 415（Content-Type 不对）
-// → 403（跨站守卫）→ 400（缺 confirm）→ 403（来源不是本机，在 actions.Run 里判）
+// handleActionRun 执行一个动作。判定顺序：中间件先做 415（Content-Type）/403（跨站守卫），
+// 进到 handler 之后是 404（查不到）→ 400（缺 confirm）→ 403（来源不是本机，在 actions.Run 里判）
 // → 409（有动作在跑 / 现在不能执行）→ 200（执行事实）。
 func (s *server) handleActionRun(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
@@ -485,23 +519,7 @@ func (s *server) handleActionRun(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	// 跨站防护的第一层：只接受 JSON 请求体。跨站页面发不出这个 Content-Type
-	// （会触发预检，预检被 cors 中间件拒），所以简单请求（text/plain）到不了执行面。
-	if err := requireJSONContentType(r); err != nil {
-		writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{
-			"error":  err.Error(),
-			"detail": "改系统的接口只接受 Content-Type: application/json；跨站表单/简单请求一律 415。",
-		})
-		return
-	}
-	// 第二、三层：Origin 白名单 + Sec-Fetch-Site。
-	if err := s.guardCrossSite(r); err != nil {
-		writeJSON(w, http.StatusForbidden, map[string]string{
-			"error":  err.Error(),
-			"detail": "只接受同源页面或原生客户端（curl / 桌面端）的请求；网页跨站调用一律拒绝。",
-		})
-		return
-	}
+	// 跨站三层守卫与 JSON 请求体校验已经在 sameOriginGuard 中间件里做完（契约 §12）。
 	body, err := readLimited(r, 4<<10)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())

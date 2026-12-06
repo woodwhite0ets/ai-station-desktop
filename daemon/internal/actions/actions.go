@@ -22,6 +22,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -131,8 +132,11 @@ type Env struct {
 	Executable func() (string, error)
 	// Hostname 是 sudoers 片段里主机字段的值（写本机主机名，不写 ALL）。
 	Hostname func() (string, error)
-	Rand     io.Reader
-	Now      func() time.Time
+	// Lstat / EvalSymlinks 用于「这个路径能不能进 root 免密规则」的所有权校验。
+	Lstat        func(string) (os.FileInfo, error)
+	EvalSymlinks func(string) (string, error)
+	Rand         io.Reader
+	Now          func() time.Time
 	// UnitPath 是 enable.autostart 写的单元文件；生产是固定路径，测试可换。
 	UnitPath string
 	// Privilege 是这次调用的提权状态（root / rule / none），由 Service 从体检推导后注入；
@@ -165,6 +169,12 @@ func (e Env) withDefaults() Env {
 	}
 	if e.Hostname == nil {
 		e.Hostname = os.Hostname
+	}
+	if e.Lstat == nil {
+		e.Lstat = os.Lstat
+	}
+	if e.EvalSymlinks == nil {
+		e.EvalSymlinks = filepath.EvalSymlinks
 	}
 	if e.Rand == nil {
 		e.Rand = defaultRand
@@ -275,17 +285,19 @@ type Verifier interface {
 	Recheck(id string, cfg *settings.Config) (CheckSnapshot, bool)
 }
 
-// 提权状态（契约 §11）：三种取值就是 GET /api/actions 里 privilege.mode 的全部可能。
+// 提权状态（契约 §11）：四种取值就是 GET /api/actions 里 privilege.mode 的全部可能。
 const (
-	PrivilegeRoot = "root" // 进程本身就是 root
-	PrivilegeRule = "rule" // 用户装了一次性提权规则，走 sudo -n --
-	PrivilegeNone = "none" // 没有规则，也只能给出命令
+	PrivilegeRoot      = "root"      // 进程本身就是 root
+	PrivilegeInstalled = "installed" // 用户装了一次性提权规则，且与当前生成一致
+	PrivilegeWider     = "wider"     // 这台机器的用户本来就能免密跑更多东西（例如 NOPASSWD: ALL）
+	PrivilegeMissing   = "missing"   // 没有可用的规则，只能给出命令
 )
 
 // Privilege 是「凭什么能提权」的结论。
 type Privilege struct {
 	Mode   string
-	Status string // 体检 sudo-rule 的 status（root 模式下固定 ok）
+	Status string // 体检 sudo-rule 的 status
+	Code   string // 体检 sudo-rule 的 code（installed / wider / stale / missing）
 	Detail string
 }
 
@@ -297,20 +309,29 @@ type PrivilegeView struct {
 
 // privilegeOf 从「进程 euid + 体检 sudo-rule 结论」推导提权状态。
 //
-// warn 仍然算 rule：规则可能更宽或与当前生成的不同，但 sudo -n 能不能跑不能靠猜，
-// 真跑挂了会在执行时以 ok:false + 原始 stderr 说明（不吞输出）。
+// 四态分开是有原因的：「规则已装」和「你本来就有整机免密 root」是两件完全不同的事，
+// 后者并不需要这份最小规则（它不增加任何限制），界面上必须说清楚。
 func privilegeOf(euid int, ck CheckSnapshot, found bool) Privilege {
 	if euid == 0 {
-		return Privilege{Mode: PrivilegeRoot, Status: "ok", Detail: "daemon 本身以 root 运行，直接执行，不需要提权规则"}
+		return Privilege{Mode: PrivilegeRoot, Status: "ok", Code: "installed",
+			Detail: "daemon 本身以 root 运行，直接执行，不需要提权规则"}
 	}
 	if !found {
-		return Privilege{Mode: PrivilegeNone, Detail: "体检里没有 sudo-rule 这一项，无法判断提权规则是否可用"}
+		return Privilege{Mode: PrivilegeMissing,
+			Detail: "体检里没有 sudo-rule 这一项，无法判断提权规则是否可用"}
 	}
-	switch ck.Status {
-	case "ok", "warn":
-		return Privilege{Mode: PrivilegeRule, Status: ck.Status, Detail: ck.Detail}
-	default:
-		return Privilege{Mode: PrivilegeNone, Status: ck.Status, Detail: ck.Detail}
+	switch ck.Code {
+	case "installed":
+		return Privilege{Mode: PrivilegeInstalled, Status: ck.Status, Code: ck.Code, Detail: ck.Detail}
+	case "wider":
+		return Privilege{Mode: PrivilegeWider, Status: ck.Status, Code: ck.Code,
+			Detail: "这台机器的用户本来就能免密执行任意命令（sudo -n -l 里有 NOPASSWD: ALL 或更宽的免密条目）：" +
+				"本功能的最小规则不会增加任何限制，可以跳过。体检原文：" + ck.Detail}
+	default: // stale / missing / 空 code
+		if ck.Status == "ok" {
+			return Privilege{Mode: PrivilegeInstalled, Status: ck.Status, Code: ck.Code, Detail: ck.Detail}
+		}
+		return Privilege{Mode: PrivilegeMissing, Status: ck.Status, Code: ck.Code, Detail: ck.Detail}
 	}
 }
 
@@ -480,7 +501,7 @@ func (sp Spec) view(env Env, checks map[string]CheckSnapshot) Action {
 		a.Available, a.BlockedReason = false, plan.Blocked
 	case plan.Skip:
 		a.Available, a.BlockedReason = false, plan.SkipReason
-	case sp.NeedsRoot && env.Privilege.Mode == PrivilegeNone:
+	case sp.NeedsRoot && env.Privilege.Mode == PrivilegeMissing:
 		// 没有提权通道就别让按钮亮起来：daemon 从不自己提权。
 		a.Available = false
 		a.BlockedReason = "没有可用的提权规则（" + env.Privilege.Detail + "）：动作 enable.privileged 会给你一条 sudo 命令，装好之后这条才能一键执行"
@@ -523,8 +544,10 @@ func privilegeSuffix(mode string) string {
 	switch mode {
 	case PrivilegeRoot:
 		return "；提权状态：进程本身是 root"
-	case PrivilegeRule:
+	case PrivilegeInstalled:
 		return "；提权状态：已装提权规则（sudo -n）"
+	case PrivilegeWider:
+		return "；提权状态：本机本来就有更宽的免密权限（sudo -n 可用，不需要这份最小规则）"
 	default:
 		return "；提权状态：未装提权规则（见动作 enable.privileged）"
 	}

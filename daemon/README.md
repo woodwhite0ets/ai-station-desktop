@@ -26,10 +26,12 @@ curl -s 127.0.0.1:7777/api/health
   主机名），用户自己 `sudo install …` 装一次；之后需要 root 的动作才走 `sudo -n -- <固定 argv>`。本进程**没有**
   任何写 `/etc/sudoers.d` 的代码路径（`go test` 有源码扫描用例守着），也没有 setuid。
 - **非 root 且不装规则 = 刻意降级**：推荐按 `packaging/ai-stationd.service` 用工作站用户运行，那时 `install.*` 与
-  `enable.autostart` 恒为 `available: false`（`privilege.mode = none`），只给出可以手工粘贴的命令。想一键装包，
+  `enable.autostart` 恒为 `available: false`（`privilege.mode = missing`），只给出可以手工粘贴的命令。想一键装包，
   要么装一次规则，要么用 root 起 daemon。
 - **反代部署要配两件事**：转发 `X-Forwarded-For`（否则「只允许本机」的门失效，token 成为唯一防线），
-  以及把网页 Origin 写进 `allowedOrigins`（否则动作接口对浏览器一律 403）。
+  以及把网页 Origin 写进 `allowedOrigins`（否则所有改状态的接口对浏览器一律 403）。
+- **跨站守卫是中间件**（契约 §12）：所有非 GET/HEAD 请求都要求 `Content-Type: application/json` + `Origin`
+  在白名单里（不许 `null`）+ `Sec-Fetch-Site` 只能是 `same-origin`/`none`，不只 `/api/actions`。
 - 无端口可探的服务（UDP-only / oneshot）用单元状态作探活信号。
 - `wg show` 第一行含接口私钥，解析后立即丢弃，结构体与 JSON 都没有该字段（单测断言不泄漏）。
 - `PUT /api/links` 校验结构（必填字段、id 唯一、只允许 `http/https`）+ 同目录临时文件原子替换。

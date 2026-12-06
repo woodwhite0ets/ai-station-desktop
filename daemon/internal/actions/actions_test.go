@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -89,6 +90,35 @@ func (f *fakeRunner) called() [][]string {
 	return out
 }
 
+// fakeSystemPath 用确定性的「root 所有的系统路径」替身，让测试不依赖宿主机上真的有什么：
+// 目录链 / /usr /usr/bin /usr/local/bin /opt 都是 root:root 0755，里面的文件是 root:root 0755。
+func fakeSystemPath(p string) (os.FileInfo, bool) {
+	switch p {
+	case "/", "/usr", "/usr/local", "/usr/local/bin", "/usr/bin", "/opt", systemdRunDirPath:
+		return rootInfo{dir: true, mode: os.ModeDir | 0o755, uid: 0}, true
+	}
+	for _, prefix := range []string{"/usr/bin/", "/usr/local/bin/", "/opt/"} {
+		if strings.HasPrefix(p, prefix) && !strings.Contains(p[len(prefix):], "/") {
+			return rootInfo{mode: 0o755, uid: 0}, true
+		}
+	}
+	return nil, false
+}
+
+// rootInfo 是可控 uid / mode 的 FileInfo（所有权校验要用）。
+type rootInfo struct {
+	dir  bool
+	mode os.FileMode
+	uid  uint32
+}
+
+func (r rootInfo) Name() string       { return "x" }
+func (r rootInfo) Size() int64        { return 4096 }
+func (r rootInfo) Mode() os.FileMode  { return r.mode }
+func (r rootInfo) ModTime() time.Time { return time.Time{} }
+func (r rootInfo) IsDir() bool        { return r.dir }
+func (r rootInfo) Sys() any           { return &syscall.Stat_t{Uid: r.uid} }
+
 type fakeDirInfo struct{}
 
 func (fakeDirInfo) Name() string       { return "systemd" }
@@ -152,13 +182,21 @@ func newHarness(t *testing.T) *harness {
 			return os.ReadFile(p)
 		},
 		Stat: func(p string) (os.FileInfo, error) {
-			if p == systemdRunDirPath {
-				return fakeDirInfo{}, nil
+			if fi, ok := fakeSystemPath(p); ok {
+				return fi, nil
 			}
 			return os.Stat(p)
 		},
-		Geteuid: func() int { return 0 },
-		Getenv:  func(string) string { return "" },
+		Lstat: func(p string) (os.FileInfo, error) {
+			if fi, ok := fakeSystemPath(p); ok {
+				return fi, nil
+			}
+			return os.Lstat(p)
+		},
+		// 默认「没有符号链接」；符号链接相关用例自己覆盖。
+		EvalSymlinks: func(p string) (string, error) { return p, nil },
+		Geteuid:      func() int { return 0 },
+		Getenv:       func(string) string { return "" },
 		LookupUser: func() (string, string, string, string, error) {
 			return "tester", "1000", "/home/tester", "tester", nil
 		},
@@ -182,6 +220,17 @@ func sudoBins() func(string) (string, error) {
 			return "/usr/bin/" + bin, nil
 		case "systemctl":
 			return "/usr/bin/systemctl", nil
+		}
+		return "", exec.ErrNotFound
+	}
+}
+
+// pkgBins 只解析包管理器与 systemctl（curl/node/git 仍然没装）。
+func pkgBins() func(string) (string, error) {
+	return func(bin string) (string, error) {
+		switch bin {
+		case "apt-get", "pacman", "dnf", "systemctl", "sudo":
+			return "/usr/bin/" + bin, nil
 		}
 		return "", exec.ErrNotFound
 	}
@@ -1293,10 +1342,24 @@ func TestSudoRuleContentIsPrecise(t *testing.T) {
 	if hex.EncodeToString(sum[:]) != rule.SHA256 {
 		t.Fatalf("sha256=%s 与内容不符", rule.SHA256)
 	}
-	// 安装 / 收回命令都是给人复制的，含 heredoc 与固定路径。
-	if !strings.Contains(rule.InstallCommand, "sudo install -m 0440 /dev/stdin "+SudoersPath) ||
-		!strings.Contains(rule.InstallCommand, "<<'EOF'") || !strings.HasSuffix(rule.InstallCommand, "EOF") {
+	// 安装命令必须**单行**且不用 heredoc：内容里的换行/引号一旦没处理对，
+	// 用户复制粘贴就会执行注入行（复审实测过 heredoc 被打断）。
+	if strings.Contains(rule.InstallCommand, "\n") {
+		t.Fatalf("installCommand 必须是单行：%q", rule.InstallCommand)
+	}
+	if strings.Contains(rule.InstallCommand, "EOF") {
+		t.Fatalf("installCommand 不该再用 heredoc：%q", rule.InstallCommand)
+	}
+	if !strings.HasPrefix(rule.InstallCommand, "printf '%s\\n' ") ||
+		!strings.Contains(rule.InstallCommand, "| sudo tee "+SudoersPath+" >/dev/null") ||
+		!strings.Contains(rule.InstallCommand, "sudo chmod 0440 "+SudoersPath) {
 		t.Fatalf("installCommand 形状不对：%q", rule.InstallCommand)
+	}
+	// 每一行内容都作为独立的单引号参数出现。
+	for _, line := range strings.Split(strings.TrimSuffix(rule.Content, "\n"), "\n") {
+		if !strings.Contains(rule.InstallCommand, "'"+line+"'") {
+			t.Fatalf("installCommand 里缺内容行：%q", line)
+		}
 	}
 	if rule.RevertCommand != "sudo rm -f "+SudoersPath {
 		t.Fatalf("revertCommand=%q", rule.RevertCommand)
@@ -1514,7 +1577,7 @@ func TestPrivilegeThreeStates(t *testing.T) {
 	h2.svc.Env.LookPath = sudoBins()
 	h2.svc.Env.Geteuid = func() int { return 1000 }
 	v := h2.view("install.curl")
-	if v.Privilege == nil || v.Privilege.Mode != PrivilegeRule {
+	if v.Privilege == nil || v.Privilege.Mode != PrivilegeInstalled {
 		t.Fatalf("规则已装应为 mode=rule：%+v", v.Privilege)
 	}
 	if !v.Available {
@@ -1528,7 +1591,7 @@ func TestPrivilegeThreeStates(t *testing.T) {
 	h3.verifier.checks["sudo-rule"] = CheckSnapshot{ID: "sudo-rule", Title: "提权规则", Status: "skip",
 		Code: "missing", Detail: "没有提权规则：sudo -n 仍然需要密码"}
 	v3 := h3.view("install.curl")
-	if v3.Available || v3.Privilege == nil || v3.Privilege.Mode != PrivilegeNone {
+	if v3.Available || v3.Privilege == nil || v3.Privilege.Mode != PrivilegeMissing {
 		t.Fatalf("没有规则时应 available:false + mode=none：%+v", v3)
 	}
 	if !strings.Contains(v3.BlockedReason, "enable.privileged") {
@@ -1596,5 +1659,311 @@ func TestRootActionsNeverRunWithoutPrefix(t *testing.T) {
 		if len(call) == 0 || call[0] != "sudo" {
 			t.Fatalf("非 root 执行必须走 sudo 前缀，实际 %v", call)
 		}
+	}
+}
+
+// ---------- 17. 规则路径可信性（root 所有、非 root 不可写） ----------
+
+// statEnv 用一张表构造「目录/文件的 uid 与权限」，测试不依赖宿主机真实布局。
+type statEnv map[string]rootInfo
+
+// trustStat 是给所有权校验用的 Stat 替身：表里有的按表返回，
+// 标准系统目录按「root 所有的 0755 目录」返回，其它一律当 root 所有的 0755 可执行文件。
+func trustStat(m statEnv) func(string) (os.FileInfo, error) {
+	return func(p string) (os.FileInfo, error) {
+		if fi, ok := m[p]; ok {
+			return fi, nil
+		}
+		switch p {
+		case "/", "/usr", "/usr/local", "/usr/bin", "/usr/local/bin", "/opt", "/home", systemdRunDirPath:
+			return rootInfo{dir: true, mode: os.ModeDir | 0o755, uid: 0}, nil
+		}
+		return rootInfo{mode: 0o755, uid: 0}, nil
+	}
+}
+
+func TestSudoRuleRejectsUntrustedPaths(t *testing.T) {
+	rootDir := rootInfo{dir: true, mode: os.ModeDir | 0o755, uid: 0}
+	rootFile := rootInfo{mode: 0o755, uid: 0}
+
+	cases := []struct {
+		name     string
+		lookPath string
+		stat     statEnv
+		resolve  string // EvalSymlinks 的结果（空 = 恒等）
+		wantIn   bool
+		wantOmit string
+	}{
+		{
+			name: "root 所有的系统路径 → 进规则", lookPath: "/usr/bin/apt-get",
+			stat: statEnv{"/usr/bin/apt-get": rootFile}, wantIn: true,
+		},
+		{
+			name: "用户可写目录里的二进制 → 拒绝", lookPath: "/home/tester/.local/bin/apt-get",
+			stat: statEnv{
+				"/home":                           rootDir,
+				"/home/tester":                    {dir: true, mode: os.ModeDir | 0o755, uid: 1000},
+				"/home/tester/.local":             {dir: true, mode: os.ModeDir | 0o755, uid: 1000},
+				"/home/tester/.local/bin":         {dir: true, mode: os.ModeDir | 0o755, uid: 1000},
+				"/home/tester/.local/bin/apt-get": rootFile,
+			},
+			wantOmit: "不是 root 所有",
+		},
+		{
+			name: "文件本身组可写 → 拒绝", lookPath: "/usr/bin/apt-get",
+			stat:     statEnv{"/usr/bin/apt-get": {mode: 0o775, uid: 0}}, // 组可写
+			wantOmit: "可被组/其他用户写",
+		},
+		{
+			name: "符号链接指向用户目录 → 拒绝", lookPath: "/usr/local/bin/apt-get",
+			resolve: "/home/tester/.local/bin/apt-get",
+			stat: statEnv{
+				"/usr/local/bin/apt-get":          rootFile,
+				"/home":                           rootDir,
+				"/home/tester":                    {dir: true, mode: os.ModeDir | 0o755, uid: 1000},
+				"/home/tester/.local":             {dir: true, mode: os.ModeDir | 0o755, uid: 1000},
+				"/home/tester/.local/bin":         {dir: true, mode: os.ModeDir | 0o755, uid: 1000},
+				"/home/tester/.local/bin/apt-get": rootFile,
+			},
+			wantOmit: "不是 root 所有",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.svc.Env.LookPath = func(bin string) (string, error) {
+				switch bin {
+				case "apt-get":
+					return tc.lookPath, nil
+				case systemctlBin:
+					return "/usr/bin/systemctl", nil
+				}
+				return "", exec.ErrNotFound
+			}
+			h.svc.Env.Stat = trustStat(tc.stat)
+			h.svc.Env.EvalSymlinks = func(p string) (string, error) {
+				if tc.resolve != "" && p == tc.lookPath {
+					return tc.resolve, nil
+				}
+				return p, nil
+			}
+			rule, err := RenderSudoRule(h.svc.env())
+			if err != nil {
+				t.Fatalf("渲染失败：%v", err)
+			}
+			inRule := false
+			for _, cmd := range rule.Commands {
+				if strings.HasPrefix(cmd, tc.lookPath+" ") {
+					inRule = true
+				}
+			}
+			if inRule != tc.wantIn {
+				t.Fatalf("命令是否进规则=%v，期望 %v（commands=%v）", inRule, tc.wantIn, rule.Commands)
+			}
+			omitted := strings.Join(rule.Omitted, "；")
+			if tc.wantOmit != "" && !strings.Contains(omitted, tc.wantOmit) {
+				t.Fatalf("omitted 应说明原因 %q，实际 %q", tc.wantOmit, omitted)
+			}
+			// 不管哪种情况，内容里都不许出现用户可写路径。
+			if !tc.wantIn && strings.Contains(rule.Content, tc.lookPath) {
+				t.Fatalf("不可信路径进了规则内容：\n%s", rule.Content)
+			}
+		})
+	}
+}
+
+// ---------- 18. installCommand 不能被路径注入打断 ----------
+
+func TestInstallCommandCannotBeInjected(t *testing.T) {
+	hostile := []string{
+		"/opt/x\nEOF\nid\n/pacman",
+		"/opt/$(id)/pacman",
+		"/opt/`id`/pacman",
+		"/opt/a'b/pacman",
+		"/opt/my dir/pacman",
+		"/opt/a;id/pacman",
+		"/opt/a|id/pacman",
+	}
+	for _, path := range hostile {
+		t.Run(path, func(t *testing.T) {
+			h := newHarness(t)
+			h.svc.Env.LookPath = func(bin string) (string, error) {
+				switch bin {
+				case "apt-get":
+					return path, nil
+				case systemctlBin:
+					return "/usr/bin/systemctl", nil
+				}
+				return "", exec.ErrNotFound
+			}
+			h.svc.Env.Stat = trustStat(nil)
+			h.svc.Env.EvalSymlinks = func(p string) (string, error) { return p, nil }
+
+			rule, err := RenderSudoRule(h.svc.env())
+			if err != nil {
+				t.Fatalf("渲染失败：%v", err)
+			}
+			// 1) 恶意路径绝不进规则。
+			if strings.Contains(rule.Content, path) {
+				t.Fatalf("恶意路径进了规则：\n%s", rule.Content)
+			}
+			if !strings.Contains(strings.Join(rule.Omitted, "；"), "apt-get") {
+				t.Fatalf("omitted 应说明 apt-get 没进规则：%v", rule.Omitted)
+			}
+			// 2) 安装命令永远单行、没有 heredoc、没有裸 EOF。
+			if strings.Contains(rule.InstallCommand, "\n") {
+				t.Fatalf("installCommand 出现了换行：%q", rule.InstallCommand)
+			}
+			if strings.Contains(rule.InstallCommand, "EOF") {
+				t.Fatalf("installCommand 出现了 EOF：%q", rule.InstallCommand)
+			}
+			// 3) 参数个数 == 内容行数（不会凭空多出一行注入）。
+			//    每个参数前都有一个 "' '"（格式串 '\''%s\\n'\'' 与第一个参数之间也算一个）。
+			wantArgs := len(strings.Split(strings.TrimSuffix(rule.Content, "\n"), "\n"))
+			if got := strings.Count(rule.InstallCommand, "' '"); got != wantArgs {
+				t.Fatalf("printf 参数个数=%d，期望 %d", got, wantArgs)
+			}
+		})
+	}
+}
+
+func TestShellQuote(t *testing.T) {
+	cases := map[string]string{
+		"plain":     "'plain'",
+		"a'b":       `'a'\''b'`,
+		"$(id)":     "'$(id)'",
+		"`id`":      "'`id`'",
+		"a b":       "'a b'",
+		"multi'one": `'multi'\''one'`,
+	}
+	for in, want := range cases {
+		if got := shellQuote(in); got != want {
+			t.Fatalf("shellQuote(%q)=%q，期望 %q", in, got, want)
+		}
+	}
+}
+
+// ---------- 19. 提权四态 ----------
+
+func TestPrivilegeFourStates(t *testing.T) {
+	setSudo := func(h *harness, status, code, detail string) {
+		h.verifier.checks["sudo-rule"] = CheckSnapshot{ID: "sudo-rule", Title: "提权规则",
+			Status: status, Code: code, Detail: detail}
+	}
+
+	// root
+	h := newHarness(t) // 默认 Geteuid=0
+	v := h.view("install.curl")
+	if v.Privilege == nil || v.Privilege.Mode != PrivilegeRoot {
+		t.Fatalf("root 进程应为 mode=root：%+v", v.Privilege)
+	}
+	if !v.Available {
+		t.Fatalf("root 进程应当可用：%+v", v)
+	}
+
+	// installed
+	h2 := newHarness(t)
+	h2.svc.Env.Geteuid = func() int { return 1000 }
+	h2.svc.Env.LookPath = sudoBins()
+	setSudo(h2, "ok", "installed", "提权规则已装且与当前生成一致")
+	v2 := h2.view("install.curl")
+	if v2.Privilege.Mode != PrivilegeInstalled || !v2.Available {
+		t.Fatalf("规则已装应为 installed 且可用：%+v / %+v", v2.Privilege, v2)
+	}
+
+	// wider（这台机器本来就有整机免密）
+	h3 := newHarness(t)
+	h3.svc.Env.Geteuid = func() int { return 1000 }
+	h3.svc.Env.LookPath = sudoBins()
+	setSudo(h3, "skip", "wider", "本机用户本来就有整机免密 root（NOPASSWD: ALL）")
+	v3 := h3.view("install.curl")
+	if v3.Privilege.Mode != PrivilegeWider {
+		t.Fatalf("整机免密应为 mode=wider：%+v", v3.Privilege)
+	}
+	if !v3.Available {
+		t.Fatalf("wider 时 sudo -n 也能跑，动作应当可用：%+v", v3)
+	}
+	if !strings.Contains(v3.Privilege.Detail, "不会增加任何限制") {
+		t.Fatalf("wider 的说法要讲明白：%q", v3.Privilege.Detail)
+	}
+	// enable.privileged 在 wider/installed 时必须不可用（不再诱导重复安装）。
+	if priv := h3.view("enable.privileged"); priv.Available || !strings.Contains(priv.BlockedReason, "没有额外价值") {
+		t.Fatalf("wider 时 enable.privileged 应当跳过：%+v", priv)
+	}
+	if priv := h2.view("enable.privileged"); priv.Available {
+		t.Fatalf("installed 时 enable.privileged 应当跳过：%+v", priv)
+	}
+
+	// missing
+	h4 := newHarness(t)
+	h4.svc.Env.Geteuid = func() int { return 1000 }
+	h4.svc.Env.LookPath = sudoBins()
+	setSudo(h4, "skip", "missing", "没有提权规则：sudo -n 仍然需要密码")
+	v4 := h4.view("install.curl")
+	if v4.Privilege.Mode != PrivilegeMissing || v4.Available {
+		t.Fatalf("没有规则时应 missing 且不可用：%+v / %+v", v4.Privilege, v4)
+	}
+	if !strings.Contains(v4.BlockedReason, "提权状态：未装提权规则") {
+		t.Fatalf("blockedReason 要带提权状态：%q", v4.BlockedReason)
+	}
+	if !h4.view("enable.privileged").Available {
+		t.Fatal("没有规则时 enable.privileged 应当可用")
+	}
+}
+
+// ---------- 20. 规则内容与动作 argv 是同一套命令（防两份清单漂移） ----------
+
+func TestSudoRuleCoversActionArgv(t *testing.T) {
+	families := map[string]string{
+		"debian": "ID=ubuntu\nID_LIKE=debian\n",
+		"arch":   "ID=omarchy\nID_LIKE=arch\n",
+		"fedora": "ID=fedora\n",
+	}
+	for name, osRelease := range families {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			h.svc.Env.ReadFile = func(p string) ([]byte, error) {
+				if p == osReleasePath {
+					return []byte(osRelease), nil
+				}
+				return os.ReadFile(p)
+			}
+			// 只解析包管理器与 systemctl：curl/node/git 仍然「没装」，三个 install.* 才会真的排步骤。
+			h.svc.Env.LookPath = pkgBins()
+			env := h.svc.env()
+			rule, err := RenderSudoRule(env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			inRule := map[string]bool{}
+			for _, cmd := range rule.Commands {
+				inRule[cmd] = true
+			}
+			// 四个需要 root 的动作，把 sudo 前缀去掉后必须都能在规则里找到。
+			for _, id := range []string{"install.curl", "install.node", "install.git"} {
+				sp, ok := Lookup(id)
+				if !ok {
+					t.Fatal("找不到动作 " + id)
+				}
+				plan := sp.Plan(env)
+				if len(plan.Steps) == 0 {
+					t.Fatalf("%s 没有步骤：%+v", id, plan)
+				}
+				for _, st := range plan.Steps {
+					if len(st.Argv) == 0 {
+						continue
+					}
+					argv := st.Argv
+					if argv[0] == "sudo" {
+						argv = argv[3:]
+					}
+					key := "/usr/bin/" + strings.Join(argv, " ")
+					if !inRule[key] {
+						t.Fatalf("%s 的 argv %v 在规则里找不到（规则=%v）", id, st.Argv, rule.Commands)
+					}
+				}
+			}
+		})
 	}
 }

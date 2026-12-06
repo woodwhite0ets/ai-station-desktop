@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -101,15 +102,18 @@ func newTestServer(t *testing.T, cfg settings.Config) *server {
 			}
 			return "", exec.ErrNotFound
 		},
-		ReadFile: func(string) ([]byte, error) { return nil, os.ErrNotExist },
-		Stat: func(p string) (os.FileInfo, error) {
-			if p == "/run/systemd/system" {
-				return fakeDirInfo{}, nil
+		ReadFile: func(p string) ([]byte, error) {
+			if p == "/etc/os-release" {
+				return []byte("PRETTY_NAME=\"Ubuntu 24.04 LTS\"\nID=ubuntu\nID_LIKE=debian\n"), nil
 			}
 			return nil, os.ErrNotExist
 		},
-		Geteuid: func() int { return 1000 },
-		Getenv:  func(string) string { return "" },
+		// 系统路径按「root 所有的 0755」替身：规则与所有权校验都要求它们可信。
+		Stat:         func(p string) (os.FileInfo, error) { return trustedRootStat(p) },
+		Lstat:        func(p string) (os.FileInfo, error) { return trustedRootStat(p) },
+		EvalSymlinks: func(p string) (string, error) { return p, nil },
+		Geteuid:      func() int { return 1000 },
+		Getenv:       func(string) string { return "" },
 		LookupUser: func() (string, string, string, string, error) {
 			return "tester", "1000", "/home/tester", "tester", nil
 		},
@@ -139,6 +143,24 @@ func dockerPorts(n int) string {
 // systemctlName 是 PATH 里必须能找到的 systemctl（hasSystemd 的前提之一）。
 const systemctlName = "systemctl"
 
+// trustedRootStat 是「root 所有的系统路径」替身：目录链与 /usr/bin/* 都可信。
+func trustedRootStat(p string) (os.FileInfo, error) {
+	switch p {
+	case "/", "/usr", "/usr/local", "/usr/local/bin", "/usr/bin", "/opt", "/run/systemd/system":
+		return fakeDirInfo{}, nil
+	}
+	return fakeRootFile{}, nil
+}
+
+type fakeRootFile struct{}
+
+func (fakeRootFile) Name() string       { return "bin" }
+func (fakeRootFile) Size() int64        { return 4096 }
+func (fakeRootFile) Mode() os.FileMode  { return 0o755 }
+func (fakeRootFile) ModTime() time.Time { return time.Time{} }
+func (fakeRootFile) IsDir() bool        { return false }
+func (fakeRootFile) Sys() any           { return &syscall.Stat_t{Uid: 0} }
+
 // fakeDirInfo 让 /run/systemd/system 看起来存在（hasSystemd 的前提）。
 type fakeDirInfo struct{}
 
@@ -147,7 +169,7 @@ func (fakeDirInfo) Size() int64        { return 0 }
 func (fakeDirInfo) Mode() os.FileMode  { return os.ModeDir | 0o755 }
 func (fakeDirInfo) ModTime() time.Time { return time.Time{} }
 func (fakeDirInfo) IsDir() bool        { return true }
-func (fakeDirInfo) Sys() any           { return nil }
+func (fakeDirInfo) Sys() any           { return &syscall.Stat_t{Uid: 0} }
 
 type fakeUnitActive struct{}
 
@@ -166,8 +188,23 @@ func do(t *testing.T, h http.Handler, method, path, remote string, headers map[s
 		r = httptest.NewRequest(method, path, strings.NewReader(body))
 	}
 	r.RemoteAddr = remote
+	explicitCT := false
 	for k, v := range headers {
+		if strings.EqualFold(k, "Content-Type") {
+			explicitCT = true
+			if v == "" {
+				r.Header.Del("Content-Type") // 显式传空 = 故意不带 Content-Type
+			} else {
+				r.Header.Set("Content-Type", v)
+			}
+			continue
+		}
 		r.Header.Set(k, v)
+	}
+	// 契约 §12：所有非 GET/HEAD 都要 JSON。默认替调用方带上，
+	// 想测 415 的用例显式传 Content-Type: ""。
+	if !explicitCT && method != http.MethodGet && method != http.MethodHead {
+		r.Header.Set("Content-Type", "application/json")
 	}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
@@ -1033,7 +1070,6 @@ func TestActionRunHTTPPolicy(t *testing.T) {
 	cfg.Token = "secret-token"
 	s := newTestServer(t, cfg)
 	h := s.routes()
-	auth := map[string]string{"Authorization": "Bearer secret-token"}
 	jsonPost := map[string]string{"Authorization": "Bearer secret-token", "Content-Type": "application/json"}
 	post := func(path, remote string, headers map[string]string, body string) *httptest.ResponseRecorder {
 		return do(t, h, "POST", path, remote, headers, body)
@@ -1090,7 +1126,8 @@ func TestActionRunHTTPPolicy(t *testing.T) {
 		t.Fatalf("简单请求返回 %d，期望 415（%s）", w.Code, w.Body.String())
 	}
 	// 415：压根没有 Content-Type。
-	if w := post("/api/actions/install.node/run", "127.0.0.1:5555", auth, `{"confirm":true}`); w.Code != http.StatusUnsupportedMediaType {
+	noCT := map[string]string{"Authorization": "Bearer secret-token", "Content-Type": ""}
+	if w := post("/api/actions/install.node/run", "127.0.0.1:5555", noCT, `{"confirm":true}`); w.Code != http.StatusUnsupportedMediaType {
 		t.Fatalf("缺 Content-Type 返回 %d，期望 415", w.Code)
 	}
 
@@ -1402,8 +1439,16 @@ func TestEnablePrivilegedEndpoint(t *testing.T) {
 	if !strings.Contains(p.Content, "Cmnd_Alias "+actions.SudoAlias) {
 		t.Fatalf("prepared.content 缺 Cmnd_Alias：\n%s", p.Content)
 	}
-	if !strings.Contains(p.InstallCommand, "<<'EOF'") || p.RevertCommand == "" {
-		t.Fatalf("install/revert 命令不全：%q / %q", p.InstallCommand, p.RevertCommand)
+	// 安装命令必须单行、不用 heredoc（内容里的换行不能变成终端里的新命令）。
+	if strings.Contains(p.InstallCommand, "\n") || strings.Contains(p.InstallCommand, "EOF") {
+		t.Fatalf("installCommand 必须单行且不用 heredoc：%q", p.InstallCommand)
+	}
+	if !strings.Contains(p.InstallCommand, "| sudo tee "+actions.SudoersPath) ||
+		!strings.Contains(p.InstallCommand, "sudo chmod 0440 "+actions.SudoersPath) {
+		t.Fatalf("installCommand 形状不对：%q", p.InstallCommand)
+	}
+	if p.RevertCommand != "sudo rm -f "+actions.SudoersPath {
+		t.Fatalf("revertCommand=%q", p.RevertCommand)
 	}
 
 	// 远程触发必须被来源门挡住（它只生成授权内容）。
@@ -1411,5 +1456,94 @@ func TestEnablePrivilegedEndpoint(t *testing.T) {
 		map[string]string{"Content-Type": "application/json"}, `{"confirm":true}`)
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("远程触发返回 %d，期望 403（%s）", w.Code, w.Body.String())
+	}
+}
+
+// guardBlocked 判断这次响应是不是被跨站守卫挡下的（而不是端点自己的业务错误）。
+func guardBlocked(w *httptest.ResponseRecorder) bool {
+	if w.Code == http.StatusUnsupportedMediaType {
+		return true
+	}
+	body := w.Body.String()
+	for _, marker := range []string{"Origin 不被允许", "Sec-Fetch-Site", "只接受同源页面", "Content-Type 必须是 application/json"} {
+		if strings.Contains(body, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// 契约 §12：跨站守卫是**中间件**，覆盖所有非 GET/HEAD 端点，不只是 /api/actions。
+func TestCrossSiteGuardCoversAllMutatingEndpoints(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.AllowedOrigins = []string{"https://station.example.com"}
+	s := newTestServer(t, cfg)
+	h := s.routes()
+
+	endpoints := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{"POST", "/api/selftest/run", ""},
+		{"POST", "/api/services/demo/restart", ""},
+		{"PUT", "/api/manifest", `{"services":[{"id":"demo","kind":"cmd","unit":"","ports":[],"desc":"演示"}]}`},
+		{"PUT", "/api/links", `{"groups":[]}`},
+		{"POST", "/api/actions/install.curl/run", `{"confirm":true}`},
+	}
+
+	for _, ep := range endpoints {
+		t.Run(ep.method+" "+ep.path, func(t *testing.T) {
+			// 1) 跨站「简单请求」：text/plain + 外部 Origin → 415（连预检都过不了）
+			w := do(t, h, ep.method, ep.path, "127.0.0.1:5555", map[string]string{
+				"Content-Type": "text/plain;charset=UTF-8",
+				"Origin":       "https://evil.example",
+			}, ep.body)
+			if w.Code != http.StatusUnsupportedMediaType {
+				t.Fatalf("简单请求返回 %d，期望 415（%s）", w.Code, w.Body.String())
+			}
+			// 2) JSON + 外部 Origin → 403
+			w = do(t, h, ep.method, ep.path, "127.0.0.1:5555", map[string]string{
+				"Content-Type": "application/json", "Origin": "https://evil.example",
+			}, ep.body)
+			if w.Code != http.StatusForbidden {
+				t.Fatalf("跨站 JSON 返回 %d，期望 403（%s）", w.Code, w.Body.String())
+			}
+			// 3) Origin: null（沙箱 iframe）→ 403
+			w = do(t, h, ep.method, ep.path, "127.0.0.1:5555", map[string]string{
+				"Content-Type": "application/json", "Origin": "null",
+			}, ep.body)
+			if w.Code != http.StatusForbidden {
+				t.Fatalf("Origin: null 返回 %d，期望 403", w.Code)
+			}
+			// 4) Sec-Fetch-Site: cross-site → 403
+			w = do(t, h, ep.method, ep.path, "127.0.0.1:5555", map[string]string{
+				"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site",
+			}, ep.body)
+			if w.Code != http.StatusForbidden {
+				t.Fatalf("Sec-Fetch-Site: cross-site 返回 %d，期望 403", w.Code)
+			}
+			// 5) 白名单 Origin + same-origin → 放进 handler（端点自己的业务 403 不算被守卫拦）
+			w = do(t, h, ep.method, ep.path, "127.0.0.1:5555", map[string]string{
+				"Content-Type": "application/json", "Origin": "https://station.example.com",
+				"Sec-Fetch-Site": "same-origin",
+			}, ep.body)
+			if guardBlocked(w) {
+				t.Fatalf("白名单 Origin 被守卫拦了：%d（%s）", w.Code, w.Body.String())
+			}
+			// 6) 原生客户端（无 Origin、无 Sec-Fetch-Site）→ 放进 handler
+			w = do(t, h, ep.method, ep.path, "127.0.0.1:5555", nil, ep.body)
+			if guardBlocked(w) {
+				t.Fatalf("原生客户端被守卫拦了：%d（%s）", w.Code, w.Body.String())
+			}
+		})
+	}
+
+	// GET/HEAD 不受守卫影响：读接口仍然可以从任何来源访问（鉴权另算）。
+	for _, path := range []string{"/api/health", "/api/actions", "/api/doctor"} {
+		w := do(t, h, "GET", path, "127.0.0.1:5555", map[string]string{"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"}, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET %s 被守卫拦了：%d", path, w.Code)
+		}
 	}
 }

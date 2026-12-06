@@ -106,7 +106,7 @@
   ```json
   { "id": "orca-serve", "lines": ["..."] }
   ```
-- **`POST /api/services/{id}/restart`**：仅允许重启白名单内服务（禁止重启 `sshd` / `wireguard` 等关键网络通道），返回 `{ "ok": true, "id": "..." }`。
+- **`POST /api/services/{id}/restart`**：仅允许重启白名单内服务（禁止重启 `sshd` / `wireguard` 等关键网络通道），返回 `{ "ok": true, "id": "..." }`。所有非 GET/HEAD 请求都要过 §12 的跨站守卫。
 
 ## 8. `GET /api/tools`
 这台机器上 AI 工具的就绪情况（**固定白名单**，只执行 `<tool> --version`，不接受任何调用方参数）。
@@ -170,7 +170,7 @@
 - `services[].ports` 缺省为 `[]`（不返回 `null`）。
 
 ### `PUT /api/manifest`
-请求体只有 `services`（上限 256 KiB，超限 400）：
+请求体只有 `services`（上限 256 KiB，超限 400）；请求必须过 §12 的跨站守卫（JSON + 同源）：
 ```json
 { "services": [ { "id": "orca", "kind": "system", "unit": "orca.service", "ports": [7777], "desc": "编排入口",
                   "probe": { "type": "tcp", "hostPort": "127.0.0.1:7777" } } ] }
@@ -277,7 +277,7 @@
 | 12 | config | `listen-addr` | 回环地址（默认 `127.0.0.1:7777`） | `0.0.0.0` / `::`（或其它非回环地址）→ `warn`：只应在前置了反代或内网防火墙时这样开 |
 | 13 | config | `services` | 配置了 `servicesPath` 且能解析出 > 0 条 | 未配置 / 文件不存在 → `warn`：可选配置缺失，会自动发现兜底（但用户可能以为配了）；文件读不出或不是合法 JSON → `fail`：配置坏了，退回自动发现、配的条目等于没生效；能解析但 0 条 → `warn`：清单是空的，等于没配 |
 | 14 | config | `selftest` | 配置了 `selftestBin` 且文件存在、可执行 | 未配置 → `skip`（走内置四项：磁盘水位、内存水位、SSH 存活、容器运行时）；配置了但文件不存在/不可执行 → `fail` |
-| 15 | config | `sudo-rule` | 用户装了提权规则（`/etc/sudoers.d/ai-stationd`），`sudo -n -l` 里只有那几条固定命令，且与当前生成的一致 | 没装 → `skip`（没装不是故障，只是「不能一键」）+ `code: missing`；规则更宽（`ALL` / 通配 / 多出别的命令）→ `warn` + `code: wider`，`detail` 列出多出来的部分；规则文件在但内容与当前生成的不同（手改过、二进制路径或主机名变了）→ `warn` + `code: stale`；生成不出规则（认不出发行版 / 命令解析不到绝对路径）→ `skip` + `code: missing` |
+| 15 | config | `sudo-rule` | 用户装了提权规则（`/etc/sudoers.d/ai-stationd`），`sudo -n -l` 里只有那几条固定命令，且与当前生成的一致 | 没装 → `skip`（没装不是故障，只是「不能一键」）+ `code: missing`；**本机本来就有 `NOPASSWD: ALL`（整机免密）→ `skip` + `code: wider`**（本前提不存在，且这条按建议做也消不掉，所以不压 `ready`）；规则更宽但**不是**整机 `ALL`（通配覆盖了我们的命令 / 多出别的免密条目）→ `warn` + `code: wider` + `fix`，`detail` 列出多出来的部分；规则文件在但内容与当前生成的不同、或 `sudo -n -l` 里看不到生效规则 → `warn` + `code: stale` + `fix`；生成不出规则 → `skip` + `code: missing` |
 
 这张表就是三条判据的完整实例化（没有第四种语义）：每一条的「不满足」列都能归到 `skip`（本机无此前提）、`warn`（能用但不合建议 / 可选依赖缺失）或 `fail`（必需前提缺失 / 配置坏了 / 数据不安全）之一。
 
@@ -389,7 +389,7 @@ daemon **从不自己提权**（不做 `sudo` 提权之外的任何手段、不�
 - **`prepared`（只在 `enable.privileged` 成功时出现）**：`{path, mode, content, sha256, installCommand, revertCommand, omitted}`，内容与口径见下面「提权通道」。它**不会被自动安装，也不会被写盘**。
 - **`secret`（只在 `set.token` 成功时出现一次）**：明文 token 放在响应顶层的 `secret` 字段，界面应一次性展示 + 提供复制，并明写「只显示这一次」。`steps[].output`、`verify`、审计日志、`GET /api/actions` 与任何后续接口都**不会**再出现它。
 
-状态码（判定顺序就是这个顺序：`404` → `415` → `403`（跨站守卫）→ `400`（缺 confirm）→ `403`（来源不是本机）→ `409` → `200`）：
+状态码（判定顺序就是这个顺序：**`415` → `403`（跨站守卫，在中间件里先跑，见 §12）** → `404`（查不到）→ `400`（缺 confirm）→ `403`（来源不是本机）→ `409` → `200`）：
 
 | 码 | 含义 | 说明 |
 | --- | --- | --- |
@@ -416,7 +416,7 @@ daemon **从不自己提权**（不做 `sudo` 提权之外的任何手段、不�
 
 \* `set.token` 没有单独的来源门：没有 token 时鉴权中间件本来就只允许回环（见文首鉴权说明），有 token 时它又会被幂等判定跳过。
 
-- 幂等命中时返回 `200` + `ok: true` + `"skipped": true` + `skipReason`，`steps` 为空数组：**跳过就是跳过，不假装执行过**，也不写审计日志。`enable.privileged` 的幂等依据是体检 `sudo-rule` 为 `ok`（装好且与当前生成一致）。
+- 幂等命中时返回 `200` + `ok: true` + `"skipped": true` + `skipReason`，`steps` 为空数组：**跳过就是跳过，不假装执行过**，也不写审计日志。`enable.privileged` 在 `privilege.mode` 是 `installed`（已装且一致）或 `wider`（本机已有整机免密，规则没价值）时都判为跳过，`skipReason` 分别说明原因。
 - `install.*` 的判定顺序是「已装好 → 认得出发行版 → 有权限」，所以真机上已经装好的依赖会显示「已是 ok，不用再跑」，而不是「进程没有权限」。
 - **`set.token`**：读现有 `config.json` 的全部字段 → 只改 `token` → 原子写（同目录临时文件 → `fsync` → `rename`）→ **权限强制 `0600`**（不沿用旧权限位：旧文件是 0644 时新 token 会被同机其它用户读到）。token 是 32 字节随机数的十六进制（64 位），**明文只在那一次响应的 `secret` 字段里出现**，步骤输出只说路径与长度。`AI_STATION_TOKEN` 环境变量存在时该动作 `available: false`（改文件不会生效）。
 - **`set.listen-loopback`**：保留原端口（解析不出或越界时用 `7777`），只把主机部分换成 `127.0.0.1`。它**只接受本机来源**：远程触发等于把远程客户端自己锁在门外。`AI_STATION_ADDR` 环境变量存在时同理不可用。
@@ -438,9 +438,9 @@ daemon **从不自己提权**（不做 `sudo` 提权之外的任何手段、不�
   "prepared": {
     "path": "/etc/sudoers.d/ai-stationd",
     "mode": "0440",
-    "content": "# 由 ai-stationd 生成（…）：这是用户对系统的一次性授权。\n…\nCmnd_Alias AI_STATION_OPS = /usr/bin/apt-get update, /usr/bin/apt-get install -y curl, /usr/bin/apt-get install -y nodejs npm, /usr/bin/apt-get install -y git, /usr/bin/systemctl daemon-reload, /usr/bin/systemctl enable --now ai-stationd.service\nwoodwhite woodwhite = (root) NOPASSWD: AI_STATION_OPS\n",
+    "content": "# 由 ai-stationd 生成：这是用户对系统的一次性授权。\n…\nCmnd_Alias AI_STATION_OPS = /usr/bin/apt-get update, /usr/bin/apt-get install -y curl, /usr/bin/apt-get install -y nodejs npm, /usr/bin/apt-get install -y git, /usr/bin/systemctl daemon-reload, /usr/bin/systemctl enable --now ai-stationd.service\nbuilder workstation = (root) NOPASSWD: AI_STATION_OPS\n",
     "sha256": "…",
-    "installCommand": "sudo install -m 0440 /dev/stdin /etc/sudoers.d/ai-stationd <<'EOF'\n…\nEOF",
+    "installCommand": "printf '%s\\n' '# 由 ai-stationd 生成…' '…' 'builder workstation = (root) NOPASSWD: AI_STATION_OPS' | sudo tee /etc/sudoers.d/ai-stationd >/dev/null && sudo chmod 0440 /etc/sudoers.d/ai-stationd",
     "revertCommand": "sudo rm -f /etc/sudoers.d/ai-stationd",
     "omitted": []
   }
@@ -454,14 +454,17 @@ daemon **从不自己提权**（不做 `sudo` 提权之外的任何手段、不�
 - 装包命令按发行版族给（Debian：`apt-get update` + 三条 `apt-get install -y <pkg…>`；Arch：`pacman -S --noconfirm <pkg…>`；Fedora：`dnf install -y <pkg…>`）；开机自启给 `systemctl daemon-reload` 与 `systemctl enable --now ai-stationd.service`。
 - 内容在返回前做**语法自证**（不需要 `visudo`）：不含 `ALL` / `*`、每条命令以 `/` 开头、每段 token 只含 `[A-Za-z0-9._@/:=+-]`、以换行结尾。
 - **绝不写 `/etc/sudoers.d`**：本进程没有任何向这个路径写文件的代码路径（`go test` 有源码扫描用例守这条），响应里的 `installCommand` 只是给用户复制的文本。
+- **进规则的路径必须可信**：每条 `LookPath` 结果在进规则前要过所有权校验——路径字符集安全（无空格/引号/换行/控制字符/通配）、解析符号链接后的真实路径与它每一级父目录都是 **root 所有且组/其他不可写**、文件本身有可执行位且 `mode & 022 == 0`。任何一条不满足就**不进规则**，原因写进 `prepared.omitted`。（否则 `PATH` 里一个用户可写的 `pacman` 就会把 root 交出去。）
+- **`installCommand` 是单行 `printf | sudo tee`，不用 heredoc**：内容每一行都是单引号参数（内部 `'` 用 `'\''` 转义），粘贴时内容里的换行不会变成终端里的新命令。旧做法（`<<'EOF'`）一旦路径里混进 `\nEOF\n` 就会被打断成「注入行 + 用户真的执行了它」。
 
 装好之后，需要 root 的动作在非 root 进程里执行 `sudo -n -- <固定 argv>`。**规则没装/不匹配时**：`sudo` 立刻失败（`-n` 不交互），动作返回 `200` + `ok:false`，`steps[].output` 里保留**原始 stderr**（例如 `sudo: a password is required`），`error` 指向 `enable.privileged`。`GET /api/actions` 里每个需要 root 的动作都带 `privilege` 字段，把三种状态分开：
 
 | `privilege.mode` | 含义 | 行为 |
 | --- | --- | --- |
 | `root` | daemon 本身以 root 运行 | 直接执行，不需要规则 |
-| `rule` | 用户装了提权规则（体检 `sudo-rule` 为 `ok`，或 `warn` 但通道仍能用） | 走 `sudo -n --`；`warn` 时 `privilege.detail` 说明更宽/过期 |
-| `none` | 没有可用的规则 | `available:false`，`blockedReason` 指向 `enable.privileged` |
+| `installed` | 装了提权规则，且与当前生成一致 | 走 `sudo -n --` |
+| `wider` | **这台机器的用户本来就能免密执行更多东西**（`sudo -n -l` 里有 `NOPASSWD: ALL` 或更宽条目） | 通道可用（`sudo -n` 本来就能跑），但 `privilege.detail` 明说「本功能的最小规则不会增加任何限制」；`enable.privileged` 直接 `available:false`，不再诱导重复安装 |
+| `missing` | 没有可用的规则（未装 / 内容过期 / 读不到） | `available:false`，`blockedReason` 指向 `enable.privileged` |
 
 需要 root 的动作**不可用**时，`blockedReason` 末尾还会带一句「提权状态：进程本身是 root / 已装提权规则（sudo -n）/ 未装提权规则（见动作 enable.privileged）」，三种状态在文本里也能一眼分辨。
 
@@ -503,3 +506,36 @@ daemon **从不自己提权**（不做 `sudo` 提权之外的任何手段、不�
 - **反代 / web 预览必须配置 `allowedOrigins`**，否则跨站防护第 2 层会把浏览器发来的动作请求全部 `403`（curl 与桌面端原生请求不带 `Origin`，不受影响）。
 - **`http.Server.WriteTimeout` 是 320 秒** = 300 秒动作预算 + 20 秒余量。改预算时这个数要跟着改，否则长动作会被提前掐断。
 - 结构性加固（给「能改系统」的动作单开一个只监听 `127.0.0.1` 的端口或 Unix socket，让反代结构上到不了）留到下一个里程碑：那时这整道来源门可以从「猜头」退化成「端口即策略」。
+
+## 12. 跨站守卫（所有非 GET/HEAD 请求）
+**任意网页都不能让这台机器改状态。** 这条不是某一个端点的事，是**一个中间件**：
+
+```
+请求 → CORS（处理预检，只为白名单 Origin 回 ACAO） → 跨站守卫 → 鉴权（Bearer / 回环） → 路由
+```
+
+对 **除 `GET` / `HEAD` 之外的所有请求**（`POST` / `PUT` / `PATCH` / `DELETE`）逐条检查：
+
+| # | 规则 | 失败 |
+| --- | --- | --- |
+| 1 | `Content-Type` 必须是 `application/json`（允许带 charset 等参数） | `415` |
+| 2 | `Origin` 存在时必须是 `allowedOrigins` 里的值，且**不允许**是 `null`（沙箱 iframe 会给 null） | `403` |
+| 3 | `Sec-Fetch-Site` 存在时必须是 `same-origin` 或 `none` | `403` |
+
+覆盖的端点（当前全部改状态的接口）：
+
+| 端点 | 说明 |
+| --- | --- |
+| `POST /api/selftest/run` | 触发一次自检（会执行外部命令） |
+| `POST /api/services/{id}/restart` | 重启清单内服务 |
+| `PUT /api/manifest` | 重写 `services.json` |
+| `PUT /api/links` | 重写 `links.json` |
+| `POST /api/actions/{id}/run` | 受控执行面（§11），额外还有 `confirm:true` 与来源门 |
+
+要点与理由：
+
+- **为什么第 1 层是主防线**：跨站页面发不出 `application/json`（带这个类型必然触发预检，预检被 CORS 中间件拒），所以「简单请求」（`text/plain` / 表单）根本到不了 handler。第 2、3 层覆盖「预检被绕过」「浏览器不发预检」的残余情况。
+- **`Origin` 缺失才放行**：curl、桌面端原生请求没有浏览器上下文，不带 `Origin` / `Sec-Fetch-Site`。
+- **守卫在鉴权之前**：跨站请求无论带不带 token 都被拒，响应也不会泄露「token 对不对」；而且省一次鉴权比较。`GET` / `HEAD` 不经过守卫（读接口没有副作用，预检与探活也依赖它们），鉴权仍照旧生效。
+- **反代 / web 预览部署必须把网页 Origin 写进 `allowedOrigins`**，否则浏览器发来的所有改状态请求都会被 `403`（`cfg.AllowedOrigins` 的说明见 `docs/CONFIG.md`）。
+- 端点自己的业务错误（例如「该服务被禁止从界面重启」的 `403`）与守卫的 `403` 是两回事：守卫的错误体固定是 `{"error": "Origin 不被允许…" / "Sec-Fetch-Site 是 …"}`。

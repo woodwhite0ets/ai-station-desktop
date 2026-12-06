@@ -82,11 +82,13 @@ func RenderSudoRule(env Env) (SudoRule, error) {
 	}
 	sum := sha256.Sum256([]byte(content))
 	rule := SudoRule{
-		Path:           SudoersPath,
-		Mode:           SudoFileMode,
-		Content:        content,
-		SHA256:         hex.EncodeToString(sum[:]),
-		InstallCommand: "sudo install -m " + SudoFileMode + " /dev/stdin " + SudoersPath + " <<'EOF'\n" + content + "EOF",
+		Path:    SudoersPath,
+		Mode:    SudoFileMode,
+		Content: content,
+		SHA256:  hex.EncodeToString(sum[:]),
+		// 刻意不用 heredoc：内容里的换行/引号一旦没被正确处理，用户复制粘贴就会执行注入行。
+		// printf 的每一行都是单引号参数（内部 ' 用 '\'' 转义），整条命令只有一行。
+		InstallCommand: buildInstallCommand(SudoersPath, SudoFileMode, content),
 		RevertCommand:  "sudo rm -f " + SudoersPath,
 		Commands:       cmds,
 		Omitted:        omitted,
@@ -97,48 +99,52 @@ func RenderSudoRule(env Env) (SudoRule, error) {
 	return rule, nil
 }
 
-// sudoCommands 渲染允许的绝对路径命令。认不出/解析不到的动作不进规则，但会记在 omitted 里。
+// sudoCommands 渲染允许的绝对路径命令。
+//
+// 认不出发行版、二进制解析不到、**或者解析到的路径不可信**（用户可写 / 非 root 所有 /
+// 组可写 / 符号链接指向用户目录）→ 该条命令不进规则，原因记在 omitted 里。
 func sudoCommands(env Env) (cmds []string, omitted []string) {
 	d := env.distro()
-	cmdFor := func(bin string, pkgArgs []string) bool {
+
+	// trusted 解析并校验一个二进制，成功返回可以写进规则的前缀。
+	trusted := func(bin string) (string, bool) {
 		path, err := env.LookPath(bin)
 		if err != nil || path == "" {
-			return false
+			omitted = append(omitted, "找不到 "+bin+"：相关命令没有进规则")
+			return "", false
 		}
-		cmds = append(cmds, path+" "+strings.Join(pkgArgs, " "))
-		return true
+		clean, err := trustExecutable(env, path)
+		if err != nil {
+			omitted = append(omitted, bin+" 的路径不可信，没有进规则："+err.Error())
+			return "", false
+		}
+		return clean, true
 	}
+
 	switch d.Family {
 	case FamilyDebian:
-		if path, err := env.LookPath("apt-get"); err == nil && path != "" {
+		if path, ok := trusted("apt-get"); ok {
 			cmds = append(cmds, path+" update")
 			for _, pkgs := range [][]string{{"curl"}, {"nodejs", "npm"}, {"git"}} {
 				cmds = append(cmds, path+" install -y "+strings.Join(pkgs, " "))
 			}
-		} else {
-			omitted = append(omitted, "找不到 apt-get：Debian 系的三条装包命令没有进规则")
 		}
-	case FamilyArch:
-		for _, pkgs := range [][]string{{"curl"}, {"nodejs", "npm"}, {"git"}} {
-			if !cmdFor("pacman", append([]string{"-S", "--noconfirm"}, pkgs...)) {
-				omitted = append(omitted, "找不到 pacman：Arch 系的装包命令没有进规则")
-				break
-			}
+	case FamilyArch, FamilyFedora:
+		bin, prefix := "pacman", []string{"-S", "--noconfirm"}
+		if d.Family == FamilyFedora {
+			bin, prefix = "dnf", []string{"install", "-y"}
 		}
-	case FamilyFedora:
-		for _, pkgs := range [][]string{{"curl"}, {"nodejs", "npm"}, {"git"}} {
-			if !cmdFor("dnf", append([]string{"install", "-y"}, pkgs...)) {
-				omitted = append(omitted, "找不到 dnf：Fedora 系的装包命令没有进规则")
-				break
+		if path, ok := trusted(bin); ok {
+			for _, pkgs := range [][]string{{"curl"}, {"nodejs", "npm"}, {"git"}} {
+				cmds = append(cmds, path+" "+strings.Join(append(fixture(prefix...), pkgs...), " "))
 			}
 		}
 	default:
 		omitted = append(omitted, "认不出发行版（/etc/os-release 的 ID / ID_LIKE 不在支持列表）：三条装包命令没有进规则")
 	}
-	if path, err := env.LookPath(systemctlBin); err == nil && path != "" {
+
+	if path, ok := trusted(systemctlBin); ok {
 		cmds = append(cmds, path+" daemon-reload", path+" enable --now ai-stationd.service")
-	} else {
-		omitted = append(omitted, "找不到 systemctl：开机自启的两条命令没有进规则")
 	}
 	return cmds, omitted
 }
@@ -171,16 +177,36 @@ func validateSudoContent(content string, cmds []string) error {
 		return errors.New("规则里没有任何命令")
 	}
 	for _, c := range cmds {
-		if !strings.HasPrefix(c, "/") {
-			return fmt.Errorf("规则里的命令不是绝对路径：%q", c)
+		// 整条命令先查「不能有换行/制表符/控制字符」：strings.Fields 会把它们当分隔符吃掉，
+		// 只逐 token 校验会漏掉「路径里带 \nEOF\n」这类注入（复审实测过）。
+		if strings.ContainsAny(c, "\n\r\t") || !isPrintableASCII(c) {
+			return fmt.Errorf("规则里的命令含换行/控制字符/非 ASCII：%q", c)
 		}
-		for _, token := range strings.Fields(c) {
+		parts := strings.Fields(c)
+		if len(parts) == 0 {
+			return fmt.Errorf("规则里有空命令")
+		}
+		// 第一段必须是安全的绝对路径：带空格的路径会被 sudoers 读成「命令 + 参数」，语义全变。
+		if !strings.HasPrefix(parts[0], "/") || !sudoTokenOK.MatchString(parts[0]) {
+			return fmt.Errorf("规则里的命令路径不安全（必须是无空格/引号/通配的绝对路径）：%q", parts[0])
+		}
+		for _, token := range parts[1:] {
 			if !sudoTokenOK.MatchString(token) {
-				return fmt.Errorf("规则里的命令含非法字符：%q（整条：%q）", token, c)
+				return fmt.Errorf("规则里的命令参数含非法字符：%q（整条：%q）", token, c)
 			}
 		}
 	}
 	return nil
+}
+
+// isPrintableASCII 只允许可打印 ASCII：sudoers 里出现中文/emoji 之类只可能是注入。
+func isPrintableASCII(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
 // ShortSHA 给日志与界面用的短摘要。
@@ -189,4 +215,25 @@ func (r SudoRule) ShortSHA() string {
 		return r.SHA256
 	}
 	return r.SHA256[:12]
+}
+
+// buildInstallCommand 生成「用户复制粘贴一次」的安装命令。
+//
+// 必须是**单行**：内容里的换行只出现在 printf 的单引号参数里，粘贴时不会被 shell 当成
+// 新命令执行（heredoc 一旦被内容里的 EOF 打断就是这个后果）。
+func buildInstallCommand(path, mode, content string) string {
+	lines := strings.Split(strings.TrimSuffix(content, "\n"), "\n")
+	args := make([]string, 0, len(lines))
+	for _, line := range lines {
+		args = append(args, shellQuote(line))
+	}
+	return "printf '%s\\n' " + strings.Join(args, " ") +
+		" | sudo tee " + path + " >/dev/null && sudo chmod " + mode + " " + path
+}
+
+// shellQuote 是最小但正确的单引号转义：把 ' 变成 '\”。
+//
+// 内容里其实不允许出现任何引号（命令与字段都过字符白名单），这里是第二道保险。
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
