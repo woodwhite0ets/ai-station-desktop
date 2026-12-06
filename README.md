@@ -85,6 +85,15 @@ git tag v0.4.0 && git push origin v0.4.0    # 触发 .github/workflows/release.y
 > 资产含 `ai-stationd-linux-{amd64,arm64}` 与 `AI.Station_0.3.5_x64-setup.exe`。
 > 本地等价命令：`just release-daemon`（双架构二进制）+ `just check`（发版前守门）。
 
+## 开源前必做（当前仓库为私有）
+
+- [ ] **重写历史**：早期 `AGENTS.md` 的示例里出现过真实域名（当前提交已泛化，历史提交仍在）；
+      公开前用 `git filter-repo --replace-text` 清掉，再 force-push（会改写 tag 指向，需同步重建 release）
+- [ ] 全仓再跑一次隐私扫描：真实域名 / 公网 IP / 个人路径 / token / WireGuard 私钥
+- [ ] 确认 `config/` 下只有 `*.example.json`（用户配置 `links.json`、`config.json` 从不入库）
+- [ ] 确认 README 的截图与示例都是占位数据（`docs/STACK.md` 的版本号表是公开信息，可保留）
+- [ ] LICENSE（MIT）与 `AGENTS.md` 的红线一致
+
 ## 给实现模型（DeepSeek 等）的入口
 动手前按顺序读：
 1. [`AGENTS.md`](AGENTS.md) — 施工红线与验证要求
