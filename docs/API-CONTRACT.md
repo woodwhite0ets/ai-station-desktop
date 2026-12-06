@@ -543,7 +543,7 @@ daemon **从不自己提权**（不做 `sudo` 提权之外的任何手段、不�
 ## 13. 装配（stack）：`GET /api/stack` & `GET /api/stack/status`
 **把 M5 的只读计划与现状从 CLI 挪到 HTTP 面**，桌面端「装配」页（M7）才能渲染。装配的语义、配方格式与安全边界一律以 `docs/STACK-CONTRACT.md` 为准，本节只定 HTTP 形状。
 
-**硬边界：只读。** 这两个端点**不执行 install / uninstall**，也没有 `apply`（M6 才做）；除了 `status` 会跑 `verify.kind=command` 的固定 argv，daemon 不产生任何其它子进程。将来加写操作必须走 §12 的同一套中间件（跨站守卫 + 鉴权 + JSON 请求体），不许在这两个 GET 之外另开一条口子。
+**硬边界：只读。** 这两个端点**不执行 install / uninstall**，也没有 `apply`（应用内装配属于 M8，见 `docs/ARCHITECTURE.md` 的 M7/M8）；除了 `status` 会跑 `verify.kind=command` 的固定 argv，daemon 不产生任何其它子进程。将来加写操作必须走 §12 的同一套中间件（跨站守卫 + 鉴权 + JSON 请求体），不许在这两个 GET 之外另开一条口子。
 
 **`command` 判据的 argv 只来自配方文件，调用方无法传命令**：`?recipes=` 只能指定「去哪读配方」，不能塞命令进来；而且**只有内置配方**（随二进制分发，等价于代码）允许 `verify.kind=command`——用户目录里的配方带 command 一律在加载阶段被拒（`400`，见状态码表），`docs/STACK-CONTRACT.md` §4.1 是这条的权威表述。
 
