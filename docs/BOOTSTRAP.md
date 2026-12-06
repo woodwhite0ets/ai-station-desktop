@@ -16,6 +16,9 @@ bash scripts/bootstrap.sh --from-github <owner>/<repo>
 - **不需要自己造令牌**：省略 `--token` 时脚本生成 32 字节随机串（hex）写进配置，**只打印这一次**。
 - **默认只监听 `127.0.0.1:7777`**：只有本机（或同机反代）能连，这是安全默认。
 - **端口被占用会直接失败**：第 1 步就按 `addr` 试连一次，被别的进程占着就报出占用者（`ss -ltnp` 片段）并**非零退出**，不会把「装好了」误报给你。
+- **下载不会静默挂住**：打印「正在下载 …（约 6 MB）」，终端是 tty 时带进度条；
+  连接超时 10 秒、单次最长 300 秒（wget 读超时 30 秒、不自己重试），失败隔 2 秒**重试一次**，
+  两次都失败才报错，并给出可执行的出路（设 `https_proxy`、用 `AI_STATION_BINARY_URL=file://…` 喂本地文件）。
 
 ### 没有 systemd 的机器（容器、WSL 默认、精简发行版）
 
@@ -73,6 +76,7 @@ sudo bash scripts/bootstrap.sh --stack orca       # 同上，并套用参考清�
 | 本地文件（最快） | 把 `dist-bin/ai-stationd-linux-amd64` 拷到机器上，脚本会自动发现 | 能 scp 的同内网机器 |
 | GitHub Release（默认） | `--from-github <owner>/<repo> [--github-tag vX.Y.Z]` | 公开仓，**不需要 token、不需要 gh CLI** |
 | 直链下载 | `AI_STATION_BINARY_URL=https://.../ai-stationd-linux-amd64` | 内网文件服务 / 自建镜像 |
+| 本地文件当直链 | `AI_STATION_BINARY_URL=file:///path/to/ai-stationd` | 已经 scp 上去、不想放 `dist-bin/` |
 
 > **自己的私有 fork** 才需要 `AI_STATION_GITHUB_TOKEN`（会放进 `Authorization` 头）：私有 release 资产不支持匿名 URL。
 > 公开仓不要设它 —— 设了反而多一个泄露面。
@@ -90,6 +94,7 @@ sudo bash scripts/bootstrap.sh --stack orca       # 同上，并套用参考清�
 | 7 | 要用户自己造令牌 | 命令里挂 `--token "$(head -c16 /dev/urandom \| base64)"`，照看不懂也照不对 | 省略 `--token` 就自动生成 32 字节 hex，写进配置并只打印一次 |
 | 8 | 端口被别的服务占了 | 照常打印「完成」+ exit 0，探活失败只给一条跑不了的 `journalctl -u ai-stationd` | 第 1 步端口预检：报出占用者并非零退出；探活必须拿到 `"ok":true`，否则打印 daemon 实际输出并失败 |
 | 9 | 机器没有 systemd | 跳过服务注册后没人启动 daemon，照 README 的 `curl` 直接 connection refused | README / 本文都补了「手动前台启动」分支；脚本收尾改说「装好，但 daemon 还没在跑」而不是「完成」 |
+| 10 | 下载 GitHub 资产卡住 | `curl -fsSL` 没超时，光标停住 27 分钟不报错也不会自己失败，只能手动 `kill` | 连接 10s / 单次 300s 超时（wget `--tries=1`），下载前打印开始行、tty 下带进度条，失败重试一次，两次都失败才报错并给代理 / `file://` 本地文件两条出路 |
 
 顺带确认两条「没有也能跑」的路径：**没有 python3** → 按固定 schema 写配置；**没有 systemd** → 跳过服务注册并打印手动启动命令。
 
@@ -166,6 +171,7 @@ systemctl status ai-stationd --no-pager      # 服务在跑
 | 探活失败但服务在跑 | `--addr` 写成 `0.0.0.0` 时探活会自动改探 127.0.0.1；端口冲突改 `--addr` |
 | `端口 7777 已被占用` | 别的进程已经在 7777 上监听（bootstrap 会贴出 `ss -ltnp` 的占用行）：停掉它，或 `--addr 127.0.0.1:<另一个端口>` |
 | `curl` 报 connection refused | 多半是本机没有 systemd，daemon 没被启动：`sudo ai-stationd --config ~/.config/ai-station/config.json` 前台跑起来再试（脚本没启动 daemon 时不会假报「完成」） |
+| 下载很慢 / 卡住（GitHub 抽风） | 脚本会在 300 秒内自己失败并重试一次；两次都失败就换路：`export https_proxy=http://<你的代理>:<端口>` 重跑，或用 `AI_STATION_BINARY_URL=file:///path/to/ai-stationd` 直接喂本地文件 |
 | daemon 起不来 / 日志在哪 | 有 systemd 时：`journalctl -u ai-stationd -n 50 --no-pager`；没有 systemd 时：没有 `journalctl`，看前台启动那个终端的输出 |
 | 桌面端连不上 | 地址是否带端口、防火墙是否放行、daemon 是否绑了 `0.0.0.0` |
 | 界面全是「未运行」 | 本机没有 systemd：`/api/services` 会返回 `available:false` 说明 |

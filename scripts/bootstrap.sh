@@ -52,8 +52,9 @@ usage() {
   --dry-run           只打印将要做的事，不改动系统
   -h, --help          显示这段帮助
 
-环境变量：AI_STATION_BINARY_URL（直链下载）、AI_STATION_GITHUB_TOKEN（仅私有 fork 需要）、
-          AI_STATION_ADDR / AI_STATION_TOKEN / AI_STATION_BIN / AI_STATION_STACK
+环境变量：AI_STATION_BINARY_URL（直链下载，也接受 file:///本地/路径）、AI_STATION_GITHUB_TOKEN（仅私有 fork 需要）、
+          AI_STATION_ADDR / AI_STATION_TOKEN / AI_STATION_BIN / AI_STATION_STACK、
+          AI_STATION_DL_CONNECT_TIMEOUT / AI_STATION_DL_MAX_TIME（下载超时秒数，默认 10 / 300）
 文档：docs/BOOTSTRAP.md
 USAGE
 }
@@ -216,23 +217,52 @@ print_daemon_diagnostics() {
 
 TOKEN_GH="${AI_STATION_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}"
 
-# 下载：curl 优先，其次 wget。公开 Release 匿名可下；
+# 下载超时：GitHub 资产在大陆「连不上也不报错」是常态，没有超时就等于永久挂住
+# （实测在干净容器里静默挂了 27 分钟，人不 kill 它就不返回）。两个默认值之外的
+# 变量名带 DL_ 前缀，调小只是为了自测，正常安装不用碰。
+DL_CONNECT_TIMEOUT="${AI_STATION_DL_CONNECT_TIMEOUT:-10}"
+DL_MAX_TIME="${AI_STATION_DL_MAX_TIME:-300}"
+DL_WGET_TIMEOUT="${AI_STATION_DL_WGET_TIMEOUT:-30}"
+DL_TRIES="${AI_STATION_DL_TRIES:-2}"
+DL_RETRY_SLEEP="${AI_STATION_DL_RETRY_SLEEP:-2}"
+
+# 单次下载：curl 优先，其次 wget。公开 Release 匿名可下；
 # 只有私有 fork 的资产需要 AI_STATION_GITHUB_TOKEN / GITHUB_TOKEN（放进 Authorization 头）。
-download_binary() {
-  local url="$1" out="$2"
+# 进度：stderr 是 tty 时给进度条（curl -#），不是 tty 就只留错误，由调用方打开始/结束两行。
+download_once() {
+  local url="$1" out="$2" progress=(-sS) auth=() header=()
+  rm -f "$out"
   if command -v curl >/dev/null 2>&1; then
-    if [ -n "$TOKEN_GH" ]; then
-      curl -fsSL -H "Authorization: Bearer $TOKEN_GH" "$url" -o "$out"
+    if [ -t 2 ]; then progress=(-#); fi
+    if [ -n "$TOKEN_GH" ]; then auth=(-H "Authorization: Bearer $TOKEN_GH"); fi
+    # 外层 timeout 再套一层：--max-time 管单次请求，DNS 卡住之类的极端情况由它兜底
+    if command -v timeout >/dev/null 2>&1; then
+      timeout "$((DL_MAX_TIME + 15))" curl "${progress[@]}" "${auth[@]}" \
+        --connect-timeout "$DL_CONNECT_TIMEOUT" --max-time "$DL_MAX_TIME" \
+        -fL "$url" -o "$out"
     else
-      curl -fsSL "$url" -o "$out"
+      curl "${progress[@]}" "${auth[@]}" \
+        --connect-timeout "$DL_CONNECT_TIMEOUT" --max-time "$DL_MAX_TIME" \
+        -fL "$url" -o "$out"
     fi
     return $?
   fi
   if command -v wget >/dev/null 2>&1; then
-    if [ -n "$TOKEN_GH" ]; then
-      wget -q --header="Authorization: Bearer $TOKEN_GH" -O "$out" "$url"
+    # wget 默认自己重试 20 次：服务器「接了连接不回包」时会一直被它重试，等于不失败。
+    # --tries=1 关掉它自己的重试（重试由 download_binary 统一做一次），总时长靠外层 timeout。
+    if [ -n "$TOKEN_GH" ]; then header=(--header="Authorization: Bearer $TOKEN_GH"); fi
+    if [ -t 2 ]; then
+      if command -v timeout >/dev/null 2>&1; then
+        timeout "$DL_MAX_TIME" wget --timeout="$DL_WGET_TIMEOUT" --tries=1 \
+          "${header[@]}" -O "$out" "$url"
+      else
+        wget --timeout="$DL_WGET_TIMEOUT" --tries=1 "${header[@]}" -O "$out" "$url"
+      fi
+    elif command -v timeout >/dev/null 2>&1; then
+      timeout "$DL_MAX_TIME" wget -q --timeout="$DL_WGET_TIMEOUT" --tries=1 \
+        "${header[@]}" -O "$out" "$url"
     else
-      wget -q -O "$out" "$url"
+      wget -q --timeout="$DL_WGET_TIMEOUT" --tries=1 "${header[@]}" -O "$out" "$url"
     fi
     return $?
   fi
@@ -241,6 +271,35 @@ download_binary() {
   say "      Fedora/Rocky : dnf install -y curl" >&2
   say "      Arch         : pacman -S --noconfirm curl" >&2
   say "      Alpine       : apk add curl" >&2
+  return 127
+}
+
+# 下载 = 打印开始行 + 至多 DL_TRIES 次尝试（间隔 DL_RETRY_SLEEP 秒）+ 打印结束行。
+# 任何一个环节都别再是「静默挂住」：开始有行、失败有原因、重试有编号、成功有 ✓。
+# 所有进度信息都走 stderr：pick_binary 的 stdout 只能是二进制路径，不能被聊天污染。
+download_binary() {
+  local url="$1" out="$2" attempt rc name
+  name="${3:-${url##*/}}"
+  if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+    # 缺下载工具不是网络问题，别重试：download_once 会打印四条安装命令，返回 127
+    download_once "$url" "$out"
+    return 127
+  fi
+  say "  正在下载 $name（约 6 MB）…" >&2
+  for attempt in $(seq 1 "$DL_TRIES"); do
+    rc=0
+    download_once "$url" "$out" || rc=$?
+    if [ "$rc" -eq 0 ] && [ -s "$out" ]; then
+      say "  ✓ 下载完成：$name" >&2
+      return 0
+    fi
+    say "  ✗ 第 $attempt 次下载失败（退出码 $rc）" >&2
+    if [ "$attempt" -lt "$DL_TRIES" ]; then
+      say "  ${DL_RETRY_SLEEP} 秒后重试（第 $((attempt + 1)) 次尝试）…" >&2
+      sleep "$DL_RETRY_SLEEP"
+    fi
+  done
+  rm -f "$out"
   return 1
 }
 
@@ -271,7 +330,7 @@ find_stack_profile() {
 }
 
 pick_binary() {
-  local arch local_bin script_dir
+  local arch local_bin script_dir rc
   arch="$(uname -m)"
   case "$arch" in
     x86_64|amd64) arch=amd64 ;;
@@ -302,16 +361,19 @@ pick_binary() {
     if [ "$DRY_RUN" -eq 1 ]; then
       # stderr：pick_binary 的 stdout 就是「二进制路径」，不能被预演信息污染
       printf '  [dry-run] download %s -> %s\n' "$BINARY_URL" "$tmp" >&2
+      printf '  [dry-run] 超时：连接 %ss / 单次最长 %ss（curl）或读超时 %ss（wget）；失败重试 %s 次，间隔 %ss\n' \
+        "$DL_CONNECT_TIMEOUT" "$DL_MAX_TIME" "$DL_WGET_TIMEOUT" "$DL_TRIES" "$DL_RETRY_SLEEP" >&2
     else
       download_binary "$BINARY_URL" "$tmp" || {
-        # 没有下载工具时 download_binary 已给出安装指引，别再误导成「鉴权问题」
-        if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
-          exit 1
-        fi
+        rc=$?
+        # 没有下载工具时 download_once 已给出安装指引，别再误导成「鉴权问题」
+        if [ "$rc" -eq 127 ]; then exit 1; fi
         say "  ✗ 下载失败：$BINARY_URL" >&2
         say "     公开仓库匿名可下，确认仓库名 / tag / 架构后重试" >&2
+        say "     网络到 GitHub 不通或很慢时，可以设代理：export https_proxy=http://<你的代理>:<端口> 后重跑" >&2
+        say "     或者从任意地方把二进制拷过来：AI_STATION_BINARY_URL=file:///path/to/ai-stationd 重跑" >&2
+        say "       （已经有本地文件时放进 dist-bin/ 会被自动发现，或用 AI_STATION_BIN 指定安装目标）" >&2
         say "     私有 fork 才需要：export AI_STATION_GITHUB_TOKEN=<有 repo 读权限的 token> 后重跑" >&2
-        say "     或者把 ai-stationd 二进制拷到目标机（dist-bin/ 会被自动发现）" >&2
         exit 1
       }
       verify_binary "$tmp" || { say "  ✗ 二进制校验失败，中止安装" >&2; exit 1; }
