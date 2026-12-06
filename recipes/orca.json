@@ -12,6 +12,11 @@
   "dependsOn": [],
   "detect": {
     "binary": "orca-ide",
+    "binaries": [
+      "~/.local/bin/orca-ide",
+      "/opt/Orca/resources/bin/orca-ide",
+      "/usr/bin/orca-ide"
+    ],
     "unit": "orca-serve.service",
     "unitScope": "user",
     "port": 6768,

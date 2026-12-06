@@ -265,6 +265,8 @@ func TestValidationRejects(t *testing.T) {
 		{"模板目标不许带目录", `{"schemaVersion":1,"id":"k","title":"t","kind":"paths","detect":{"dir":"~/kb"},
 		  "install":[{"installer":"paths","paths":["~/kb"]}],"templates":[{"from":"kb/README.md","to":"../x.md"}],
 		  "verify":[{"kind":"path","path":"~/kb"}]}`, "不能带目录"},
+		{"binaries 候选要绝对路径", `{"schemaVersion":1,"id":"x","title":"t","kind":"user","detect":{"binary":"x","binaries":["bin/x"]},
+		  "install":[{"installer":"manual","why":"x"}],"verify":[{"kind":"tcp","port":1}]}`, "detect.binaries[0]"},
 		{"args 占位符必须闭合", `{"schemaVersion":1,"id":"x","title":"t","kind":"user","detect":{"binary":"x"},
 		  "install":[{"installer":"manual","why":"x"}],
 		  "service":{"manager":"systemd-user","unit":"x","exec":"/usr/bin/x","args":["serve","a@b"],"env":{"PATH":"/usr/bin"}},
@@ -325,14 +327,20 @@ func TestDetectHonoursDetectors(t *testing.T) {
 		Timeout: 300 * time.Millisecond,
 		LookPath: func(name string) (string, error) {
 			switch name {
-			case "orca-ide":
-				return "/opt/orca/bin/orca-ide", nil
 			case "magpie":
 				return "/home/test/.local/bin/magpie", nil
 			case "systemctl":
 				return "/usr/bin/systemctl", nil
 			}
 			return "", errors.New("not found")
+		},
+		// orca 的 PATH 名字故意找不到：走 detect.binaries 的绝对路径候选（Stat），
+		// 这正是「官方客户端装在别处」的实际情形。
+		Stat: func(path string) error {
+			if path == "/home/test/.local/bin/orca-ide" {
+				return nil
+			}
+			return errors.New("no such file")
 		},
 		Run: func(_ context.Context, name string, args ...string) (string, error) {
 			calls[name+" "+strings.Join(args, " ")] = "1"
@@ -350,7 +358,7 @@ func TestDetectHonoursDetectors(t *testing.T) {
 			}
 			return errors.New("connection refused")
 		},
-		Home: func() (string, error) { return "/home/test", nil },
+		Home: "/home/test",
 		ListDir: func(path string) ([]string, error) {
 			calls["listdir "+path] = "1"
 			if path != "/home/test/ai-workstation/kb" {
@@ -368,7 +376,10 @@ func TestDetectHonoursDetectors(t *testing.T) {
 		byID[s.ID] = s
 	}
 	if !byID["orca"].Installed {
-		t.Fatalf("orca 二进制在、端口通，应判为已装：%+v", byID["orca"])
+		t.Fatalf("orca 的 binaries 候选路径在，应判为已装：%+v", byID["orca"])
+	}
+	if !strings.Contains(strings.Join(byID["orca"].Evidence, " · "), "/home/test/.local/bin/orca-ide") {
+		t.Fatalf("证据里要给出解析后的绝对路径：%v", byID["orca"].Evidence)
 	}
 	if byID["orca"].Version != "orca 1.4.292" {
 		t.Fatalf("版本没取到：%q", byID["orca"].Version)

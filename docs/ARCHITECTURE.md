@@ -129,11 +129,11 @@ ai-station-desktop/
 - **验收**：推送 tag 后自动产出可直接双击安装的 Windows 安装包。
 
 ### M5：装配计划（`recipes/` + `stack plan|status`）
-- 契约见 `docs/STACK-CONTRACT.md`：组件配方（`recipes/<id>.json`）+ 档位（`recipes/stacks/<id>.json`），默认档 `orca` = ai-stationd / orca / magpie / openviking 四件。
+- 契约见 `docs/STACK-CONTRACT.md`：组件配方（`recipes/<id>.json`）+ 档位（`recipes/stacks/<id>.json`）+ agent 配置（`agents/<id>.json`），默认档 `orca` = orca / magpie / kb 三件。
 - `ai-stationd stack list|plan|status`：**只读**。`plan` 出有序步骤（体积/端口/权限/验收），`status` 如实报每个组件装没装。
-- 配方是数据不是脚本：installer 只有 `package` / `release-binary` / `docker-image` / `uv-tool` / `npm-global` / `paths` / `manual` 七种枚举，配方里没有 shell 字符串。
+- 配方是数据不是脚本：安装器只有 `package` / `release-binary` / `docker-image` / `paths` / `manual` 五种枚举，卸载另有 `templates`（只删我们放进去的模板，目录永不删）；配方里没有 shell 字符串。
 - 同一份数据的只读 HTTP 面：`GET /api/stack`（计划）与 `GET /api/stack/status`（现状 + 验收结论），形状见 `docs/API-CONTRACT.md` §13；`status` 带 10 秒缓存，`plan` 不缓存。CLI 与 HTTP 共用 `BuildPlan` / `recipeStatus` / `Verify`，不各算一遍。
-- **验收**：`ai-stationd stack plan` 打印 4 步（ai-stationd → orca → magpie → openviking）且依赖有序；`stack status` 在没装组件的机器上全部如实报未安装；两个 HTTP 端点形状与 §13 一致；`go test ./...` 绿。
+- **验收**：`ai-stationd stack plan` 打印 3 步（orca → magpie → kb）且依赖有序；`stack status` 在没装组件的机器上全部如实报未安装；`stack uninstall` 只预览、不删任何东西；两个 HTTP 端点形状与 §13 一致；`go test ./...` 绿。
 
 ### M6（未开工）：受控执行 `stack apply`
 - 一次性提权会话逐 step 执行（幂等、可续跑、下载带超时/重试/`file://` 兜底），装完写服务清单并跑 `verify`。

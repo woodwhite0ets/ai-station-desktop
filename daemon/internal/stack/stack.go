@@ -125,7 +125,11 @@ type Recipe struct {
 
 // Detect 说清「怎么判断它已经在本机上了」。几条依据可以任意组合，至少给一条。
 type Detect struct {
-	Binary      string   `json:"binary"`
+	Binary string `json:"binary"`
+	// Binaries 是 binary 之外的候选可执行文件（绝对路径或 ~/ 开头）：任一找到即算在位。
+	// 用于「上游把可执行文件装在 /opt 或 ~/.local/opt 下、PATH 上也可能有符号链接」这类
+	// 不统一的安装方式（Orca 就是：桌面客户端自带一份，server tarball 装另一份）。
+	Binaries    []string `json:"binaries"`
 	VersionArgs []string `json:"versionArgs"`
 	Unit        string   `json:"unit"`
 	UnitScope   string   `json:"unitScope"` // system（默认）| user
@@ -505,6 +509,11 @@ func (r *Recipe) validate() error {
 	if !r.Detect.any() {
 		return &ValidationError{File: file, Field: "detect", Msg: "至少给一条判据（binary / unit / container / port）"}
 	}
+	for i, b := range r.Detect.Binaries {
+		if !isAbsOrHomePath(b) {
+			return &ValidationError{File: file, Field: fmt.Sprintf("detect.binaries[%d]", i), Msg: "必须是绝对路径或以 ~/ 开头，且不许出现 ..：" + b}
+		}
+	}
 	if r.Detect.Dir != "" && !isAbsOrHomePath(r.Detect.Dir) {
 		return &ValidationError{File: file, Field: "detect.dir", Msg: "必须是绝对路径或以 ~/ 开头，且不许出现 ..：" + r.Detect.Dir}
 	}
@@ -632,7 +641,22 @@ func (svc *ServiceSpec) validate(field string) *ValidationError {
 }
 
 func (d Detect) any() bool {
-	return d.Binary != "" || d.Unit != "" || d.Container != "" || d.Port != 0 || d.Dir != ""
+	return d.Binary != "" || len(d.Binaries) > 0 || d.Unit != "" || d.Container != "" || d.Port != 0 || d.Dir != ""
+}
+
+// Candidates 返回要依次尝试的可执行文件：binary 在前，binaries 补在后面。
+// 顺序有意义：PATH 上的名字最可能是用户当前真正在用的那份。
+func (d Detect) Candidates() []string {
+	out := make([]string, 0, 1+len(d.Binaries))
+	if d.Binary != "" {
+		out = append(out, d.Binary)
+	}
+	for _, b := range d.Binaries {
+		if strings.TrimSpace(b) != "" {
+			out = append(out, b)
+		}
+	}
+	return out
 }
 
 func (c Check) validate() *ValidationError {

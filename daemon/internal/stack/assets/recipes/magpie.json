@@ -12,12 +12,13 @@
   "dependsOn": [],
   "detect": {
     "binary": "magpie",
+    "binaries": [
+      "~/.local/bin/magpie",
+      "~/.local/libexec/magpie"
+    ],
     "unit": "magpie.service",
     "unitScope": "user",
-    "port": 3430,
-    "versionArgs": [
-      "--version"
-    ]
+    "port": 3430
   },
   "install": [
     {
