@@ -24,12 +24,12 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: daemon/go.sum
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
@@ -49,8 +49,8 @@ jobs:
       matrix:
         arch: [amd64, arm64]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: daemon/go.sum
@@ -62,10 +62,12 @@ jobs:
         run: |
           cd daemon
           VERSION="${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', github.run_number) }}"
-          go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o "../dist-bin/ai-stationd-linux-${{ matrix.arch }}" .
-          file "../dist-bin/ai-stationd-linux-${{ matrix.arch }}"
-          "../dist-bin/ai-stationd-linux-${{ matrix.arch }}" --version
-      - uses: actions/upload-artifact@v4
+          OUT="../dist-bin/ai-stationd-linux-${{ matrix.arch }}"
+          go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o "$OUT" .
+          # 交叉产物只能用 file 判断；-version 冒烟只在原生架构（amd64 runner）跑
+          file "$OUT"
+          if [ "${{ matrix.arch }}" = "amd64" ]; then "$OUT" --version; fi
+      - uses: actions/upload-artifact@v7
         with:
           name: ai-stationd-linux-${{ matrix.arch }}
           path: dist-bin/ai-stationd-linux-${{ matrix.arch }}
@@ -75,8 +77,8 @@ jobs:
     needs: check
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
@@ -90,7 +92,7 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npm run tauri build
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-installer
           path: |
@@ -102,13 +104,13 @@ jobs:
     needs: [daemon, desktop]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
       - name: 列出产物
         run: ls -lhR artifacts | head -40
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           # 手动触发没有 tag 时用它兜底，避免建出一个无版本号的 release
           tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', github.run_number) }}
