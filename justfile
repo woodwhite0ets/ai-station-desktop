@@ -30,5 +30,5 @@ check-scripts:
 
 check: check-assets check-scripts
     @if [ -f daemon/go.mod ]; then (cd daemon && go vet ./... && go test ./...); fi
-    @if [ -f desktop/package.json ]; then (cd desktop && npm run build); fi
+    @if [ -f desktop/package.json ]; then (cd desktop && npm test && npm run build); fi
     @echo "✅ ai-station-desktop check passed"

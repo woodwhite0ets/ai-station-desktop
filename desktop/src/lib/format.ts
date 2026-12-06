@@ -30,6 +30,16 @@ export function formatClock(ts: number | null): string {
   return new Date(ts).toLocaleTimeString('zh-CN', { hour12: false })
 }
 
+/** 一步 / 一次动作的耗时（mono 显示，不四舍五入成「差不多」）。 */
+export function formatMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return '—'
+  if (ms < 1000) return `${Math.round(ms)} ms`
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)} s`
+  const m = Math.floor(ms / 60_000)
+  const s = Math.round((ms % 60_000) / 1000)
+  return `${m} 分 ${s} 秒`
+}
+
 export function formatRanAt(iso: string): string {
   if (!iso) return '—'
   const d = new Date(iso)
