@@ -4,34 +4,39 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"ai-station-desktop/daemon/internal/agents"
 )
 
 // Plan 是一次装配的计划：有序步骤 + 人可读的代价（体积、端口、权限）。
 // 计划是纯数据计算结果——生成它不会碰系统。
 type Plan struct {
-	Stack   string     `json:"stack"`
-	Title   string     `json:"title"`
-	Desc    string     `json:"desc"`
-	Steps   []PlanStep `json:"steps"`
-	SizeMB  int        `json:"sizeMB"`
-	Sources []string   `json:"-"`
+	Stack string     `json:"stack"`
+	Title string     `json:"title"`
+	Desc  string     `json:"desc"`
+	Steps []PlanStep `json:"steps"`
+	// Agents 是尾部独立的「配置」区块：把 agent 接到网关，不是安装步。
+	Agents  []agents.PlanStep `json:"agents"`
+	SizeMB  int               `json:"sizeMB"`
+	Sources []string          `json:"-"`
 }
 
 // PlanStep 是计划里的一步。
 type PlanStep struct {
-	Order        int      `json:"order"`
-	ID           string   `json:"id"`
-	Title        string   `json:"title"`
-	Role         string   `json:"role"`
-	Kind         string   `json:"kind"`
-	RequiresRoot bool     `json:"requiresRoot"`
-	SizeMB       int      `json:"sizeMB"`
-	Ports        []int    `json:"ports"`
-	DependsOn    []string `json:"dependsOn"`
-	Installer    string   `json:"installer"`
-	Manual       bool     `json:"manual"`
-	Verify       []string `json:"verify"`
-	Notes        string   `json:"notes"`
+	Order        int          `json:"order"`
+	ID           string       `json:"id"`
+	Title        string       `json:"title"`
+	Role         string       `json:"role"`
+	Kind         string       `json:"kind"`
+	RequiresRoot bool         `json:"requiresRoot"`
+	SizeMB       int          `json:"sizeMB"`
+	Ports        []int        `json:"ports"`
+	DependsOn    []string     `json:"dependsOn"`
+	Installer    string       `json:"installer"`
+	Manual       bool         `json:"manual"`
+	Service      *ServiceView `json:"service,omitempty"`
+	Verify       []string     `json:"verify"`
+	Notes        string       `json:"notes"`
 }
 
 // BuildPlan 把档位展开成有序计划。
@@ -109,6 +114,7 @@ func (s *Set) BuildPlan(stackID string) (*Plan, error) {
 			DependsOn:    r.DependsOn,
 			Installer:    DescribeInstall(r.Install),
 			Manual:       allManual(r.Install),
+			Service:      newServiceView(r.Service),
 			Verify:       DescribeVerify(r.Verify),
 			Notes:        r.Notes,
 		}
@@ -118,6 +124,40 @@ func (s *Set) BuildPlan(stackID string) (*Plan, error) {
 	}
 	sort.SliceStable(plan.Steps, func(i, j int) bool { return plan.Steps[i].Order < plan.Steps[j].Order })
 	return plan, nil
+}
+
+// ServiceView 是 service 块对外的形状：**env 只给键名，值一律打码**。
+//
+// 为什么不在对外结构里直接放 map：env 里迟早会有 key/token（本机 magpie 的 unit 就带着
+// MAGPIE_WEB_KEY），而 plan 会被打到终端、进日志、进桌面端。「键名 + 打码」足够表达
+// 「我们会设哪些环境变量」，真值只在 M6 执行时从配方里取，不经过任何输出。
+type ServiceView struct {
+	Manager string   `json:"manager"`
+	Unit    string   `json:"unit"` // 规范化后的 unit 名（带 .service）
+	Exec    string   `json:"exec"`
+	Args    []string `json:"args"`
+	EnvKeys []string `json:"envKeys"`
+	Enable  bool     `json:"enable"`
+}
+
+// newServiceView 把配方里的 service 块转成对外形状；nil 原样返回 nil。
+func newServiceView(svc *ServiceSpec) *ServiceView {
+	if svc == nil {
+		return nil
+	}
+	envKeys := make([]string, 0, len(svc.Env))
+	for k := range svc.Env {
+		envKeys = append(envKeys, k)
+	}
+	sort.Strings(envKeys)
+	return &ServiceView{
+		Manager: svc.Manager,
+		Unit:    svc.UnitName(),
+		Exec:    svc.Exec,
+		Args:    emptyIfNil(svc.Args),
+		EnvKeys: envKeys,
+		Enable:  svc.Enable,
+	}
 }
 
 // allManual 表示这个组件没有无人值守安装方式，只能人工。
@@ -150,12 +190,8 @@ func DescribeInstall(steps []Step) string {
 			parts = append(parts, fmt.Sprintf("release 二进制 %s ← %s", st.Repo, st.Asset))
 		case InstallerDockerImage:
 			parts = append(parts, "容器 "+st.Image+"（名字 "+st.Container+"）")
-		case InstallerUVTool:
-			parts = append(parts, "uv tool install "+st.Package)
-		case InstallerNpmGlobal:
-			parts = append(parts, "npm i -g "+st.Package)
 		case InstallerPaths:
-			parts = append(parts, "删除路径 "+strings.Join(st.Paths, " "))
+			parts = append(parts, "建目录 "+strings.Join(st.Paths, " "))
 		case InstallerManual:
 			// doc（去哪装）与 why（为什么人工 / 装完怎么起）是两个信息，不能互相
 			// 覆盖：用户需要的是可操作的下一步，而不是一个链接。
@@ -189,6 +225,8 @@ func DescribeVerify(checks []Check) []string {
 			out = append(out, s)
 		case "command":
 			out = append(out, "命令 "+strings.Join(c.Argv, " ")+" 退出码 0")
+		case "path":
+			out = append(out, "目录 "+c.Path+" 存在且可读")
 		default:
 			out = append(out, c.Kind)
 		}

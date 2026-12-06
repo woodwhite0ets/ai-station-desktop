@@ -13,11 +13,14 @@ sync-assets:
     cp config/links.example.json daemon/internal/settings/assets/links.example.json
     @echo "✅ 内嵌样例已同步"
 
-# 改完 recipes/*.json 后把配方同步进 daemon 的内嵌资源（--stack plan 读的是这份）
+# 改完 recipes/*.json 与 agents/*.json 后把配方同步进 daemon 的内嵌资源
+# （`stack plan` 读的是内嵌这份；只 cp 不删，所以删掉的配方要自己从 assets 里删）
 sync-recipes:
     cp recipes/*.json daemon/internal/stack/assets/recipes/
     cp recipes/stacks/*.json daemon/internal/stack/assets/recipes/stacks/
-    @echo "✅ 装配配方已同步"
+    cp agents/*.json daemon/internal/agents/assets/
+    cp templates/kb/README.md daemon/internal/stack/assets/templates/kb/README.md
+    @echo "✅ 装配配方与 agent 配置已同步"
 
 # 仓库样例是唯一真源；内嵌副本必须一致，否则二进制里的模板会和文档分叉
 check-assets:

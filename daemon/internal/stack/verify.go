@@ -75,6 +75,16 @@ func (d *Detector) verifyOne(ctx context.Context, c Check, allowCommand bool) Ve
 		}
 		return VerifyResult{Kind: c.Kind, OK: true, Detail: detail}
 
+	case "path":
+		if d.ListDir == nil {
+			return VerifyResult{Kind: c.Kind, Detail: "跳过：没有注入目录探针（" + c.Path + " 未检查）"}
+		}
+		names, err := d.ListDir(d.expand(c.Path))
+		if err != nil {
+			return VerifyResult{Kind: c.Kind, Detail: "目录 " + c.Path + " 不可读：" + err.Error()}
+		}
+		return VerifyResult{Kind: c.Kind, OK: true, Detail: fmt.Sprintf("目录 %s 可读（%d 项）", c.Path, len(names))}
+
 	case "command":
 		if !allowCommand {
 			// 不是「跳过」也不是「没过」：这条判据本身就不被允许，如实说清来源规则。

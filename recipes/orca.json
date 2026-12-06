@@ -6,20 +6,33 @@
   "desc": "常开站的工作台：仓库、worktree、终端和 agent 会话都在 host 上，Windows 客户端只是 UI。orca 档的主轴组件，装的是 stablyai/orca 发布的 server-only tarball。",
   "requiresRoot": false,
   "sizeMB": 178,
-  "ports": [6768],
-  "dependsOn": ["ai-stationd"],
+  "ports": [
+    6768
+  ],
+  "dependsOn": [],
   "detect": {
     "binary": "orca-ide",
-    "binaries": ["~/.local/bin/orca-ide", "/opt/Orca/resources/bin/orca-ide", "/usr/bin/orca-ide"],
+    "binaries": [
+      "~/.local/bin/orca-ide",
+      "/opt/Orca/resources/bin/orca-ide",
+      "/usr/bin/orca-ide"
+    ],
+    "unit": "orca-serve.service",
+    "unitScope": "user",
     "port": 6768,
-    "versionArgs": ["--version"]
+    "versionArgs": [
+      "--version"
+    ]
   },
   "install": [
     {
       "installer": "release-binary",
       "repo": "stablyai/orca",
       "asset": "orca-server-linux-{arch}.tar.gz",
-      "archMap": { "amd64": "x64", "arm64": "arm64" },
+      "archMap": {
+        "amd64": "x64",
+        "arm64": "arm64"
+      },
       "sha256Asset": "orca-server-sha256sums.txt",
       "format": "tar.gz",
       "extractTo": "~/.local/opt/orca",
@@ -27,6 +40,24 @@
       "notes": "实测 v1.4.292（ubuntu:24.04 容器）：tarball 里只有唯一顶层目录 orca-server-1.4.292-linux-x64/，可执行文件是它下面的 bin/orca-ide（524 B 启动器，按自身位置定位同级的 runtimes/node 与 orcad/），所以解包要剥掉那层顶层目录（--strip-components=1），落到 ~/.local/opt/orca/{bin,orcad,out,runtimes}；解完 178 MB（含自带 node 24 运行时）。link 指向包内 bin/orca-ide：启动器会 readlink -f 自己，经符号链接也能找到正确的根。"
     }
   ],
+  "service": {
+    "manager": "systemd-user",
+    "unit": "orca-serve",
+    "exec": "~/.local/bin/orca-ide",
+    "args": [
+      "serve",
+      "--bind",
+      "0.0.0.0",
+      "--pairing-address",
+      "@LAN_ADDRESS@",
+      "--port",
+      "6768"
+    ],
+    "env": {
+      "PATH": "<启动时的 PATH>"
+    },
+    "enable": true
+  },
   "verify": [
     {
       "kind": "tcp",
@@ -39,9 +70,12 @@
       "bodyContains": "Orca Web"
     }
   ],
-  "notes": "两个来源都认：tarball 装到 ~/.local/opt/orca（本配方的路径），Orca 桌面客户端自带的那份在 /opt/Orca/resources/bin/orca-ide，detect 里都列。安装只要用户权限（不碰 /opt 与 /usr/local），所以 requiresRoot=false；host 端口 6768。",
+  "notes": "service.exec 就是 install.link 落地的那个文件（~/.local/bin/orca-ide → 安装目录里的 bin/orca-ide）：装的东西与跑的东西必须是同一个。args 按本机真实 unit 逐字对齐（serve --bind 0.0.0.0 --pairing-address <局域网地址> --port 6768）——这条 unit 的存在理由就是 LAN 配对，少了 --pairing-address Windows 客户端连不上；@LAN_ADDRESS@ 由 M6 换成本机局域网地址（取不到时用 127.0.0.1，并在输出里说明只本机能配对）。--bind 0.0.0.0 是为跨机配对，防火墙仍需放行；只本机用可以改 127.0.0.1。env.PATH 写占位值：user unit 不继承登录 shell 的 PATH，裸命令名与依赖 PATH 的子进程都会踩坑。",
   "uninstall": {
     "installer": "paths",
-    "paths": ["~/.local/opt/orca", "~/.local/bin/orca-ide"]
+    "paths": [
+      "~/.local/opt/orca",
+      "~/.local/bin/orca-ide"
+    ]
   }
 }

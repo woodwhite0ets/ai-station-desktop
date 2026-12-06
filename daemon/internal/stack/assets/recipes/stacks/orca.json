@@ -1,12 +1,11 @@
 {
   "schemaVersion": 1,
   "id": "orca",
-  "title": "以 Orca 为工作台（默认档）",
-  "desc": "一台常开 Linux 上跑控制面 + 工作台 + 模型网关 + 知识库，Windows 上开 AI Station 和 Orca 客户端。默认不要求在本机跑模型——想跑再加 models 档。",
+  "title": "以 Orca 为工作台（默认档：三件）",
+  "desc": "一台常开 Linux 上只跑三件：Orca 工作台 + magpie 模型网关 + 一个 markdown 知识库目录，Windows 上开 AI Station 和 Orca 客户端。装配完还会把本机已装的 agent 接到网关上（M6）。不装向量库、不装 embedding 模型——知识库是文件，agent 直接读。",
   "components": [
-    { "id": "ai-stationd", "role": "required" },
     { "id": "orca", "role": "required" },
     { "id": "magpie", "role": "required" },
-    { "id": "openviking", "role": "required" }
+    { "id": "kb", "role": "required" }
   ]
 }

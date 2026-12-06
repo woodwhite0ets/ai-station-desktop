@@ -1,9 +1,0 @@
-{
-  "schemaVersion": 1,
-  "id": "expose",
-  "title": "跨机访问（加项档）",
-  "desc": "要把工作站暴露到别的机器或公网才选：Caddy 做反代 + 泛域名 HTTPS。只在本机用时不需要它。",
-  "components": [
-    { "id": "caddy", "role": "required" }
-  ]
-}

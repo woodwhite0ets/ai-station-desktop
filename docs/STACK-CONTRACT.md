@@ -1,7 +1,8 @@
 # 装配契约（STACK-CONTRACT）
 
-> 状态：**M5 已落地（只读）**。`plan` / `status` 已经能跑；`apply`（真的装）是 M6，
+> 状态：**M5 已落地（只读）**。`plan` / `status` 已经能跑；`apply`（真的装、生成 unit、写 agent 配置）是 M6，
 > 本文件里凡是标 **M6** 的都还没实现，写在这里是为了先把形状定死。
+> 当前形状覆盖三块：**怎么跑**（§2.1.1 `service`）、**怎么接**（§2.6 `agents/`）、**知识库长什么样**（§2.7）。
 
 ## 0. 这个契约解决什么
 
@@ -13,7 +14,7 @@ AI Station 现在的边界是「只读观测 + 白名单动作」：装完只得
 ```
 
 目标一句话：**让一个陌生人在一台干净的 Linux 上，从「什么都没有」到「Orca 能连、模型能答、
-知识库能查」**，中途不需要自己拼一串组件的安装命令。
+知识库能查」**，中途不需要自己拼组件安装命令，也不需要自己想「装完怎么跑、agent 怎么接」。
 
 非目标（明确不做）：
 
@@ -22,40 +23,36 @@ AI Station 现在的边界是「只读观测 + 白名单动作」：装完只得
 - 不接管用户已有的服务；配方只看「有没有、活没活」，不改造别人装好的东西。
 - 不做任意命令执行——见第 4 节的硬边界。
 
-## 1. 默认档位：`orca`
+## 1. 默认档位：`orca`（三件）
 
-产品默认档是 `recipes/stacks/orca.json`（`--stack orca`，也是不传参数时的默认）。
-三件套一条线：**工作台 + 模型网关 + 知识库**，再加本产品自己的控制面。
+产品默认档是 `recipes/stacks/orca.json`（`--stack orca`，也是不传参数时的默认）：
 
-| # | 组件 | 角色 | 形态 | 端口 | 从哪装 |
+| # | 组件 | 角色 | 形态 | 端口 | 一句话 |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `ai-stationd` | 必需 | system | 7777 | 本控制面：GitHub Release 静态二进制 |
-| 2 | `orca` | 必需 | user | 6768 | 工作台 host：`stablyai/orca` 的 `orca-server-linux-{arch}.tar.gz`（带 sha256） |
-| 3 | `magpie` | 必需 | user | 3430 | 模型网关：`yetone/magpie` 的 `magpie-cli-linux-{arch}` 静态二进制（带 sha256） |
-| 4 | `openviking` | 必需 | user | 1933 | 知识库：`uv tool install openviking` |
+| 1 | `orca` | 必需 | user + systemd-user | 6768 | 工作台 host：仓库 / worktree / 终端 / agent 会话 |
+| 2 | `magpie` | 必需 | user + systemd-user | 3430 | 模型网关：所有 agent 只认一个地址 |
+| 3 | `kb` | 必需 | paths（零服务） | — | markdown 知识库目录：agent 用 `rg` 直接读 |
 
-**一句实话**：默认档四件**全部可以从公开渠道自动装配**：控制面与本产品（GitHub Release 的
-`ai-stationd` 静态二进制）、Orca 工作台（`stablyai/orca` 的 server tarball）、Magpie 网关
-（`yetone/magpie` 的 linux 二进制）、知识库（`uv tool install openviking`）。没有「只能人工」的组件。
+> 默认装配 = **orca（工作台）+ magpie（模型网关）+ 一个 markdown 知识库**，三件全部来自公开渠道；
+> 装配完还会把本机已装的 agent 接到网关上（M6）。**不装向量库、不装 embedding 模型**——
+> 知识库是文件，agent 直接读。
 
-两处资产选择是实测定的，不是照名字猜的：magpie 取 `magpie-cli-linux-{arch}`（静态 Go，空容器里直接能跑、`magpie web --gateway` 就是无桌面网关），不是 GUI 版 `magpie-linux-{arch}`（实测缺 wayland/glib 起不来）；orca 取 server-only 的 `orca-server-linux-{arch}.tar.gz`，不带桌面端那套 .deb/.AppImage。
+`minimal` 档只有 `ai-stationd`（先把仪表盘跑通，防呆用）。
 
-**想在本机跑模型**不是默认路径：那要 `--stack models`（Ollama / Qdrant / LiteLLM / Open WebUI），
-需要 GPU 或够用的内存。其余两个加项档：`expose`（Caddy 反代 + HTTPS）、`backup`（restic）。
-`minimal` 档只有 `ai-stationd`（先把仪表盘跑通）。
+原来的七件收成三件：删掉 ollama / qdrant / litellm / caddy / restic（留着是噪音——默认链路不需要
+在本机跑模型，也就不需要向量库和 embedding），`ai-stationd` 挪出默认档（它是执行者本身，不是装配
+对象），`orca` 保留。
 
-档位一览：
+两个**可选**知识库放在非默认档里，各自的 `notes` 写清了代价（见 §2.7）：
 
-| 档位 | 组件 | 什么时候用 |
+| 配方 | 形态 | 代价 |
 | --- | --- | --- |
-| `orca`（默认） | ai-stationd / orca / magpie / openviking | 正常工作台：三件套 + 控制面 |
-| `minimal` | ai-stationd | 先把仪表盘跑通 |
-| `models` | ollama / qdrant / litellm / open-webui | 要在本机跑模型、有 GPU 或够用的内存 |
-| `expose` | caddy | 要从别的机器或公网访问 |
-| `backup` | restic | 数据比机器贵，要加密备份 |
+| `recipes/kb-silverbullet.json` | docker | 多一个常驻进程；内容仍是 markdown |
+| `recipes/kb-memos.json` | docker | 内容进 SQLite，agent 只能走 API 读 |
 
 **用户搭配其他项目**：把配方文件放进自己的目录，用 `--recipes <dir>` 或环境变量
 `AI_STATION_RECIPES=<dir>` 追加；同 `id` 覆盖内置，`<dir>/stacks/*.json` 追加档位。
+agent 配置同理：`--agents <dir>` / `AI_STATION_AGENTS=<dir>`。
 配方是数据不是代码——用户能加组件，但加不出新的执行能力（第 4 节）。
 
 ## 2. 数据模型
@@ -65,125 +62,254 @@ AI Station 现在的边界是「只读观测 + 白名单动作」：装完只得
 ```json
 {
   "schemaVersion": 1,
-  "id": "qdrant",
-  "title": "向量库（Qdrant）",
-  "kind": "docker",                 // system | user | docker | binary
-  "desc": "文档与会议记录的检索底座",
-  "requiresRoot": true,
-  "sizeMB": 300,                    // 只算二进制，不含模型权重与数据
-  "ports": [6333],
-  "dependsOn": [],                  // 先装谁；走拓扑排序，成环直接拒绝
-  "detect": { "container": "qdrant", "port": 6333 },
-  "install": [ { "installer": "docker-image", "image": "qdrant/qdrant", "container": "qdrant", "ports": ["6333:6333"], "volumes": ["qdrant-storage:/qdrant/storage"], "restart": "unless-stopped" } ],
-  "verify": [ { "kind": "tcp", "port": 6333 }, { "kind": "http", "url": "http://127.0.0.1:6333/healthz", "expectStatus": 200 } ],
-  "uninstall": { "installer": "docker-image", "container": "qdrant", "volumes": ["qdrant-storage"] }
+  "id": "kb",
+  "title": "markdown 知识库（默认，零服务）",
+  "kind": "paths",                 // system | user | docker | binary | paths
+  "desc": "知识库就是一个目录：markdown 文件 + 一份索引 README",
+  "requiresRoot": false,
+  "sizeMB": 0,                     // 只算二进制，不含模型权重与数据
+  "ports": [],
+  "dependsOn": [],                 // 先装谁；走拓扑排序，成环直接拒绝
+  "detect": { "dir": "~/ai-workstation/kb", "dirSuffix": ".md", "dirMinFiles": 1 },
+  "install": [ { "installer": "paths", "paths": ["~/ai-workstation/kb"] } ],
+  "verify": [ { "kind": "path", "path": "~/ai-workstation/kb" } ],
+  "uninstall": { "installer": "paths", "paths": ["~/ai-workstation/kb"] }
 }
 ```
 
 `schemaVersion` 不认的版本**直接拒绝**，不猜、不降级解析。
+
+### 2.1.1 `service` 块：装完之后怎么让它真在跑（可选，但 orca / magpie 必须有）
+
+没有这一块，装配只到「装包」：二进制在磁盘上，但没在跑、开机也不起。
+
+```json
+"service": {
+  "manager": "systemd-user",          // systemd-user | systemd-system | none
+  "unit": "orca-serve",             // 不带路径；带不带 .service 都行
+  "exec": "~/.local/bin/orca-ide",  // 绝对路径或 ~ 开头，**不许裸命令名**
+  "args": ["serve", "--port", "6768"],
+  "env": { "PATH": "<启动时的 PATH>" },
+  "enable": true
+}
+```
+
+语义（M6 照此执行，逐条都是可实现的硬规则）：
+
+- `manager: systemd-user` —— 生成 `~/.config/systemd/user/<unit>.service`；`systemd-system` 写 `/etc/systemd/system/`。
+- **`unit` 规范化**：配方允许 `orca-serve` 或 `orca-serve.service` 两种写法，M6 一律写
+  **`<unit>.service`**（已经带后缀就不重复加）。`plan` 对外显示的也是规范化后的名字，两种写法不会
+  出现两份不同的输出。
+- **`enable: true`** = 写完 unit 后 `systemctl --user daemon-reload && enable --now`（开机自起并立即启动）；
+  **`enable: false`** = 只写 unit + `daemon-reload`，**不 enable、不启动**（用户自己决定什么时候起）。
+  不存在「enable=false 就不写 unit」这第三种解释。
+- `manager: none` —— 不靠服务管理器常驻（容器自带 `restart` 策略，或这本身就不是服务）。
+- **`exec` 必须指向 `install` 真正落地的那个文件**：`release-binary` 装出来的东西 = `link` 指的路径，
+  `exec` 就得是同一个路径。装的和跑的不是同一个，等于没装。exec 必须是绝对路径（或 `~` 展开后的绝对路径），
+  **不许裸命令名**——PR #18 复审实测过，清空 PATH 后探测从 4/4 掉到 2/4（user unit 不继承登录 shell 的环境）。
+  路径里**不许出现 `..` 段**（`~/../../etc/passwd` 能绕过「只在自己家目录里写」的假设）。
+- **`env.PATH` 必须显式写出**。值是占位符 `"<启动时的 PATH>"`，M6 生成 unit 时替换成当时的 PATH：
+  配方里写死别人的 PATH 会在另一台机器上错，不写则 exec 自己再去调 `git` / `node` 时直接失败。
+  **`env` 的值在 plan 的任何输出里都不出现**（`plan` / `--json` 只给键名，值一律打码）：真机上
+  magpie 的 unit 就带 `MAGPIE_WEB_KEY`，终端回滚缓冲与日志里不该有它。
+- `args` 里不允许空白与 shell 元字符（`;` `|` `$` `` ` `` 引号等）：args 本来就是分开的 argv，
+  出现这些字符说明写的人脑子里还是 shell 字符串，加载阶段直接拒。
+- **args 里唯一允许的占位符是 `@LAN_ADDRESS@`**（本机局域网地址）。orca 的 LAN 配对需要
+  `--pairing-address <局域网地址>`，而这个地址不能写进仓库；M6 装配时替换，取不到时用 `127.0.0.1`
+  并在输出里说明「只本机能配对」。别的 `@…@` 一律拒绝。
 
 ### 2.2 `detect`：怎么判断它已经在本机（至少给一条）
 
 | 字段 | 含义 | 判定 |
 | --- | --- | --- |
 | `binary` | PATH 里的可执行名 | 找到 = 在位；`versionArgs` 给了就顺手取版本 |
-| `binaries` | 额外候选（PATH 名或路径，路径可写 `~`） | 依次尝试，任一命中 = 在位；`~/…` 按 `HOME` 展开；正路径按「存在」判（不要求可执行位，2 KB 的启动器也算） |
 | `unit` + `unitScope` | unit 名；`system`（默认）/ `user` | `systemctl [--user] is-active` = `active` 才算在位 |
 | `container` | docker 容器名 | `docker inspect -f {{.State.Running}}` = `true` |
 | `port` | 回环端口 | **只作证据，不作「已装」判据**（可能是别的进程） |
-
-**PATH 决定结果 —— 这是个真坑**：裸名字（`binary` / `binaries` 里不带 `/` 的项）只能靠
-daemon **进程自己的** PATH 找。把 `~/.local/bin` 从 PATH 去掉，同一台装好的机器就会从 4/4 掉到 2/4；
-而 `scripts/bootstrap.sh` 生成的 unit 是 `User=root` 且**不带 `Environment=PATH`**，优先级比
-`packaging/ai-stationd.service` 低。所以：
-
-> 配方只要知道「东西装在哪」，就应该同时给**绝对路径候选**（支持 `~`），裸名字只当兜底。
-> 例：`magpie` 给 `~/.local/bin/magpie` 与 `~/.local/libexec/magpie`；`openviking` 给
-> `~/.local/bin/ov` 与 uv tool 的 bin 目录；`orca` 给 `/opt/Orca/resources/bin/orca-ide`。
-
-证据文案也分开：裸名字缺说「二进制 x 不在 PATH」，路径缺说「路径 x 不存在」——
-对路径说「不在 PATH」会把人引到错的排查方向。
+| `dir` + `dirSuffix` + `dirMinFiles` | 目录（绝对或 `~/` 开头）；可选后缀与最少文件数（默认 1） | 目录存在且里面至少 `dirMinFiles` 个匹配文件才算在位；隐藏项不算内容 |
 
 本机没有 systemd / docker 时，对应判据**如实说「跳过」**，不假装「未安装」——
 这与 `docs/API-CONTRACT.md` §10 的 `skip` 语义一致。
 
-### 2.3 `install` / `uninstall`：installer 枚举（v1 只有七种）
+### 2.3 `install` / `uninstall`：installer 枚举（v1 只有五种）
 
 | `installer` | 必填字段 | 说明 |
 | --- | --- | --- |
 | `package` | `apt` / `dnf` / `pacman` 至少一个 | 走发行版包管理器；缺该发行版的包名就报「本发行版无此包」 |
 | `release-binary` | `repo`、`asset`（含 `{arch}`）、`archMap`（必须覆盖 amd64/arm64）、`format`、`extractTo` 或 `link`；可选 `sha256Asset` | 从 GitHub Release 取。**下载必须带超时 / 重试 / `file://` 兜底**（v0.6.3 的口径），不许再出现静默挂住 |
 | `docker-image` | `image`、`container`（安装时两者都要；卸载只要 `container`）；可选 `ports` / `volumes` / `restart` | 单容器组件。没有 docker = 前提缺失，**不去替用户装 docker** |
-| `uv-tool` | `package` | 执行 `uv tool install <package>`（卸载是 `uv tool uninstall <package>`）。前提是本机已有 `uv`；没有 = 前提缺失，**不去替用户装 uv** |
-| `npm-global` | `package` | 执行 `npm i -g <package>`（卸载是 `npm rm -g <package>`）。前提是 `npm` 在 PATH 上；没有 = 前提缺失，**不去替用户装 node** |
-| `paths` | `paths` | 只用于卸载：删这些路径 |
-| `manual` | `doc` 或 `why` | 上游没有无人值守方式时如实标「人工」，plan 里单独计数，M6 不执行。两个都给时**都会出现**：`doc` 说去哪装，`why` 说为什么人工 / 装完怎么起（例：orca 的 `orca-ide serve --port 6768`），不许一个盖掉另一个 |
-
-`uv-tool` 与 `npm-global` 都只吃结构化包名，**不带 shell**：没有 `sh -c`，包名不拼接、不经过 shell 解释。
-包名形状在**加载时**就卡住（它会进日志、计划、界面，M6 还要拿它构造 argv）：
-`^@?[A-Za-z0-9][A-Za-z0-9._@/-]*$`（允许一个前导 `@` 以支持 npm 的 `@scope/name`），
-长度上限 128；带空格、`;`、`|`、`$`、反引号、换行或超长的包名直接让该配方加载失败并给出原因，
-**不静默跳过**。这条规则与「不带 shell」是配套的，不是可选项。
+| `paths` | `paths` | 用于「只建目录」的组件（知识库）与卸载：安装时建路径，卸载时删这些路径 |
+| `manual` | `doc` 或 `why` | 上游没有无人值守方式时如实标「人工」，plan 里单独计数，M6 不执行 |
 
 `format` 只能是 `bin` / `tar.gz` / `tar.zst` / `tar.xz`。`{arch}` 按 `archMap` 映射
-（Orca 用 `x64`、Ollama 用 `amd64`、Qdrant 用 `x86_64` —— 各家命名不统一，映射写在配方里）。
-
-`release-binary` 的三条细则（都是实测出来的，不是约定俗成）：
-
-- **`~` 会展开**：`extractTo` / `link` / `uninstall.paths` 里的 `~/…` 按**安装目标用户**的 HOME 展开。
-  例：orca 装到 `~/.local/opt/orca` + `~/.local/bin/orca-ide`；magpie 只给 `link: ~/.local/bin/magpie`。
-- **tarball 的唯一顶层目录要剥掉**：`orca-server-linux-{arch}.tar.gz` 里只有一个
-  `orca-server-<版本>-linux-<arch>/`，里面才是 `bin/orca-ide`、`orcad/`、`runtimes/`。含版本号的顶层目录不能进 `link`
-  （一升级就断），所以执行器解 tar 时要 `--strip-components=1`，解到 `extractTo`（例：`~/.local/opt/orca/bin/orca-ide`）。
-  `link` 写解包后**可执行文件的绝对路径**（放在 PATH 上）；包内相对路径（例：`bin/orca-ide`）写进 `notes`。
-- **`sha256Asset` 是校验和文件名**，文件里那一行的文件名必须与 `asset` 对得上（orca：`orca-server-sha256sums.txt`；
-  magpie：`SHA256SUMS`）。上游没提供校验和就留空，并在 `notes` 里写「上游未提供校验和」——不能假装有。
+（Orca 用 `x64`，别的上游可能叫 `amd64` 或 `x86_64` —— 各家命名不统一，映射写在配方里）。
 
 ### 2.4 `verify`：装配完成的定义
 
-**「命令返回 0」不算完成，验收过了才算。** 判据三种：
+**「命令返回 0」不算完成，验收过了才算。** 判据四种：
 
-- `{"kind":"tcp","port":N}` — 回环端口可连（**最弱的一条**：只证明「有人占着这个端口」）；
+- `{"kind":"tcp","port":N}` — 回环端口可连；
 - `{"kind":"http","url":"…","expectStatus":200,"bodyContains":"\"ok\":true"}` — 状态码对**且**响应体含指定片段（`bodyContains` 用来挡「404 页 / 静态站 / 别人的服务冒充」）；
-- `{"kind":"command","argv":["restic","version"],"expectExit":0}` — 跑一条固定 argv（不走 shell）。
-
-判据强度：**能用 `http` + `bodyContains` 就不要只用 `tcp`**。默认档里的实证：`openviking`
-`GET /health` → 200 且含 `"healthy":true`；`orca` `GET /` → 200 且含 `Orca Web`。`tcp` 留作次要判据。
-
-**来源决定能不能用 `command`**：只有**内置配方**能带 `command`；用户目录（`--recipes` /
-`AI_STATION_RECIPES` / HTTP 的 `?recipes=`）里的配方写它 → 加载被拒并指出是哪份文件的第几条判据。
-细则（含「覆盖不继承来源戳」与执行阶段闸门）见 §4 第 1 条。
+- `{"kind":"command","argv":["orca-ide","--version"],"expectExit":0}` — 跑一条固定 argv（不走 shell）；
+- `{"kind":"path","path":"~/ai-workstation/kb"}` — 目录存在且可读（markdown 知识库的判据）。
 
 ### 2.5 档位 `recipes/stacks/<id>.json`
 
 ```json
-{ "schemaVersion": 1, "id": "orca", "title": "以 Orca 为工作台（默认档）", "desc": "…",
-  "components": [ { "id": "ai-stationd", "role": "required" }, { "id": "orca", "role": "required" }, … ] }
+{ "schemaVersion": 1, "id": "orca", "title": "以 Orca 为工作台（默认档：三件）", "desc": "…",
+  "components": [ { "id": "orca", "role": "required" },
+                  { "id": "magpie", "role": "required" },
+                  { "id": "kb", "role": "required" } ] }
 ```
 
 `role` 只能是 `required` / `recommended` / `optional`。**顺序即人的意图**：依赖总排在
 依赖者之前，同层按档位里的书写顺序；档位没写但被 `dependsOn` 引用的组件会被补进计划，
 角色标 `dependency`。
 
+v1 只有两个档：`minimal`（只有 `ai-stationd`，防呆）与 `orca`（上面三件）。
+可选知识库（`kb-silverbullet` / `kb-memos`）**不建档**：想要就用自己的 `stacks/*.json` 点名，
+或直接把当前档改成指向它。
+
+### 2.6 `agents/` 配方族：怎么把 agent 接到网关上
+
+新目录 `agents/`，一份文件一个 agent。它是**数据不是代码**，与 recipes 同规矩：
+用户目录里的 agent 配方不允许 `command` 判据。
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "claude",
+  "title": "Claude Code",
+  "desc": "Anthropic 官方 CLI：base_url / token 从 settings.json 的 env 里读",
+  "detect": { "binary": "claude", "binaries": ["/usr/local/bin/claude", "~/.local/bin/claude"] },
+  "configure": {
+    "format": "json-merge",          // json-merge | toml-merge | yaml-merge | env-append
+    "path": "~/.claude/settings.json",
+    "set": {
+      "env.ANTHROPIC_BASE_URL": "{{gateway.baseUrl}}",
+      "env.ANTHROPIC_AUTH_TOKEN": "{{gateway.key}}"
+    }
+  },
+  "verify": [ { "kind": "command", "argv": ["claude", "--version"], "expectExit": 0 } ]
+}
+```
+
+内置六份：`claude` / `codex` / `gemini` / `qwen` / `opencode` / `aider`，按本机真实配置位置写。
+
+**合并语义（M6 照此执行）——这是整个契约里最危险的部分，逐条定死：**
+
+1. **只改 `set` 里点名的键；未点名的键与值一律不动**。文本层面（注释、顺序、缩进）按格式分别定死，
+   **不写「尽量」**——「尽量」M6 没法实现，也没法验收：
+   - `json-merge`：严格 JSON（`encoding/json`）。**不接受 `//` 注释与尾逗号**，遇到就算「解析失败」
+     （规则 4），不猜、不剥注释。重写时缩进统一 2 空格、键顺序按库的顺序（不保证与原文一致），
+     所以**原文靠备份保留**，输出里要告知这一点。
+   - `toml-merge`：解析后重写，**注释与键顺序会丢**（M6 用标准库或最简单的写入器即可）。
+     这是明知的代价：写前备份，并在结果里输出一句「TOML 重写后注释会丢，原文在 <path>.bak-<时间戳>」。
+   - `yaml-merge`：同上，**注释、锚点、键顺序会丢**，同样备份 + 告知。
+   - `env-append`：**文本级追加两行**（`KEY=value`），不动任何既有行，所以注释天然保留；
+     同名键已存在且值相同就跳过（幂等），值不同则报冲突停手（不静默改用户的环境变量）。
+2. 写前**备份**成 `<path>.bak-<UTC 时间戳>`，模式 0600；
+3. **幂等**：目标键已是目标值就不写、不备份；
+4. **解析失败就停手**：文件存在但解析不出（JSON/TOML/YAML 坏）→ 报错并指出文件与行，
+   **绝不「当空的」覆盖**；
+5. 文件不存在则创建（含父目录），模式 0600。**文件已存在时的权限**：如果这次要写的值里含
+   `{{gateway.key}}`，先把文件权限收紧到 0600（原权限记进日志）——本机 `~/.gemini/.env` 就是 0644
+   且里面放着 key；不含 key 的值则**保持原权限**，不改用户已有文件的模式；
+6. 新键以**点号路径**表达（`env.ANTHROPIC_BASE_URL` = 在 `env` 对象里设子键）；
+   `env-append` 例外：键就是环境变量名本身（**单段**，加载阶段校验，写 `a.b` 会被拒）；
+7. `{{gateway.baseUrl}}` / `{{gateway.key}}` 由装配时从 magpie 读出填充，**来源写死在这里**：
+   - **key**：`~/.config/magpie/caller-keys.json`（JSON 数组，条目形如
+     `{"id":…,"name":…,"lan":true,"secret":"…"}`）。选取规则：**`lan: true` 且 `secret` 非空的第一条**；
+     没有这种条目时取**第一条 `secret` 非空的**；一条都没有则报错停手。
+   - **权限校验**：该文件必须是当前用户所有、且 **mode 0600**（组/其他位必须为 0）。不满足就停手报错，
+     **不读内容、不降级**。
+   - **baseUrl**：`http://127.0.0.1:3425`（magpie 网关的默认端口；同一进程的 web 页面在 3430）。
+     配方 `service.args` 里若显式出现 `--gateway=<host:port>`，以它为准。
+   - **失败处理**：magpie 没装 / key 文件不存在 / 没有可用条目 → **只跳过 agent 接线**，在结果里说清
+     「服务装配完成，agent 未接线（原因）」；不因此把整次装配判失败。
+   - **`key` 绝不进日志、不进 `stack plan` 输出、界面只显示打码**。
+
+校验（加载阶段就拒，不静默降级）：
+
+- `format` 枚举；`path` 必须是绝对路径或 `~/` 开头，且不许出现 `..`；
+- `set` 的键是合法点号路径（字母数字下划线连字符）；
+- `set` 的值里只允许 `{{gateway.baseUrl}}` / `{{gateway.key}}` 两种占位符，其它 `{{…}}` 一律拒绝；
+  占位符后面可以接字面量（codex 的 base_url 就需要 `{{gateway.baseUrl}}/backend-api/codex`）；
+- `id` 唯一（重复直接拒，不猜该听谁的）；
+- `verify` 只有 `command`（仅内置）与 `presence`（只看目标文件在不在，用户配方可用的唯一一种）。
+
+**这一版只定形状**：6 份配方 + 加载与校验 + 在 `stack plan` 里以「配置」形态出现在尾部独立区块
+（**不是安装步**），**不写任何文件**。
+
+`agents` 区块**不随档位变化**：它描述的是「本机已装的 agent → 网关」这条接线，跟这一档装几件无关
+（`minimal` 档也会列）。所以它的前提是**网关得存在**：默认档 `orca` 里有 magpie；用别的档位时，
+要么自己已经有网关，要么先把这个档补上。
+
+### 2.7 知识库的三种形态：默认零服务
+
+| 配方 | 形态 | 内容在哪 | 谁读得懂 |
+| --- | --- | --- | --- |
+| `kb`（默认档） | `paths`，只建目录 | `~/ai-workstation/kb` 下的 `.md` | agent 用 `rg` 直读；Obsidian 可选 |
+| `kb-silverbullet` | docker，端口 3000 | 容器卷里的 `.md` | 仍是 markdown，但要多一个进程 |
+| `kb-memos` | docker，端口 5230 | SQLite（`memos-data` 卷） | **只走 API**，`rg` 读不到 |
+
+`kb` 的判据：`detect.dir` = 目录存在且至少 1 个 `.md`；`verify` = 目录可读。
+`.obsidian/` 不预建：Obsidian 打开目录会自己建。
+
+**索引模板是结构字段，不是 notes 里的一句话**：
+
+```json
+"templates": [ { "from": "kb/README.md", "to": "README.md" } ]
+```
+
+`from` 是内置模板名，模板文件被 `//go:embed` 进二进制（`ReadTemplate` 读得到，有测试钉住）——
+打包后在目标机器上没有源码树，只写在 notes 里的模板等于不存在。v1 只允许 `kind: paths` 的组件带模板。
+
+**卸载（这是最容易出数据事故的一步）：**
+
+- **通则：`kind: paths` 的组件，卸载永不删除用户数据。**
+- `kb` 的卸载用专门的 installer：
+
+  ```json
+  "uninstall": { "installer": "templates", "paths": ["~/ai-workstation/kb"], "files": ["README.md"] }
+  ```
+
+  - `files`：我们放进去的文件，**只有内容与内置模板逐字节一致时才删**（用户改过就是用户的）；
+  - `paths` 只用来**定位目录**并生成保留提示，**永不当删除目标**；
+  - 目录本身：只有删完模板后**仍然是空目录**才删；非空一律保留；
+  - 输出必须包含一句：**「知识库目录保留了你的笔记：<路径>」**。
+- `paths` installer（普通组件用）的语义仍然是「删这些路径」，但**不许**用在 `kind: paths` 的组件上
+  （加载阶段就拒），所以「删知识库目录」在结构上就写不出来。
+- `stack uninstall` 是本版新增的**只读预览**：把「会停什么、会删什么、会保留什么」摊开，不执行删除
+  （真删在 M6）。
+
 ## 3. CLI（M5 已实现，只读）
 
 ```sh
-ai-stationd stack list                     # 可用档位（--json 的字段与 GET /api/stack 的 availableStacks 同一份：id/title/desc/isDefault，见 docs/API-CONTRACT.md §13）
-ai-stationd stack plan  [--stack orca] [--recipes DIR] [--json]
-ai-stationd stack status [--stack orca] [--recipes DIR] [--json]
+ai-stationd stack list      [--recipes DIR] [--json]   # 可用档位（字段与 GET /api/stack 的 availableStacks 同一份，见 docs/API-CONTRACT.md §13）
+ai-stationd stack plan      [--stack orca] [--recipes DIR] [--agents DIR] [--json]
+ai-stationd stack status    [--stack orca] [--recipes DIR] [--json]
+ai-stationd stack uninstall [--stack orca] [--recipes DIR] [--json]   # 只读预览，不删任何东西
 ```
 
-- `plan`：打印有序步骤、安装方式、端口、体积、依赖、验收判据、备注；`--json` 给结构化同一份数据。
+- `plan`：打印有序步骤、安装方式、端口、体积、依赖、**运行方式（service）**、验收判据、备注；
+  尾部单独一块「配置」列出 `agents/` 的六份（写入哪个文件、按哪种方式合并、改哪些键，key 打码）。
+  `--json` 给结构化同一份数据，agent 配置在 `agents` 字段里（与 `steps` 并列，不混入安装步）。
 - `status`：逐组件探测并列出证据（二进制路径 / unit 状态 / 容器状态 / 端口应答 / 版本）。
   退出码：`0` = 必需组件都在位；`1` = 有必需组件缺失或参数/配方错误；`2` = 用法错误。
+- `uninstall`：**只读预览**——按依赖倒序列出每个组件「会停什么 unit、会删什么、会保留什么」，
+  知识库那句「知识库目录保留了你的笔记：<路径>」必定出现。本版不执行删除（真删在 M6）。
 - 本版**没有 `apply`**：`ai-stationd stack apply` 直接返回用法错误（2），免得有人以为已经能一键装。
 - 同一份数据的 HTTP 面（桌面端「装配」页用）：`GET /api/stack` 与 `GET /api/stack/status`，
   形状见 `docs/API-CONTRACT.md` §13；`status` 在 HTTP 面有 10 秒缓存，`plan` 不缓存。
   两个端点都只读，与 CLI 共用 `BuildPlan` / `recipeStatus` / `Verify`，不另算一遍。
+  `GET /api/stack` 的每个 step 带 `service`（env 只有键名）、响应体带 `agents`（配置区块），
+  与 `stack plan --json` 是同一份数据——界面能看到「运行」与「配置」两类信息，不用另算。
 
 ## 4. 安全边界（不可协商）
 
-1. **配方里没有任何 shell 字符串**。installer 是枚举，参数是结构化字段（形状也有白名单：包名见 §2.3）。
+1. **配方里没有任何 shell 字符串**。installer 是枚举，参数是结构化字段；`service.args` 也不允许
+   空白与 shell 元字符。
 
    **执行能力的边界由「配方来自哪里」决定**（这是上面那句「不能扩出新的执行能力」的准确表述）：
 
@@ -194,9 +320,12 @@ ai-stationd stack status [--stack orca] [--recipes DIR] [--json]
 2. **执行面（M6）也不走 shell**：`exec.CommandContext(argv...)`，没有 `sh -c`，不拼接。
 3. **root 只按需拿**：`requiresRoot` 的组件由一次性提权会话执行（`sudo` 一条固定命令），
    daemon 自身仍按 `packaging/ai-stationd.service` 里的最小 caps 运行，不常驻 root。
-4. **凭据不落配方、不落日志**：网关 key、restic 密码这类只进 `config.json`（0600）或独立配置文件，
-   plan / status / 审计日志里一律打码。
+4. **凭据不落配方、不落日志**：网关 key 这类只进 `config.json`（0600）或独立配置文件，
+   plan / status / 审计日志里一律打码。`agents/` 的 `{{gateway.key}}` 在 plan 输出里显示为 `***`——
+   地址要看得见，key 不落回滚缓冲。
 5. **只动自己装的东西**：`uninstall` 只删配方里写明的路径/容器/包；不猜、不递归删。
+   **`kind: paths` 的组件（知识库）永不删用户数据**：卸载只能用 `templates` installer，
+   只删「我们放进去且内容仍是模板原样」的文件；目录非空就保留（契约 §2.7）。
 6. **幂等 + 可续跑**：每步先 `detect`，在位就跳过并打印「已在位」；失败非零退出，重跑从断点继续。
 
 ## 5. 与既有契约的关系
@@ -207,23 +336,16 @@ ai-stationd stack status [--stack orca] [--recipes DIR] [--json]
   从「用户自己配 selftestBin」变成「装完自动带上」。
 - 参考清单 `config/stacks/stack-*.json`（观测用）与 `recipes/`（安装用）**是两件事**：
   前者说「该有哪些服务」，后者说「怎么把它装出来」。M6 落地时由 recipe 生成前者。
+- `agents/` 配方与 recipes 平行：前者说「怎么把 agent 接到网关」（改哪个文件的哪些键），
+  后者说「装什么、怎么跑」。两者都是数据，都不带 shell 字符串。
 
 ## 6. 里程碑
 
 | 阶段 | 内容 | 验收 |
 | --- | --- | --- |
-| **M5（已完成）** | 本文件 + `recipes/` + `stack list/plan/status` | 干净机器上 `plan` 出 4 步（ai-stationd → orca → magpie → openviking）、`status` 如实报未安装；`go test ./...` 绿 |
-| **M6** | `apply`：受控执行器逐 step 幂等安装、超时重试、日志落 `~/.local/state/ai-station/`、失败非零 | 干净 `ubuntu:24.04` 容器里从零装到 `status` 全 ✓ 且 `verify` 全过 |
-| **M7** | 桌面端「装配」页：选档 → plan 预览 → 复制那条 sudo 命令 → 回来刷状态 | 界面能跑完一次真实装配 |
+| **M5（已完成）** | 本文件 + `recipes/` + `stack list/plan/status` | 干净机器上 `plan` 出默认三件、`status` 如实报未安装；`go test ./...` 绿 |
+| **M6** | `apply`：受控执行器逐 step 幂等安装、超时重试、日志落 `~/.local/state/ai-station/`、失败非零；**并完成「串起来」两件事**：按 `service` 块生成 unit（`@LAN_ADDRESS@` 与 `env.PATH` 在装配时替换）并按 `enable` 决定是否 `enable --now`、按 `agents/` 配方把已装 agent 接到网关（key 从 `~/.config/magpie/caller-keys.json` 取，0600 校验）| 干净 `ubuntu:24.04` 容器里从零装到 `status` 全 ✓、`verify` 全过，且 `orca` / `magpie` 都在跑、任一 agent 能请求到模型 |
+| **M7** | 桌面端「装配」页：选档 → plan 预览（含「配置」区块）→ 复制那条 sudo 命令 → 回来刷状态 | 界面能跑完一次真实装配 |
 
-M6 / M7 的具体参数不在本文件里写死：`apply` 的 CLI 形状、日志位置、审计字段，等 M6 提案时再定。
-
-### M6 待定项（现在只记录，不实现）
-
-1. **`service` 块**：配方现在只描述「怎么装」，没有描述「怎么让它作为服务跑起来」——
-   `orca-serve` / `magpie` / `openviking` 在本机都是 systemd **user** unit。M6 需定义
-   `{ unit, exec, args, env, enable }`，由 `apply` 生成 `~/.config/systemd/user/<unit>.service`
-   并 `systemctl --user enable --now`。没有这一块，「装好了」和「跑起来了」是两件事。
-2. **`uv` / `npm` 前提检查**：`uv-tool` / `npm-global` 现在只有文档承诺「前提缺失就报缺失」，
-   M6 要先探测 `uv` / `npm` 再执行，且**不替用户装**它们。
-3. **卸载动词映射**：`uv tool uninstall` / `npm rm -g` 只在文档里，M6 的 `DescribeUninstall` 要跟着落地。
+M6 / M7 的具体参数不在本文件里写死：`apply` 的 CLI 形状、日志位置、审计字段、unit 模板的具体写法，
+等 M6 提案时再定。本文件只负责把**形状**（`service` 块、`agents/` 配方、知识库形态）定死。

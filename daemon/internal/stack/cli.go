@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"ai-station-desktop/daemon/internal/agents"
 )
 
 // RunCLI 处理 `ai-stationd stack <子命令>`。
@@ -27,6 +29,8 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 		return runPlan(args[1:], stdout, stderr)
 	case "status":
 		return runStatus(args[1:], stdout, stderr)
+	case "uninstall":
+		return runUninstall(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		usage(stdout)
 		return 0
@@ -42,13 +46,15 @@ func usage(w io.Writer) {
 用法：ai-stationd stack <子命令> [选项]
 
 子命令（都是只读的，不改系统）：
-  list     列出可用档位与组件数
-  plan     打印某个档位的装配计划（步骤、体积、端口、权限、验收）
-  status   探测这个档位里每个组件现在装没装
+  list      列出可用档位与组件数
+  plan      打印某个档位的装配计划（步骤、体积、端口、权限、运行方式、验收、agent 配置）
+  status    探测这个档位里每个组件现在装没装
+  uninstall 预览卸载会动什么、会保留什么（本版只预览，不删任何东西）
 
 公共选项：
   --stack <id>       档位 id（默认 orca）
   --recipes <dir>    追加一个配方目录（可重复，同 id 覆盖内置；用来搭配第三方项目）
+  --agents <dir>     追加一个 agent 配置目录（可重复；plan 尾部的「配置」区块读它）
   --json             输出 JSON
 
 示例：
@@ -58,9 +64,51 @@ func usage(w io.Writer) {
 `)+"\n")
 }
 
+// runUninstall 只做预览：把「会停什么、会删什么、会保留什么」摊开，绝不执行。
+//
+// 单独给这条命令的理由是最容易出事的地方不是安装而是卸载——知识库目录里放的是
+// 用户自己的笔记，任何人都不该在没看见这句话的情况下点「卸载」。
+func runUninstall(args []string, stdout, stderr io.Writer) int {
+	cf, ok := parseCommon("uninstall", args, stderr)
+	if !ok {
+		return 2
+	}
+	set := loadSet(cf, stderr)
+	if set == nil {
+		return 1
+	}
+	plan, err := set.BuildUninstallPlan(cf.stack)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if cf.asJSON {
+		return writeJSON(stdout, stderr, plan)
+	}
+	printUninstall(stdout, plan)
+	return 0
+}
+
+func printUninstall(w io.Writer, plan *UninstallPlan) {
+	fmt.Fprintf(w, "档位 %s 的卸载预览：%s\n", plan.Stack, plan.Title)
+	fmt.Fprintln(w, "这是预览，不是执行：本版不会删除或停用任何东西（真删在 M6）。")
+	fmt.Fprintln(w)
+	for _, it := range plan.Items {
+		fmt.Fprintf(w, "%d. %s —— %s  [%s]\n", it.Order, it.ID, it.Title, it.Kind)
+		if len(it.Actions) > 0 {
+			fmt.Fprintf(w, "   会做 : %s\n", strings.Join(it.Actions, " · "))
+		}
+		for _, keep := range it.Keeps {
+			fmt.Fprintf(w, "   保留 : %s\n", keep)
+		}
+		fmt.Fprintln(w)
+	}
+}
+
 type commonFlags struct {
 	stack   string
 	recipes multiFlag
+	agents  multiFlag
 	asJSON  bool
 }
 
@@ -78,6 +126,7 @@ func parseCommon(name string, args []string, stderr io.Writer) (*commonFlags, bo
 	fs.SetOutput(stderr)
 	fs.StringVar(&cf.stack, "stack", DefaultStackID, "档位 id")
 	fs.Var(&cf.recipes, "recipes", "追加的配方目录（可重复）")
+	fs.Var(&cf.agents, "agents", "追加的 agent 配置目录（可重复）")
 	fs.BoolVar(&cf.asJSON, "json", false, "输出 JSON")
 	if err := fs.Parse(args); err != nil {
 		return nil, false
@@ -85,6 +134,9 @@ func parseCommon(name string, args []string, stderr io.Writer) (*commonFlags, bo
 	// 环境变量也能指配方目录：装在系统里的 daemon 不方便每次带 --recipes
 	if env := strings.TrimSpace(os.Getenv("AI_STATION_RECIPES")); env != "" {
 		cf.recipes = append(cf.recipes, env)
+	}
+	if env := strings.TrimSpace(os.Getenv("AI_STATION_AGENTS")); env != "" {
+		cf.agents = append(cf.agents, env)
 	}
 	return cf, true
 }
@@ -147,6 +199,13 @@ func runPlan(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
+	// agent 接线是「配置」而不是「安装」：本版只把形状列进计划，不写任何文件。
+	agentSet, err := agents.Load(cf.agents...)
+	if err != nil {
+		fmt.Fprintf(stderr, "agent 配置有问题：%v\n", err)
+		return 1
+	}
+	plan.Agents = agentSet.PlanSteps()
 	if cf.asJSON {
 		return writeJSON(stdout, stderr, plan)
 	}
@@ -186,13 +245,55 @@ func printPlan(w io.Writer, plan *Plan) {
 		if len(s.DependsOn) > 0 {
 			fmt.Fprintf(w, "   依赖 : %s\n", strings.Join(s.DependsOn, "、"))
 		}
+		if s.Service != nil {
+			fmt.Fprintf(w, "   运行 : %s\n", describeService(s.Service))
+		}
 		fmt.Fprintf(w, "   验收 : %s\n", strings.Join(s.Verify, " · "))
 		if s.Notes != "" {
 			fmt.Fprintf(w, "   备注 : %s\n", s.Notes)
 		}
 		fmt.Fprintln(w)
 	}
-	fmt.Fprintln(w, "这是计划，不是执行：本版没有任何改动系统的动作（执行器在 M6）。")
+	if len(plan.Agents) > 0 {
+		fmt.Fprintf(w, "配置（把本机已装的 agent 接到网关，共 %d 份）\n", len(plan.Agents))
+		fmt.Fprintln(w, "  这些不是安装步：agent 由你自己的渠道装，装配只负责接线；写入在 M6，key 一律打码。")
+		for _, a := range plan.Agents {
+			fmt.Fprintf(w, "  %d. %s —— %s  [%s · %s]\n", a.Order, a.ID, a.Title, a.Format, a.Path)
+			keys := make([]string, 0, len(a.Keys))
+			for _, kv := range a.Keys {
+				keys = append(keys, kv.Key+" = "+kv.Value)
+			}
+			fmt.Fprintf(w, "     键 : %s\n", strings.Join(keys, " · "))
+		}
+		fmt.Fprintln(w)
+	}
+	fmt.Fprintln(w, "这是计划，不是执行：本版没有任何改动系统的动作（安装与接线都在 M6）。")
+}
+
+// describeService 把 service 块压成一行人话。
+//
+// env 只报键名（值一律打码）：真机上 magpie 的 unit 就带 MAGPIE_WEB_KEY，
+// 终端回滚缓冲里不该出现它。enable=false 的语义也在这里说清，M6 不用猜。
+func describeService(svc *ServiceView) string {
+	if svc.Manager == ServiceNone {
+		return "不需要服务管理器（容器自带 restart 策略，或这本身不是服务）"
+	}
+	line := svc.Manager + " " + svc.Unit
+	if svc.Exec != "" {
+		line += " ← " + svc.Exec
+		if len(svc.Args) > 0 {
+			line += " " + strings.Join(svc.Args, " ")
+		}
+	}
+	if len(svc.EnvKeys) > 0 {
+		line += "（env: " + strings.Join(svc.EnvKeys, "、") + "，值打码）"
+	}
+	if svc.Enable {
+		line += " · enable --now"
+	} else {
+		line += " · 只写 unit 不 enable（enable=false）"
+	}
+	return line
 }
 
 func runStatus(args []string, stdout, stderr io.Writer) int {

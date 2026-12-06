@@ -1,9 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  agentConfigLine,
   classifyStack404,
   formatMB,
   planAsText,
+  serviceLine,
   planTotalMB,
   roleLabel,
   stackHeadline,
@@ -96,14 +98,15 @@ test('状态点语义：在位正常色；缺失的必需项告警色；缺失�
   assert.equal(statusDotFor(component({ present: false, role: 'dependency' })), 'skip')
 })
 
-test('三种验收判据各有一句人话，不认识的 kind 如实说', () => {
-  for (const kind of ['tcp', 'http', 'command']) {
+test('四种验收判据各有一句人话，不认识的 kind 如实说', () => {
+  for (const kind of ['tcp', 'http', 'command', 'path']) {
     const hint = verifyKindHint(kind)
     assert.ok(hint.label.length > 0 && hint.how.length > 0, `${kind} 缺说明`)
   }
   assert.match(verifyKindHint('tcp').label, /端口/)
   assert.match(verifyKindHint('http').label, /接口/)
   assert.match(verifyKindHint('command').label, /命令/)
+  assert.match(verifyKindHint('path').label, /目录/)
   assert.match(verifyKindHint('telepathy').label, /不认识/)
 })
 
@@ -111,6 +114,7 @@ test('计划里的判据行按前缀认出类型，认不出就标 other（不�
   assert.equal(verifyKindFromLine('tcp 127.0.0.1:7777 可连'), 'tcp')
   assert.equal(verifyKindFromLine('http GET http://127.0.0.1:7777/api/health → 200'), 'http')
   assert.equal(verifyKindFromLine('命令 restic version 退出码 0'), 'command')
+  assert.equal(verifyKindFromLine('目录 ~/ai-workstation/kb 存在且可读'), 'path')
   assert.equal(verifyKindFromLine('随便一句'), 'other')
 })
 
@@ -169,6 +173,19 @@ test('复制出去的纯文本：有步骤、有验收、且明说尚未安装�
         notes: '备份仓库自己挑位置',
       }),
     ],
+    agents: [
+      {
+        order: 1,
+        id: 'claude',
+        title: 'Claude Code',
+        path: '~/.claude/settings.json',
+        format: 'json-merge',
+        keys: [
+          { key: 'env.ANTHROPIC_AUTH_TOKEN', value: '***' },
+          { key: 'env.ANTHROPIC_BASE_URL', value: '{{gateway.baseUrl}}' },
+        ],
+      },
+    ],
   }
   const text = planAsText(plan)
 
@@ -182,6 +199,10 @@ test('复制出去的纯文本：有步骤、有验收、且明说尚未安装�
   assert.match(text, /端口：— ｜ 体积：30 MB ｜ 不需要 root/)
   assert.match(text, /· 命令 restic version 退出码 0/)
   assert.match(text, /备注：备份仓库自己挑位置/)
+  // 配置区块：是配置不是安装步，且 key 只能以打码形态出现
+  assert.match(text, /配置（把本机已装的 agent 接到网关，共 1 份；这是配置，不是安装步）/)
+  assert.match(text, /env\.ANTHROPIC_AUTH_TOKEN = \*\*\*/)
+  assert.doesNotMatch(text, /sk-|Bearer /)
   // 关键一句：不能让人以为复制出去的是「已经装过」的记录
   assert.match(text, /尚未安装：装配执行是 M6/)
 })
@@ -192,6 +213,7 @@ test('空计划也给出可读文本，不吐半截清单', () => {
     availableStacks: [{ id: 'minimal', title: '最小可用', desc: '', isDefault: true }],
     stack: { id: 'minimal', title: '最小可用', desc: '', components: [] },
     steps: [],
+    agents: [],
   })
   assert.match(text, /共 0 步/)
   assert.match(text, /这个档位没有任何步骤/)
@@ -205,4 +227,48 @@ test('两种 404 分开认：旧 daemon / 未知档位（空档位是 200，不�
   // 未知档位：daemon 说了「没有这个档位」
   assert.equal(classifyStack404('没有这个档位：mine'), 'unknown-stack')
   assert.equal(classifyStack404('没有这个档位：orca'), 'unknown-stack')
+})
+
+test('运行方式一行：unit / exec / args / env 键名，值不出现', () => {
+  const line = serviceLine({
+    manager: 'systemd-user',
+    unit: 'orca-serve.service',
+    exec: '~/.local/bin/orca-ide',
+    args: ['serve', '--port', '6768'],
+    envKeys: ['PATH'],
+    enable: true,
+  })
+  assert.match(line, /systemd-user orca-serve\.service/)
+  assert.match(line, /~\/\.local\/bin\/orca-ide serve --port 6768/)
+  assert.match(line, /env: PATH（值打码）/)
+  assert.match(line, /enable --now/)
+  assert.equal(serviceLine(undefined), '')
+  assert.match(
+    serviceLine({ manager: 'none', unit: '', exec: '', args: [], envKeys: [], enable: false }),
+    /不需要服务管理器/,
+  )
+  assert.match(
+    serviceLine({
+      manager: 'systemd-user',
+      unit: 'magpie.service',
+      exec: '~/.local/bin/magpie',
+      args: ['serve'],
+      envKeys: ['PATH'],
+      enable: false,
+    }),
+    /只写 unit 不 enable/,
+  )
+})
+
+test('agent 配置一行：写哪个文件、按哪种方式合并、哪些键（值已打码）', () => {
+  const line = agentConfigLine({
+    order: 1,
+    id: 'codex',
+    title: 'Codex CLI',
+    path: '~/.codex/config.toml',
+    format: 'toml-merge',
+    keys: [{ key: 'openai_base_url', value: '{{gateway.baseUrl}}/backend-api/codex' }],
+  })
+  assert.match(line, /~\/\.codex\/config\.toml（toml-merge）/)
+  assert.match(line, /openai_base_url = \{\{gateway\.baseUrl\}\}\/backend-api\/codex/)
 })

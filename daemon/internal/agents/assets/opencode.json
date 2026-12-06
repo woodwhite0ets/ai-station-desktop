@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "opencode",
+  "title": "opencode",
+  "desc": "开源的终端 / 桌面 agent。opencode.json 里每个 provider 有独立的 baseURL 与 apiKey，接线是 JSON 合并。",
+  "detect": { "binary": "opencode", "binaries": ["/usr/local/bin/opencode", "~/.local/bin/opencode"] },
+  "configure": {
+    "format": "json-merge",
+    "path": "~/.config/opencode/opencode.json",
+    "set": {
+      "providers.magpie.settings.baseURL": "{{gateway.baseUrl}}/v1",
+      "providers.magpie.settings.apiKey": "{{gateway.key}}"
+    }
+  },
+  "verify": [ { "kind": "command", "argv": ["opencode", "--version"], "expectExit": 0 } ],
+  "notes": "providers.magpie 下已有的 models 清单不动，只改 settings.baseURL 与 settings.apiKey 两个键。"
+}

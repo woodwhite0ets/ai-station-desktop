@@ -3,25 +3,22 @@
   "id": "magpie",
   "title": "模型网关（magpie）",
   "kind": "user",
-  "desc": "本机的模型网关：客户端只认一个地址，上游 provider、模型档位和 key 都由它管。orca 档里的模型入口；知识库的 embedding 也走它。",
+  "desc": "本机的模型网关：客户端只认一个地址，上游 provider、模型档位和 key 都由它管。orca 档里的第二个端点。公开项目 yetone/magpie，从 GitHub Release 取裸二进制。",
   "requiresRoot": false,
   "sizeMB": 101,
   "ports": [
     3430
   ],
-  "dependsOn": [
-    "ai-stationd"
-  ],
+  "dependsOn": [],
   "detect": {
     "binary": "magpie",
     "binaries": [
       "~/.local/bin/magpie",
       "~/.local/libexec/magpie"
     ],
-    "port": 3430,
-    "versionArgs": [
-      "--version"
-    ]
+    "unit": "magpie.service",
+    "unitScope": "user",
+    "port": 3430
   },
   "install": [
     {
@@ -35,16 +32,29 @@
       "sha256Asset": "SHA256SUMS",
       "format": "bin",
       "link": "~/.local/bin/magpie",
-      "notes": "裸 ELF、静态链接的 Go 二进制（实测 file: ELF 64-bit LSB executable, x86-64, statically linked, stripped，101 MB），没有压缩包，所以只给 link、不写 extractTo。**用 cli 资产而不是 magpie-linux-{arch}**：后者是 GUI 版，实测在干净的 ubuntu:24.04 里连 --version 都起不来（缺 libwayland-client.so.0 / libglib-2.0.so.0），而这台工作站本来就没有桌面；cli 版在同样的空环境里直接 `magpie 0.1.5847`，`magpie web --addr … --gateway` 就是无桌面的网关形态。上游 v0.1.5847 提供 SHA256SUMS（含 magpie-cli-linux-amd64 / arm64 两行，实测校验通过）与 SHA256SUMS.sig；签名公钥未随包给出，配方只校验 sha256。"
+      "notes": "裸 ELF、静态链接的 Go 二进制（实测 file: ELF 64-bit LSB executable, x86-64, statically linked, stripped，101 MB），没有压缩包，所以只给 link、不写 extractTo。**用 cli 资产而不是 magpie-linux-{arch}**：后者是 GUI 版，实测在干净的 ubuntu:24.04 里连 --version 都起不来（缺 libwayland-client.so.0 / libglib-2.0.so.0），而这台工作站本来就没有桌面；cli 版在同样的空环境里直接 `magpie 0.1.5847`，`magpie web --addr … --gateway` 就是无桌面的网关形态。上游 v0.1.5847 提供 SHA256SUMS（含 magpie-cli-linux-amd64 / arm64 两行，实测校验通过）。"
     }
   ],
+  "service": {
+    "manager": "systemd-user",
+    "unit": "magpie",
+    "exec": "~/.local/bin/magpie",
+    "args": [
+      "serve",
+      "--web=0.0.0.0:3430"
+    ],
+    "env": {
+      "PATH": "<启动时的 PATH>"
+    },
+    "enable": true
+  },
   "verify": [
     {
       "kind": "tcp",
       "port": 3430
     }
   ],
-  "notes": "key 与上游路由只进 magpie 自己的配置文件，不进配方、不进 plan/status 输出。验收只用 tcp：magpie 的 HTTP 面都要 key——无 key 时 /health 与 /v1/models 返 401 属于**正常**（要它启动时打印的那条带 key 的链接），拿 401/200 当判据会随认证模式假阴/假阳；「是不是它」由 detect 的二进制判据保证。起服务用 `magpie web --addr 0.0.0.0:3430 --gateway`（无桌面、可 SSH/WSL），这一条属于 M6 的 service 块，见契约 §6。",
+  "notes": "service.exec 就是 install.link 落地的那个文件（~/.local/bin/magpie）。args 与本机真实 unit 逐字对齐：`serve --web=0.0.0.0:3430`——绑 0.0.0.0 是为了跨机连（局域网里的其他机器直接指这台网关），只在本机用可以改成 `--web=127.0.0.1:3430`；同一进程的网关 API 仍在默认端口 3425，agent 的 {{gateway.baseUrl}} 取的就是它。key 与上游路由只进 magpie 自己的配置文件，不进配方、不进 plan/status 输出（key 的读取位置与权限见契约 §2.6）。验收只用 tcp：magpie 的 HTTP 面都要 key——无 key 时 /health 与 /v1/models 返 401 属于正常，拿 401/200 当判据会随认证模式假阴/假阳；「是不是它」由 detect 的二进制判据保证。",
   "uninstall": {
     "installer": "paths",
     "paths": [

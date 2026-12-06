@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "id": "kb-memos",
+  "title": "知识库（Memos，可选档）",
+  "kind": "docker",
+  "desc": "Go 单二进制 + SQLite 的轻量笔记服务，有 Web 与移动端。",
+  "requiresRoot": false,
+  "sizeMB": 60,
+  "ports": [
+    5230
+  ],
+  "dependsOn": [],
+  "detect": {
+    "container": "memos",
+    "port": 5230
+  },
+  "install": [
+    {
+      "installer": "docker-image",
+      "image": "neosmemo/memos",
+      "container": "memos",
+      "ports": [
+        "5230:5230"
+      ],
+      "volumes": [
+        "memos-data:/var/opt/memos"
+      ],
+      "restart": "unless-stopped"
+    }
+  ],
+  "service": {
+    "manager": "none",
+    "unit": "",
+    "exec": "",
+    "args": [],
+    "env": {},
+    "enable": false
+  },
+  "verify": [
+    {
+      "kind": "tcp",
+      "port": 5230
+    }
+  ],
+  "notes": "代价：Memos 的内容进 SQLite（memos-data 卷），agent 只能走 API 读——不再是一堆 markdown 文件，rg 读不到。同时多一个常驻进程和 docker 依赖。容器自带 restart=unless-stopped，所以 service.manager=none 即可。不在默认档。",
+  "uninstall": {
+    "installer": "docker-image",
+    "container": "memos",
+    "volumes": [
+      "memos-data"
+    ]
+  }
+}

@@ -1722,9 +1722,28 @@ type stackPlanJSON struct {
 		Ports        []int    `json:"ports"`
 		SizeMB       int      `json:"sizeMB"`
 		RequiresRoot bool     `json:"requiresRoot"`
-		Verify       []string `json:"verify"`
-		Notes        string   `json:"notes"`
+		Service      *struct {
+			Manager string   `json:"manager"`
+			Unit    string   `json:"unit"`
+			Exec    string   `json:"exec"`
+			Args    []string `json:"args"`
+			EnvKeys []string `json:"envKeys"`
+			Enable  bool     `json:"enable"`
+		} `json:"service"`
+		Verify []string `json:"verify"`
+		Notes  string   `json:"notes"`
 	} `json:"steps"`
+	Agents []struct {
+		Order  int    `json:"order"`
+		ID     string `json:"id"`
+		Title  string `json:"title"`
+		Path   string `json:"path"`
+		Format string `json:"format"`
+		Keys   []struct {
+			Key   string `json:"key"`
+			Value string `json:"value"`
+		} `json:"keys"`
+	} `json:"agents"`
 }
 
 type stackStatusJSON struct {
@@ -1777,9 +1796,10 @@ func TestStackPlanEndpoint(t *testing.T) {
 	if got.Stack.ID != "orca" || got.Stack.Title == "" || got.Stack.Desc == "" {
 		t.Fatalf("stack 不对：%+v", got.Stack)
 	}
+
 	// availableStacks：装配页的档位选择器就吃这一段（不再有独立的 list 端点）
-	if len(got.AvailableStacks) != 5 {
-		t.Fatalf("内置应有 5 个档位，实际 %d（%+v）", len(got.AvailableStacks), got.AvailableStacks)
+	if len(got.AvailableStacks) != 2 {
+		t.Fatalf("内置应有 2 个档位，实际 %d（%+v）", len(got.AvailableStacks), got.AvailableStacks)
 	}
 	defaults := 0
 	byID := map[string]bool{}
@@ -1801,18 +1821,15 @@ func TestStackPlanEndpoint(t *testing.T) {
 	if defaults != 1 {
 		t.Fatalf("默认档必须正好一个，实际 %d", defaults)
 	}
-	for _, id := range []string{"backup", "expose", "minimal", "models", "orca"} {
-		if !byID[id] {
-			t.Fatalf("availableStacks 应含 %s：%+v", id, got.AvailableStacks)
-		}
+	if !byID["minimal"] || !byID["orca"] {
+		t.Fatalf("availableStacks 应含 minimal 与 orca：%+v", got.AvailableStacks)
 	}
 
-	// 默认档收成四件（PR #18 的方向），模型栈拆去 models 档
-	if len(got.Stack.Components) != 4 {
-		t.Fatalf("orca 档应有 4 个组件，实际 %d", len(got.Stack.Components))
+	if len(got.Stack.Components) != 3 {
+		t.Fatalf("orca 档应有 3 个组件，实际 %d", len(got.Stack.Components))
 	}
-	if len(got.Steps) != 4 {
-		t.Fatalf("orca 档应有 4 步，实际 %d", len(got.Steps))
+	if len(got.Steps) != 3 {
+		t.Fatalf("orca 档应有 3 步，实际 %d", len(got.Steps))
 	}
 	pos := map[string]int{}
 	for i, st := range got.Steps {
@@ -1830,14 +1847,38 @@ func TestStackPlanEndpoint(t *testing.T) {
 			t.Fatalf("%s 的空数组应是 [] 而不是 null：%+v", st.ComponentID, st)
 		}
 	}
-	wantOrder := []string{"ai-stationd", "orca", "magpie", "openviking"}
-	for i, id := range wantOrder {
-		if got.Steps[i].ComponentID != id {
-			t.Fatalf("第 %d 步应是 %s，实际 %s", i+1, id, got.Steps[i].ComponentID)
-		}
+	if !(pos["orca"] < pos["magpie"] && pos["magpie"] < pos["kb"]) {
+		t.Fatalf("顺序应是 orca → magpie → kb：%v", pos)
 	}
-	if pos["ai-stationd"] > pos["orca"] {
-		t.Fatalf("依赖必须排在依赖者之前：%v", pos)
+	if _, ok := pos["ai-stationd"]; ok {
+		t.Fatalf("ai-stationd 是执行者本身，不该出现在装配计划里：%v", pos)
+	}
+	// service / agents 与 CLI 是同一份数据（契约 §13）：界面要能看到「运行」与「配置」。
+	orcaStep := got.Steps[pos["orca"]]
+	if orcaStep.Service == nil {
+		t.Fatal("orca 步骤缺 service（界面看不到怎么跑）")
+	}
+	if orcaStep.Service.Unit != "orca-serve.service" {
+		t.Fatalf("unit 应规范化成带 .service：%q", orcaStep.Service.Unit)
+	}
+	if len(orcaStep.Service.Args) < 5 || orcaStep.Service.Args[4] != "@LAN_ADDRESS@" {
+		t.Fatalf("args 应与真 unit 对齐（含 --pairing-address 占位符）：%v", orcaStep.Service.Args)
+	}
+	if strings.Join(orcaStep.Service.EnvKeys, ",") != "PATH" {
+		t.Fatalf("service.env 对外只给键名：%v", orcaStep.Service.EnvKeys)
+	}
+	if len(got.Agents) != 6 {
+		t.Fatalf("agents 应有 6 份配置，实际 %d", len(got.Agents))
+	}
+	for _, a := range got.Agents {
+		if a.ID == "" || a.Path == "" || a.Format == "" || len(a.Keys) == 0 {
+			t.Fatalf("agent 配置形状不全：%+v", a)
+		}
+		for _, kv := range a.Keys {
+			if strings.Contains(kv.Value, "{{gateway.key}}") {
+				t.Fatalf("agent 配置里 key 必须打码：%+v", kv)
+			}
+		}
 	}
 
 	// minimal 档只有一步，换档位走同一份查询参数。
@@ -1902,8 +1943,8 @@ func TestStackPlanAvailableStacksFollowRecipes(t *testing.T) {
 	if !found {
 		t.Fatalf("--recipes 追加的档位没进 availableStacks：%+v", got.AvailableStacks)
 	}
-	if len(got.AvailableStacks) != 6 {
-		t.Fatalf("应有 6 个档位（内置 5 个 + mine），实际 %d", len(got.AvailableStacks))
+	if len(got.AvailableStacks) != 3 {
+		t.Fatalf("应有 3 个档位（minimal/orca/mine），实际 %d", len(got.AvailableStacks))
 	}
 	// 计划本身也按这个档位出（同一个响应喂「档位清单 + 计划」）
 	if got.Stack.ID != "mine" || len(got.Steps) != 1 || got.Steps[0].ComponentID != "ai-stationd" {
@@ -1916,7 +1957,7 @@ func TestStackPlanAvailableStacksFollowRecipes(t *testing.T) {
 // 界面据此显示「没有找到任何档位」而不是一个 400。
 func TestStackEmptySetIsNotAnError(t *testing.T) {
 	s := newTestServer(t, testConfig(t))
-	// 生产实现永远有内置档位（现在五个）；用 loader 注入「一个都没有」这个状态来钉住分支。
+	// 生产实现永远有内置两个档位；用 loader 注入「一个都没有」这个状态来钉住分支。
 	s.stackLoader = func(...string) (*stack.Set, error) {
 		return &stack.Set{Recipes: map[string]*stack.Recipe{}, Stacks: map[string]*stack.Stack{}}, nil
 	}
@@ -2076,10 +2117,10 @@ func TestStackStatusEndpoint(t *testing.T) {
 	if first.Stack.ID != "orca" || first.Stack.Title == "" {
 		t.Fatalf("stack 不对：%+v", first.Stack)
 	}
-	if len(first.Components) != 4 {
-		t.Fatalf("orca 档应有 4 个组件，实际 %d", len(first.Components))
+	if len(first.Components) != 3 {
+		t.Fatalf("orca 档应有 3 个组件，实际 %d", len(first.Components))
 	}
-	if first.Summary.Present != 0 || first.Summary.Missing != 4 || first.Summary.RequiredMissing != 4 {
+	if first.Summary.Present != 0 || first.Summary.Missing != 3 || first.Summary.RequiredMissing != 3 {
 		t.Fatalf("替身里什么都没装：%+v", first.Summary)
 	}
 	for _, c := range first.Components {
@@ -2111,8 +2152,10 @@ func TestStackStatusEndpoint(t *testing.T) {
 	if second.Summary != first.Summary {
 		t.Fatalf("缓存命中应返回同一份结论：%+v vs %+v", first.Summary, second.Summary)
 	}
-	if dialCalls.Load() == 0 || httpCalls.Load() == 0 {
-		t.Fatalf("探针没被调用（dial=%d http=%d），测试前提不成立", dialCalls.Load(), httpCalls.Load())
+	// 默认档三件的判据是 tcp（orca / magpie）与目录（kb）；这一层的替身只注入了
+	// tcp 探针，所以只要求 dial 被调用过——不能拿「有没有 http 判定」当前提了。
+	if dialCalls.Load() == 0 {
+		t.Fatalf("探针没被调用（dial=%d），测试前提不成立", dialCalls.Load())
 	}
 
 	// 换档位是不同的缓存键，必须重探。

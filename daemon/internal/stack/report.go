@@ -1,6 +1,10 @@
 package stack
 
-import "context"
+import (
+	"context"
+
+	"ai-station-desktop/daemon/internal/agents"
+)
 
 // 本文件是 HTTP 面（契约 §13）要的两种视图：plan 与 status。
 //
@@ -8,10 +12,14 @@ import "context"
 // Verify 的既有结果**，这里只换字段名与形状（例如 id → componentId），不重写一遍
 // 排序或展开逻辑——那会造出第二个真源，CLI 与界面迟早对不上。
 
-// PlanView 是 GET /api/stack 的 `stack` + `steps` 两部分（generator 由调用方补）。
+// PlanView 是 GET /api/stack 的 `stack` + `steps` + `agents`（generator 由调用方补）。
+//
+// steps 与 agents 是同一份计划的两块：steps 是「装什么、怎么跑」，agents 是「怎么把
+// 已装的 agent 接到网关上」（配置，不是安装步）。CLI `stack plan` 读的是同一份形状。
 type PlanView struct {
-	Stack StackView      `json:"stack"`
-	Steps []PlanStepView `json:"steps"`
+	Stack  StackView         `json:"stack"`
+	Steps  []PlanStepView    `json:"steps"`
+	Agents []agents.PlanStep `json:"agents"`
 }
 
 // StackView 是档位本身：标题、说明，以及它**写明**的组件清单（顺序即人的意图）。
@@ -33,18 +41,19 @@ type StackComponent struct {
 // PlanStepView 是计划里的一步。字段与 BuildPlan 的 PlanStep 一一对应，
 // 只把 `id` 改名成 `componentId`（避免和「步骤序号」混淆）。
 type PlanStepView struct {
-	Order        int      `json:"order"`
-	ComponentID  string   `json:"componentId"`
-	Title        string   `json:"title"`
-	Role         string   `json:"role"`
-	Kind         string   `json:"kind"`
-	Installer    string   `json:"installer"`
-	DependsOn    []string `json:"dependsOn"`
-	Ports        []int    `json:"ports"`
-	SizeMB       int      `json:"sizeMB"`
-	RequiresRoot bool     `json:"requiresRoot"`
-	Verify       []string `json:"verify"`
-	Notes        string   `json:"notes"`
+	Order        int          `json:"order"`
+	ComponentID  string       `json:"componentId"`
+	Title        string       `json:"title"`
+	Role         string       `json:"role"`
+	Kind         string       `json:"kind"`
+	Installer    string       `json:"installer"`
+	DependsOn    []string     `json:"dependsOn"`
+	Ports        []int        `json:"ports"`
+	SizeMB       int          `json:"sizeMB"`
+	RequiresRoot bool         `json:"requiresRoot"`
+	Service      *ServiceView `json:"service,omitempty"`
+	Verify       []string     `json:"verify"`
+	Notes        string       `json:"notes"`
 }
 
 // StackInfo 是「有哪些档位可选」的一行（契约 §13 的 availableStacks[]）。
@@ -84,8 +93,9 @@ func (s *Set) HasStacks() bool { return len(s.Stacks) > 0 }
 // 空集合一律给 []，与其它形状同一套空值口径（前端不用为两种空值写分支）。
 func EmptyPlanView() *PlanView {
 	return &PlanView{
-		Stack: StackView{Components: make([]StackComponent, 0)},
-		Steps: make([]PlanStepView, 0),
+		Stack:  StackView{Components: make([]StackComponent, 0)},
+		Steps:  make([]PlanStepView, 0),
+		Agents: make([]agents.PlanStep, 0),
 	}
 }
 
@@ -97,8 +107,9 @@ func EmptyStatusReport() *StatusReport {
 	}
 }
 
-// PlanView 出计划的对外形状。步骤直接来自 BuildPlan 的拓扑序结果。
-func (s *Set) PlanView(stackID string) (*PlanView, error) {
+// PlanView 出计划的对外形状。步骤直接来自 BuildPlan 的拓扑序结果，
+// agent 配置直接来自同一份 agents.Set 的 PlanSteps（不另算一遍）。
+func (s *Set) PlanView(stackID string, ag *agents.Set) (*PlanView, error) {
 	plan, err := s.BuildPlan(stackID)
 	if err != nil {
 		return nil, err
@@ -111,7 +122,11 @@ func (s *Set) PlanView(stackID string) (*PlanView, error) {
 			Desc:       st.Desc,
 			Components: make([]StackComponent, 0, len(st.Components)),
 		},
-		Steps: make([]PlanStepView, 0, len(plan.Steps)),
+		Steps:  make([]PlanStepView, 0, len(plan.Steps)),
+		Agents: make([]agents.PlanStep, 0),
+	}
+	if ag != nil {
+		view.Agents = ag.PlanSteps()
 	}
 	for _, c := range st.Components {
 		title := ""
@@ -132,6 +147,7 @@ func (s *Set) PlanView(stackID string) (*PlanView, error) {
 			Ports:        emptyIfNilInt(p.Ports),
 			SizeMB:       p.SizeMB,
 			RequiresRoot: p.RequiresRoot,
+			Service:      p.Service,
 			Verify:       emptyIfNil(p.Verify),
 			Notes:        p.Notes,
 		})

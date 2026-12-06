@@ -1,6 +1,8 @@
 import type {
+  StackAgentConfig,
   StackComponentStatus,
   StackPlanResponse,
+  StackService,
   StackStep,
   StackSummary,
   StackVerifyResult,
@@ -11,11 +13,12 @@ import type {
    理由和 verifyGuard 一样——这些话必须能被 node --test 直接钉住，
    否则同样的文案会在页面、测试和导出文本里长成三个版本。 */
 
-/** 三种验收判据各一句人话（契约 §2.4：命令返回 0 不算完成，验收过了才算） */
+/** 四种验收判据各一句人话（契约 §2.4：命令返回 0 不算完成，验收过了才算） */
 export const VERIFY_KINDS: Record<string, { label: string; how: string }> = {
   tcp: { label: '端口能连上', how: '对 127.0.0.1 建一条 TCP 连接；连不上就是没过' },
   http: { label: '接口真答话', how: '状态码要对，响应体还要含关键片段——挡住 404 页或别人的服务冒充' },
   command: { label: '命令跑得通', how: '跑配方里写死的 argv（不走 shell），退出码要符合期望' },
+  path: { label: '目录还在', how: '目录存在且可读——markdown 知识库没有端口，判据只能是目录本身' },
 }
 
 /** 判据类型的说明；不认识的 kind 如实说「不认识」，不硬套成三种之一 */
@@ -23,12 +26,13 @@ export function verifyKindHint(kind: string): { label: string; how: string } {
   return VERIFY_KINDS[kind] ?? { label: `不认识的判据：${kind}`, how: 'daemon 与界面版本不一致时会出现' }
 }
 
-/** 计划里的 verify 是压好的一行文本（`tcp …` / `http …` / `命令 …`），据此认出判据类型 */
+/** 计划里的 verify 是压好的一行文本（`tcp …` / `http …` / `命令 …` / `目录 …`），据此认出判据类型 */
 export function verifyKindFromLine(line: string): string {
   const s = line.trim()
   if (s.startsWith('tcp ')) return 'tcp'
   if (s.startsWith('http ')) return 'http'
   if (s.startsWith('命令 ')) return 'command'
+  if (s.startsWith('目录 ')) return 'path'
   return 'other'
 }
 
@@ -46,6 +50,29 @@ export function roleLabel(role: string): string {
     default:
       return role
   }
+}
+
+/**
+ * 「运行方式」一行：装完怎么常驻。env 只给键名——值一律不出现在这里
+ * （真机 magpie 的 unit 带 MAGPIE_WEB_KEY，界面与复制文本都不该带它）。
+ */
+export function serviceLine(service: StackService | undefined): string {
+  if (!service) return ''
+  if (service.manager === 'none') return '不需要服务管理器（容器自带 restart 策略，或这本身不是服务）'
+  const parts = [`${service.manager} ${service.unit}`]
+  if (service.exec) {
+    const args = service.args?.length ? ` ${service.args.join(' ')}` : ''
+    parts.push(`← ${service.exec}${args}`)
+  }
+  if (service.envKeys?.length) parts.push(`env: ${service.envKeys.join('、')}（值打码）`)
+  parts.push(service.enable ? 'enable --now' : '只写 unit 不 enable')
+  return parts.join(' · ')
+}
+
+/** 一份 agent 配置压成一行：写到哪个文件、按哪种方式合并 */
+export function agentConfigLine(agent: StackAgentConfig): string {
+  const keys = (agent.keys ?? []).map((kv) => `${kv.key} = ${kv.value}`).join('、')
+  return `${agent.path}（${agent.format}）${keys ? `：${keys}` : ''}`
 }
 
 /** 计划里一步的验收到行：带判据类型的一句人话（展开那一行时显示） */
@@ -162,11 +189,20 @@ export function planAsText(plan: StackPlanResponse): string {
       }`,
     )
     out.push(`   依赖：${s.dependsOn && s.dependsOn.length ? s.dependsOn.join(', ') : '—'}`)
+    const service = serviceLine(s.service)
+    if (service) out.push(`   运行：${service}`)
     if (s.verify && s.verify.length) {
       out.push('   验收：')
       for (const v of s.verify) out.push(`     · ${v}`)
     }
     if (s.notes) out.push(`   备注：${s.notes}`)
+    out.push('')
+  }
+
+  const agents = plan.agents ?? []
+  if (agents.length) {
+    out.push(`配置（把本机已装的 agent 接到网关，共 ${agents.length} 份；这是配置，不是安装步）`)
+    for (const a of agents) out.push(`  ${a.order}. ${a.title}（${a.id}）  ${agentConfigLine(a)}`)
     out.push('')
   }
 

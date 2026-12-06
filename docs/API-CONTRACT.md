@@ -549,7 +549,7 @@ daemon **从不自己提权**（不做 `sudo` 提权之外的任何手段、不�
 
 | 端点 | 用途 | 探测 | 缓存 |
 | --- | --- | --- | --- |
-| `GET /api/stack` | 出装配计划：有序步骤、安装方式、体积、端口、权限、验收判据 | 否（纯数据计算） | 不缓存 |
+| `GET /api/stack` | 出装配计划：有序步骤、安装方式、体积、端口、权限、运行方式（`service`）、验收判据、agent 配置（`agents`） | 否（纯数据计算） | 不缓存 |
 | `GET /api/stack/status` | 报现状：每个组件在不在位、验收判据过没过 | 是（PATH / systemctl / docker / 回环端口 / 一次 http 或命令判据） | **10 秒**（与 §10 体检同为探测类） |
 
 ### 查询参数（两个端点共用）
@@ -558,6 +558,7 @@ daemon **从不自己提权**（不做 `sudo` 提权之外的任何手段、不�
 | --- | --- | --- |
 | `stack` | 否 | 档位 id，默认 `orca`（`docs/STACK-CONTRACT.md` §1）。不认识的 id → `404`，响应体列出可用档位。 |
 | `recipes` | 否 | 追加一个配方目录，**可重复**（`?recipes=/a&recipes=/b`）；同 `id` 覆盖内置，`<dir>/stacks/*.json` 追加档位。目录不存在或不是目录 → `400`。环境变量 `AI_STATION_RECIPES` 也会追加，与 CLI 完全同一套（否则同一个 daemon 的 CLI 与界面会读到两份不同的配方集）。 |
+| `agents` | 否 | 追加一个 agent 配置目录，**可重复**；同 `id` 视为重复 → `400`。环境变量 `AI_STATION_AGENTS` 也会追加，与 CLI `stack plan --agents` 同一套。 |
 
 ### `GET /api/stack`
 
@@ -566,32 +567,67 @@ daemon **从不自己提权**（不做 `sudo` 提权之外的任何手段、不�
   "generator": { "name": "ai-stationd", "version": "0.6.4", "schemaVersion": 1 },
   "availableStacks": [
     { "id": "minimal", "title": "先把控制面跑通", "desc": "只装守护进程，其余靠自动发现……", "isDefault": false },
-    { "id": "orca", "title": "以 Orca 为工作台（默认档）", "desc": "常开 Linux 上跑 Orca host + 本地模型 + 向量库……", "isDefault": true }
+    { "id": "orca", "title": "以 Orca 为工作台（默认档：三件）", "desc": "常开 Linux 上只跑三件：Orca 工作台 + magpie 模型网关 + 一个 markdown 知识库目录……", "isDefault": true }
   ],
   "stack": {
     "id": "orca",
-    "title": "以 Orca 为工作台（默认档）",
-    "desc": "常开 Linux 上跑 Orca host + 本地模型 + 向量库……",
+    "title": "以 Orca 为工作台（默认档：三件）",
+    "desc": "常开 Linux 上只跑三件：……",
     "components": [
-      { "id": "ai-stationd", "title": "本控制面（ai-stationd）", "role": "required" },
       { "id": "orca", "title": "Orca 工作台（host）", "role": "required" },
-      { "id": "ollama", "title": "本地模型（Ollama）", "role": "recommended" }
+      { "id": "magpie", "title": "模型网关（magpie）", "role": "required" },
+      { "id": "kb", "title": "markdown 知识库（默认，零服务）", "role": "required" }
     ]
   },
   "steps": [
     {
       "order": 1,
-      "componentId": "ai-stationd",
-      "title": "本控制面（ai-stationd）",
+      "componentId": "orca",
+      "title": "Orca 工作台（host）",
       "role": "required",
-      "kind": "system",
-      "installer": "release 二进制 woodwhite0ets/ai-station-desktop ← ai-stationd-linux-{arch}",
+      "kind": "user",
+      "installer": "release 二进制 stablyai/orca ← orca-server-linux-{arch}.tar.gz",
       "dependsOn": [],
-      "ports": [7777],
-      "sizeMB": 7,
-      "requiresRoot": true,
-      "verify": ["tcp 127.0.0.1:7777 可连", "http GET http://127.0.0.1:7777/api/health → 200 且含 \"ok\":true"],
+      "ports": [6768],
+      "sizeMB": 178,
+      "requiresRoot": false,
+      "service": {
+        "manager": "systemd-user",
+        "unit": "orca-serve.service",
+        "exec": "~/.local/bin/orca-ide",
+        "args": ["serve", "--bind", "0.0.0.0", "--pairing-address", "@LAN_ADDRESS@", "--port", "6768"],
+        "envKeys": ["PATH"],
+        "enable": true
+      },
+      "verify": ["tcp 127.0.0.1:6768 可连", "http GET http://127.0.0.1:6768/ → 200 且含 Orca Web"],
       "notes": "……"
+    },
+    {
+      "order": 3,
+      "componentId": "kb",
+      "title": "markdown 知识库（默认，零服务）",
+      "role": "required",
+      "kind": "paths",
+      "installer": "建目录 ~/ai-workstation/kb",
+      "dependsOn": [],
+      "ports": [],
+      "sizeMB": 0,
+      "requiresRoot": false,
+      "verify": ["目录 ~/ai-workstation/kb 存在且可读"],
+      "notes": "……"
+    }
+  ],
+  "agents": [
+    {
+      "order": 2,
+      "id": "claude",
+      "title": "Claude Code",
+      "path": "~/.claude/settings.json",
+      "format": "json-merge",
+      "keys": [
+        { "key": "env.ANTHROPIC_AUTH_TOKEN", "value": "***" },
+        { "key": "env.ANTHROPIC_BASE_URL", "value": "{{gateway.baseUrl}}" }
+      ]
     }
   ]
 }
@@ -612,7 +648,16 @@ daemon **从不自己提权**（不做 `sudo` 提权之外的任何手段、不�
   - `role`：`required` / `recommended` / `optional`，或 `dependency`——后者表示「档位没写、但被依赖闭包补进来」的组件。
   - `installer`：压成一行的安装说明（与 CLI `stack plan` 同一份 `DescribeInstall` 输出），**不是**可执行字符串。
   - `verify`：压成一行的验收判据说明（`DescribeVerify`），与 CLI 同一份文本；结构化结论在 `/api/stack/status` 的 `verify[]` 里。
-  - 空集合一律 `[]`，不给 `null`（`dependsOn` / `ports` / `verify`）。
+  - 空集合一律 `[]`，不给 `null`（`dependsOn` / `ports` / `verify` / `agents`）。
+  - `service`：**可选字段**，只有配方里写了 service 块才出现（当前 orca / magpie 一定出现）。
+    `unit` 已规范化成带 `.service` 的名字；`envKeys` **只有键名**——`env` 的值一律不出现在
+    HTTP 响应里（真机上 magpie 的 unit 带 `MAGPIE_WEB_KEY`），执行时才用真值。
+    `enable: false` 表示「写 unit 但不 enable、不启动」，语义见 `docs/STACK-CONTRACT.md` §2.1.1。
+  - `args` 里的 `@LAN_ADDRESS@` 是占位符：M6 装配时换成本机局域网地址（取不到时用 `127.0.0.1`）。
+- `agents`：「把本机已装的 agent 接到网关」的**配置区块**，与 `steps` 并列、**不是安装步**。
+  每一项是一次「合并写配置」：`path` + `format`（`json-merge` / `toml-merge` / `yaml-merge` / `env-append`）
+  + `keys[]`。`keys[].value` 已打码：含 `{{gateway.key}}` 的显示 `***`，地址类占位符原样保留
+  （用户要知道自己被接到哪）。数据来自 `agents/` 配方与 CLI `stack plan` 同一份 `PlanSteps`，不另算一遍。
 - 计划是**纯计算结果**：生成它不碰系统、不产生子进程，所以不缓存，也不受 §12 跨站守卫影响。
 
 ### `GET /api/stack/status`
@@ -662,7 +707,8 @@ daemon **从不自己提权**（不做 `sudo` 提权之外的任何手段、不�
 | 配方内容不合规（JSON 错、installer 非法、依赖成环、组件不存在……） | `400` | `error`：第一条不合规的位置（`file: field msg`），`file` / `field` 单列字段，`detail`：整份请求被拒，不跳过、不降级 |
 | `schemaVersion` 不认（配方文件里不是 `1`） | `400` | `field: "schemaVersion"`，`detail`：不认识的 schemaVersion，只认 1，不猜、不降级解析 |
 | **用户配方**带 `verify.kind=command`（`?recipes=` / `AI_STATION_RECIPES` 里的配方） | `400` | `field: "verify[N].kind"`，`file` 是该配方文件；`error` 含「用户配方不允许 command 判据」；整份请求被拒，不静默跳过 |
-| 一个档位都没有 | `200` | `availableStacks: []`、`stack` 空壳、`steps: []`（见上，**不是** 400/404），`/status` 同理回空 `components` 与零计数 |
+| 一个档位都没有 | `200` | `availableStacks: []`、`stack` 空壳、`steps: []`、`agents: []`（见上，**不是** 400/404），`/status` 同理回空 `components` 与零计数 |
+| `agents` 目录不可用 / agent 配置不合规（含用户配方带 `command` 判据） | `400` | 整份拒绝并给出 `file` / `field`，不跳过、不降级 |
 | 未知 `stack` | `404` | `error`：「没有这个档位：<id>」；`detail` 列出可用档位 |
 | 没带 / 带错 Bearer Token | `401` | 与其它端点同一中间件、同一套文案（见文首） |
 | 非 `GET` | `405` | 由路由拒绝：这两个端点没有写方法 |

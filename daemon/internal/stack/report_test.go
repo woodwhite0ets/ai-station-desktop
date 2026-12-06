@@ -64,26 +64,32 @@ func (f *fakeDetector) detector() *Detector {
 }
 
 // TestPlanViewTopoOrderAndDependencyRole 守住 HTTP 面的顺序与角色：
-// 依赖总在依赖者之前；只列 open-webui 时 litellm / ollama 由依赖闭包补进来，
+// 依赖总在依赖者之前；只列用户的 chat 配方时 magpie 由依赖闭包补进来，
 // 角色是 dependency，order 连续，空数组是 []（不是 null）。
 func TestPlanViewTopoOrderAndDependencyRole(t *testing.T) {
 	dir := t.TempDir()
-	writeFile(t, dir+"/stacks/webonly.json", `{
-	  "schemaVersion": 1, "id": "webonly", "title": "只有网页界面",
-	  "components": [ { "id": "open-webui", "role": "required" } ] }`)
+	writeFile(t, dir+"/stacks/chatonly.json", `{
+	  "schemaVersion": 1, "id": "chatonly", "title": "只装一个前端",
+	  "components": [ { "id": "chat", "role": "required" } ] }`)
+	writeFile(t, dir+"/chat.json", `{
+	  "schemaVersion": 1, "id": "chat", "title": "聊天前端", "kind": "docker",
+	  "dependsOn": ["magpie"],
+	  "detect": { "container": "chat" },
+	  "install": [ { "installer": "docker-image", "image": "ghcr.io/x/chat", "container": "chat" } ],
+	  "verify": [ { "kind": "tcp", "port": 3100 } ] }`)
 	set, err := Load(dir)
 	if err != nil {
 		t.Fatalf("加载失败：%v", err)
 	}
-	view, err := set.PlanView("webonly")
+	view, err := set.PlanView("chatonly", nil)
 	if err != nil {
 		t.Fatalf("出视图失败：%v", err)
 	}
-	if view.Stack.ID != "webonly" || view.Stack.Title == "" {
+	if view.Stack.ID != "chatonly" || view.Stack.Title == "" {
 		t.Fatalf("档位视图不对：%+v", view.Stack)
 	}
 	// stack.components 只放档位里写明的组件，依赖不混进来。
-	if len(view.Stack.Components) != 1 || view.Stack.Components[0].ID != "open-webui" {
+	if len(view.Stack.Components) != 1 || view.Stack.Components[0].ID != "chat" {
 		t.Fatalf("stack.components 不该包含补进来的依赖：%+v", view.Stack.Components)
 	}
 	if view.Stack.Components[0].Title == "" || view.Stack.Components[0].Role != "required" {
@@ -105,20 +111,20 @@ func TestPlanViewTopoOrderAndDependencyRole(t *testing.T) {
 			t.Fatalf("%s 的空数组应是 []，不能是 null：%+v", s.ComponentID, s)
 		}
 	}
-	if len(view.Steps) != 3 {
-		t.Fatalf("webonly 应有 3 步，实际 %d：%+v", len(view.Steps), view.Steps)
+	if len(view.Steps) != 2 {
+		t.Fatalf("chatonly 应有 2 步，实际 %d：%+v", len(view.Steps), view.Steps)
 	}
-	if !(pos["ollama"] < pos["litellm"] && pos["litellm"] < pos["open-webui"]) {
-		t.Fatalf("拓扑序不对（ollama → litellm → open-webui）：%v", pos)
+	if pos["magpie"] > pos["chat"] {
+		t.Fatalf("拓扑序不对（magpie → chat）：%v", pos)
 	}
-	if roles["ollama"] != "dependency" || roles["litellm"] != "dependency" {
+	if roles["magpie"] != "dependency" {
 		t.Fatalf("补进来的依赖角色应为 dependency：%v", roles)
 	}
-	if roles["open-webui"] != "required" {
+	if roles["chat"] != "required" {
 		t.Fatalf("档位里写明的角色应保留：%v", roles)
 	}
-	if view.Steps[pos["open-webui"]].DependsOn[0] != "litellm" {
-		t.Fatalf("dependsOn 应原样透出：%+v", view.Steps[pos["open-webui"]])
+	if view.Steps[pos["chat"]].DependsOn[0] != "magpie" {
+		t.Fatalf("dependsOn 应原样透出：%+v", view.Steps[pos["chat"]])
 	}
 }
 
@@ -151,17 +157,17 @@ func TestStatusReportRequiredMissing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("探测失败：%v", err)
 	}
-	if len(rep.Components) != 4 {
-		t.Fatalf("orca 档应有 4 个组件，实际 %d", len(rep.Components))
+	if len(rep.Components) != 3 {
+		t.Fatalf("orca 档应有 3 个组件，实际 %d", len(rep.Components))
 	}
 	if rep.Stack.ID != "orca" || rep.Stack.Title == "" {
 		t.Fatalf("stack 字段不对：%+v", rep.Stack)
 	}
-	if rep.Summary.Present != 0 || rep.Summary.Missing != 4 {
+	if rep.Summary.Present != 0 || rep.Summary.Missing != 3 {
 		t.Fatalf("替身里什么都没装：%+v", rep.Summary)
 	}
-	if rep.Summary.RequiredMissing != 4 {
-		t.Fatalf("orca 档四个组件都是必需（ai-stationd / orca / magpie / openviking），实际 requiredMissing=%d", rep.Summary.RequiredMissing)
+	if rep.Summary.RequiredMissing != 3 {
+		t.Fatalf("orca 档三件都是必需，实际 requiredMissing=%d", rep.Summary.RequiredMissing)
 	}
 	for _, c := range rep.Components {
 		if c.ID == "" || c.Title == "" || c.Kind == "" || c.Role == "" {
@@ -185,7 +191,7 @@ func TestStatusReportRequiredMissing(t *testing.T) {
 
 	// 反证：必需组件都在位时 requiredMissing 归零。
 	ok := &fakeDetector{presentBinaries: map[string]string{
-		"ai-stationd": "/usr/local/bin/ai-stationd", "orca": "/usr/local/bin/orca",
+		"ai-stationd": "/usr/local/bin/ai-stationd",
 	}}
 	rep2, err := set.StatusReport(context.Background(), "minimal", ok.detector())
 	if err != nil {

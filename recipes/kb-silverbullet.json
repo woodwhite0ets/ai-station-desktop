@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "id": "kb-silverbullet",
+  "title": "知识库（SilverBullet，可选档）",
+  "kind": "docker",
+  "desc": "开源知识库，内容仍然是磁盘上的 markdown 文件，多一层 Web 编辑界面。",
+  "requiresRoot": false,
+  "sizeMB": 100,
+  "ports": [
+    3000
+  ],
+  "dependsOn": [],
+  "detect": {
+    "container": "silverbullet",
+    "port": 3000
+  },
+  "install": [
+    {
+      "installer": "docker-image",
+      "image": "ghcr.io/silverbulletmd/silverbullet",
+      "container": "silverbullet",
+      "ports": [
+        "3000:3000"
+      ],
+      "volumes": [
+        "silverbullet-space:/space"
+      ],
+      "restart": "unless-stopped"
+    }
+  ],
+  "service": {
+    "manager": "none",
+    "unit": "",
+    "exec": "",
+    "args": [],
+    "env": {},
+    "enable": false
+  },
+  "verify": [
+    {
+      "kind": "tcp",
+      "port": 3000
+    }
+  ],
+  "notes": "代价：SilverBullet 多一个常驻进程（外加 docker 自己）。内容仍是 markdown，但落在 silverbullet-space 卷里——要让 agent 直接 rg 读，得把 ~/ai-workstation/kb 绑进容器，而不是用命名卷。容器自带 restart=unless-stopped，所以 service.manager=none 即可。不在默认档。",
+  "uninstall": {
+    "installer": "docker-image",
+    "container": "silverbullet",
+    "volumes": [
+      "silverbullet-space"
+    ]
+  }
+}
