@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -30,7 +31,21 @@ import (
 	"ai-station-desktop/daemon/internal/wireguard"
 )
 
-const version = "0.2.0"
+// version 由发版流水线用 -ldflags "-X main.version=<tag>" 注入；
+// 本地 go build 不注入时回落构建信息，最终显示 dev（不谎报版本）。
+var version = "dev"
+
+func buildVersion() string {
+	if version != "" && version != "dev" {
+		return version
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		if v := bi.Main.Version; v != "" && v != "(devel)" {
+			return v
+		}
+	}
+	return "dev"
+}
 
 func main() {
 	var (
@@ -43,7 +58,7 @@ func main() {
 	flag.Parse()
 
 	if *printVer {
-		fmt.Fprintf(os.Stdout, "ai-stationd %s\n", version)
+		fmt.Fprintf(os.Stdout, "ai-stationd %s\n", buildVersion())
 		return
 	}
 
@@ -101,7 +116,7 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	log.Printf("ai-stationd %s 监听 %s（token=%s，配置=%s）", version, cfg.Addr, maskToken(cfg.Token), displayPath(cfg.Path))
+	log.Printf("ai-stationd %s 监听 %s（token=%s，配置=%s）", buildVersion(), cfg.Addr, maskToken(cfg.Token), displayPath(cfg.Path))
 
 	go func() {
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -262,7 +277,7 @@ func isLoopback(remoteAddr string) bool {
 func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,
-		"version":   version,
+		"version":   buildVersion(),
 		"hostname":  sysinfo.Hostname(),
 		"uptimeSec": sysinfo.UptimeSec(),
 	})

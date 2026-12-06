@@ -102,7 +102,7 @@ func TestHealthNeedsNoAuthFromAnywhere(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
 		t.Fatalf("响应不是合法 JSON: %v (%s)", err, w.Body.String())
 	}
-	if !got.OK || got.Version != version || got.Hostname == "" {
+	if !got.OK || got.Version != buildVersion() || got.Hostname == "" {
 		t.Fatalf("health 字段不符合契约: %+v", got)
 	}
 }

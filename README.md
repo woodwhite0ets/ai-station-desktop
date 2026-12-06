@@ -71,6 +71,19 @@ location /     { proxy_pass http://127.0.0.1:4190; proxy_set_header Host $host; 
 - 默认链接直接读 `config/links.example.json`（编译进 daemon 的样例同源，`just check` 校验一致），前端不另抄一份
 - 视觉令牌对齐木白官网深色版：墨黑底 `#0d0f11`、银灰强调 `#a9bcc3`、青绿信号色 `#7fcbb9`、零圆角、1px 线、mono 元数据（见 `docs/ARCHITECTURE.md` 第 4.1 节）
 
+## 发版
+
+```bash
+git tag v0.4.0 && git push origin v0.4.0    # 触发 .github/workflows/release.yml
+```
+
+产出（挂在 GitHub Release 上）：`ai-stationd-linux-{amd64,arm64}`（静态二进制，版本号由 tag 注入）
++ `AI Station_<version>_x64-setup.exe`（Windows 原生编译的 NSIS 安装包）。
+也可以 Actions → release → Run workflow 手动演练流水线。
+
+> 本仓库目前**没有配置 git remote**，所以流水线还不会自己跑；接上远端后即可用。
+> 本地等价命令：`just release-daemon`（双架构二进制）+ `just check`（发版前守门）。
+
 ## 给实现模型（DeepSeek 等）的入口
 动手前按顺序读：
 1. [`AGENTS.md`](AGENTS.md) — 施工红线与验证要求

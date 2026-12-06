@@ -22,7 +22,8 @@ sudo bash scripts/bootstrap.sh \
 | 4 注册服务 | `/etc/systemd/system/ai-stationd.service` + `enable --now` | `--no-service` 或无 systemd 时只打印手动启动命令 |
 | 5 探活 | `curl` 或 `wget` 请求 `/api/health` | 两种工具都没有时提示用浏览器确认 |
 
-常用开关：`--dry-run`（只打印）、`--no-service`（容器/无 systemd）、`--user`、`--addr`、`--token`。
+常用开关：`--dry-run`（只打印）、`--no-service`（容器/无 systemd）、`--user`、`--addr`、`--token`、
+`--stack <minimal|agent|orca|team|none>`（把参考清单装到 `/etc/ai-station/stacks/` 并写进 `servicesPath`）。
 
 ## 装完之后
 

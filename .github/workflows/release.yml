@@ -1,0 +1,122 @@
+name: release
+
+# M4：打 tag 即发版
+#   git tag v0.3.4 && git push origin v0.3.4
+# 产出：
+#   - ai-stationd-linux-{amd64,arm64}（CGO_ENABLED=0 静态二进制，约 7 MB）
+#   - AI Station_<version>_x64-setup.exe（NSIS 安装包，Windows 原生编译）
+# 也支持手动触发（Actions → release → Run workflow），用于演练流水线。
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  GO_VERSION: '1.22'
+  NODE_VERSION: '22'
+
+jobs:
+  # 与本地 `just check` 等价的守门：样例一致性 + Go 测试 + 前端构建
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: daemon/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: 样例一致性与契约校验
+        run: python3 scripts/check-examples.py
+      - name: daemon 测试
+        run: cd daemon && go vet ./... && go test ./...
+      - name: 前端构建
+        run: cd desktop && npm ci --no-audit --no-fund && npm run build
+
+  daemon:
+    needs: check
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: daemon/go.sum
+      - name: 构建 ai-stationd（linux/${{ matrix.arch }}）
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+          GOARCH: ${{ matrix.arch }}
+        run: |
+          cd daemon
+          VERSION="${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', github.run_number) }}"
+          go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o "../dist-bin/ai-stationd-linux-${{ matrix.arch }}" .
+          file "../dist-bin/ai-stationd-linux-${{ matrix.arch }}"
+          "../dist-bin/ai-stationd-linux-${{ matrix.arch }}" --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai-stationd-linux-${{ matrix.arch }}
+          path: dist-bin/ai-stationd-linux-${{ matrix.arch }}
+          if-no-files-found: error
+
+  desktop:
+    needs: check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+      - name: 构建 Windows 安装包
+        working-directory: desktop
+        run: |
+          npm ci --no-audit --no-fund
+          npm run tauri build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: |
+            desktop/src-tauri/target/release/bundle/nsis/*.exe
+            desktop/src-tauri/target/release/bundle/msi/*.msi
+          if-no-files-found: error
+
+  release:
+    needs: [daemon, desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: 列出产物
+        run: ls -lhR artifacts | head -40
+      - uses: softprops/action-gh-release@v2
+        with:
+          # 手动触发没有 tag 时用它兜底，避免建出一个无版本号的 release
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', github.run_number) }}
+          name: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', github.run_number) }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            artifacts/ai-stationd-linux-*
+            artifacts/**/*.exe
+            artifacts/**/*.msi

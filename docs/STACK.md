@@ -29,6 +29,23 @@
 { "servicesPath": "/etc/ai-station/stacks/stack-agent.json" }
 ```
 
+## 2.1 当前最新版本（2026-12-06 核对，部署前请再确认一次）
+
+| 组件 | 最新 tag | 来源 |
+|---|---|---|
+| Orca | `v1.4.291` | GitHub `stablyai/orca` releases |
+| LiteLLM | `v1.112.2` | GitHub `berriai/litellm` releases |
+| Ollama | `v0.40.21` | GitHub `ollama/ollama` releases |
+| Qdrant | `v1.20.3` | GitHub `qdrant/qdrant` releases |
+| Open WebUI | `v0.13.5` | GitHub `open-webui/open-webui` releases |
+| wg-easy | `v15.5.0` | GitHub `wg-easy/wg-easy` releases |
+| Caddy | `v2.11.9` | GitHub `caddyserver/caddy` tags |
+| restic | `v0.20.0` | GitHub `restic/restic` releases |
+| vLLM | `v0.34.0` | GitHub `vllm-project/vllm` releases |
+
+> 这些版本号只用于"现在装的是哪一档"的判断，不写进任何配置：本仓库**不锁第三方版本**，
+> 升级由你按各项目官方说明来做。参考安装命令里也刻意没钉版本，避免半年后照抄失败。
+
 ## 3. 各层选型与理由
 
 ### 3.1 反向代理 / HTTPS — **Caddy**
