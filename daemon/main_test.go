@@ -8,16 +8,19 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"ai-station-desktop/daemon/internal/doctor"
 	"ai-station-desktop/daemon/internal/links"
 	"ai-station-desktop/daemon/internal/manifest"
 	"ai-station-desktop/daemon/internal/selftest"
 	"ai-station-desktop/daemon/internal/services"
 	"ai-station-desktop/daemon/internal/settings"
+	"ai-station-desktop/daemon/internal/toolchain"
 	"ai-station-desktop/daemon/internal/wireguard"
 )
 
@@ -57,6 +60,28 @@ func newTestServer(t *testing.T, cfg settings.Config) *server {
 	}}
 	s.links = &links.Store{Path: cfg.LinksPath}
 	s.man = &manifest.Store{Path: cfg.ManifestPath()}
+	// 体检端点的外部依赖也换成替身：不在单测里真扫 /proc 与 PATH。
+	s.doctor = &doctor.Checker{Cfg: cfg, Probes: doctor.Probes{
+		GOOS:   "linux",
+		GOARCH: "amd64",
+		ReadFile: func(p string) ([]byte, error) {
+			if p == "/etc/os-release" {
+				return []byte("PRETTY_NAME=\"Ubuntu 24.04 LTS\"\nID=ubuntu\nID_LIKE=debian\n"), nil
+			}
+			return nil, os.ErrNotExist
+		},
+		Stat:     func(string) (os.FileInfo, error) { return nil, os.ErrNotExist },
+		LookPath: func(string) (string, error) { return "", exec.ErrNotFound },
+		Geteuid:  func() int { return 1000 },
+		Getenv:   func(string) string { return "tester" },
+		Username: func() (string, error) { return "tester", nil },
+		ScanTools: func(context.Context) toolchain.Response {
+			return toolchain.Response{Available: true, Items: []toolchain.Tool{
+				{ID: "claude", Category: toolchain.CatAgent, Installed: true},
+			}}
+		},
+		Now: func() time.Time { return time.Date(2026, 12, 6, 21, 4, 11, 0, time.FixedZone("CST", 8*3600)) },
+	}}
 	return s
 }
 
@@ -706,5 +731,73 @@ func TestManifestDiscoveredIsEditable(t *testing.T) {
 	w = do(t, h, "GET", "/api/manifest", "127.0.0.1:1", nil, "")
 	if !strings.Contains(w.Body.String(), `"source":"file"`) {
 		t.Fatalf("保存后 source 应为 file: %s", w.Body.String())
+	}
+}
+
+// TestDoctorEndpoint 守住契约 §10 的响应形状：14 条固定检查、三组、缓存。
+func TestDoctorEndpoint(t *testing.T) {
+	cfg := testConfig(t)
+	s := newTestServer(t, cfg)
+	h := s.routes()
+
+	type doctorResp struct {
+		GeneratedAt string `json:"generatedAt"`
+		Platform    struct {
+			OS   string `json:"os"`
+			Arch string `json:"arch"`
+			User string `json:"user"`
+		} `json:"platform"`
+		Summary struct {
+			OK    int  `json:"ok"`
+			Warn  int  `json:"warn"`
+			Fail  int  `json:"fail"`
+			Skip  int  `json:"skip"`
+			Ready bool `json:"ready"`
+		} `json:"summary"`
+		Checks []struct {
+			ID     string `json:"id"`
+			Group  string `json:"group"`
+			Title  string `json:"title"`
+			Status string `json:"status"`
+			Detail string `json:"detail"`
+		} `json:"checks"`
+	}
+
+	get := func() doctorResp {
+		w := do(t, h, "GET", "/api/doctor", "127.0.0.1:5555", nil, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("status=%d，期望 200（%s）", w.Code, w.Body.String())
+		}
+		var got doctorResp
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatalf("响应不是合法 JSON: %v", err)
+		}
+		return got
+	}
+
+	first := get()
+	if len(first.Checks) != 14 {
+		t.Fatalf("检查项=%d，期望 14", len(first.Checks))
+	}
+	if first.Platform.OS != "linux" || first.Platform.User != "tester" {
+		t.Fatalf("platform=%+v", first.Platform)
+	}
+	sum := first.Summary.OK + first.Summary.Warn + first.Summary.Fail + first.Summary.Skip
+	if sum != 14 {
+		t.Fatalf("计数和=%d", sum)
+	}
+	if first.Summary.Ready {
+		t.Fatalf("替身里既没有 curl 也没有自检命令，不该 ready")
+	}
+	for _, c := range first.Checks {
+		if c.ID == "" || c.Group == "" || c.Title == "" || c.Status == "" || c.Detail == "" {
+			t.Fatalf("检查项字段不全：%+v", c)
+		}
+	}
+
+	// 缓存 10 秒：连续两次请求拿到同一份结果（generatedAt 不变）。
+	second := get()
+	if first.GeneratedAt != second.GeneratedAt {
+		t.Fatalf("缓存期内不应重新探测：%q vs %q", first.GeneratedAt, second.GeneratedAt)
 	}
 }

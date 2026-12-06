@@ -1,0 +1,467 @@
+package doctor
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"ai-station-desktop/daemon/internal/settings"
+	"ai-station-desktop/daemon/internal/toolchain"
+)
+
+var fixedNow = time.Date(2026, 12, 6, 21, 4, 11, 0, time.FixedZone("CST", 8*3600))
+
+// fakeInfo 只为 Stat 提供模式位与「是不是目录」。
+type fakeInfo struct {
+	name string
+	mode os.FileMode
+}
+
+func (f fakeInfo) Name() string       { return f.name }
+func (f fakeInfo) Size() int64        { return 0 }
+func (f fakeInfo) Mode() os.FileMode  { return f.mode }
+func (f fakeInfo) ModTime() time.Time { return time.Time{} }
+func (f fakeInfo) IsDir() bool        { return f.mode.IsDir() }
+func (f fakeInfo) Sys() any           { return nil }
+
+const (
+	servicesPath = "/etc/ai-station/services.json"
+	selftestBin  = "/usr/local/bin/selftest"
+)
+
+// fixture 是一台「配好了的 Ubuntu 工作站」：所有探针都能注入。
+type fixture struct {
+	goos     string
+	goarch   string
+	read     map[string][]byte
+	stat     map[string]os.FileInfo
+	paths    map[string]string
+	uid      int
+	user     string // 真实账户名（os/user 按 uid 查到的）
+	envUser  string // 环境变量 $USER，可能不可信
+	tools    toolchain.Response
+	cfg      settings.Config
+	readCall int // ReadFile 调用计数（缓存测试用）
+}
+
+func baseFixture() *fixture {
+	cfg := settings.Defaults()
+	cfg.ServicesPath = servicesPath
+	cfg.SelftestBin = selftestBin
+	cfg.Token = ""
+	if err := cfg.Validate(); err != nil {
+		panic(err)
+	}
+	agents := []toolchain.Tool{
+		{ID: "claude", Category: toolchain.CatAgent, Installed: true},
+		{ID: "codex", Category: toolchain.CatAgent, Installed: true},
+		{ID: "gemini", Category: toolchain.CatAgent},
+		{ID: "opencode", Category: toolchain.CatAgent},
+		{ID: "aider", Category: toolchain.CatAgent, Installed: true},
+		{ID: "cursor-agent", Category: toolchain.CatAgent},
+		{ID: "copilot", Category: toolchain.CatAgent},
+		{ID: "qwen", Category: toolchain.CatAgent},
+		{ID: "crush", Category: toolchain.CatAgent},
+		{ID: "node", Category: toolchain.CatRuntime},
+	}
+	return &fixture{
+		goos:   "linux",
+		goarch: "amd64",
+		read: map[string][]byte{
+			"/etc/os-release":            []byte("PRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nID=ubuntu\nID_LIKE=debian\n"),
+			"/proc/sys/kernel/osrelease": []byte("6.8.0-45-generic\n"),
+			"/proc/version":              []byte("Linux version 6.8.0-45-generic (buildd@lcy02) #45-Ubuntu SMP\n"),
+			"/proc/1/cgroup":             []byte("0::/init.scope\n"),
+			servicesPath:                 []byte(`{"services":[{"id":"demo","kind":"system","unit":"demo.service","ports":[7777],"desc":"演示"}]}`),
+		},
+		stat: map[string]os.FileInfo{
+			"/run/systemd/system": fakeInfo{name: "system", mode: os.ModeDir | 0o755},
+			selftestBin:           fakeInfo{name: "selftest", mode: 0o755},
+		},
+		paths: map[string]string{
+			"systemctl": "/usr/bin/systemctl",
+			"curl":      "/usr/bin/curl",
+			"docker":    "/usr/bin/docker",
+			"node":      "/usr/bin/node",
+			"git":       "/usr/bin/git",
+		},
+		uid:     1000,
+		user:    "ubuntu",
+		envUser: "ubuntu",
+		tools:   toolchain.Response{Available: true, Items: agents},
+		cfg:     cfg,
+	}
+}
+
+func (f *fixture) checker() *Checker {
+	return &Checker{Cfg: f.cfg, Probes: Probes{
+		GOOS:   f.goos,
+		GOARCH: f.goarch,
+		ReadFile: func(p string) ([]byte, error) {
+			f.readCall++
+			if b, ok := f.read[p]; ok {
+				return b, nil
+			}
+			return nil, os.ErrNotExist
+		},
+		Stat: func(p string) (os.FileInfo, error) {
+			if fi, ok := f.stat[p]; ok {
+				return fi, nil
+			}
+			return nil, os.ErrNotExist
+		},
+		LookPath: func(name string) (string, error) {
+			if p, ok := f.paths[name]; ok {
+				return p, nil
+			}
+			return "", exec.ErrNotFound
+		},
+		Geteuid:  func() int { return f.uid },
+		Getenv:   func(string) string { return f.envUser },
+		Username: func() (string, error) { return f.user, nil },
+		ScanTools: func(context.Context) toolchain.Response {
+			return f.tools
+		},
+		Now: func() time.Time { return fixedNow },
+	}}
+}
+
+func findCheck(t *testing.T, res Result, id string) Check {
+	t.Helper()
+	for _, c := range res.Checks {
+		if c.ID == id {
+			return c
+		}
+	}
+	t.Fatalf("结果里没有检查项 %q", id)
+	return Check{}
+}
+
+func TestChecksTable(t *testing.T) {
+	cases := []struct {
+		name       string
+		mutate     func(*fixture)
+		id         string
+		want       Status
+		wantDetail string
+		wantFixCmd string
+	}{
+		// platform
+		{name: "linux 达标", id: "os", want: StatusOK, wantDetail: "Ubuntu 24.04.1 LTS"},
+		{name: "非 linux 降级为 warn", mutate: func(f *fixture) { f.goos = "darwin"; f.goarch = "arm64" },
+			id: "os", want: StatusWarn, wantDetail: "本机模式"},
+		{name: "systemd 齐全", id: "systemd", want: StatusOK},
+		{name: "没有 systemd 目录与 systemctl", mutate: func(f *fixture) {
+			delete(f.stat, "/run/systemd/system")
+			delete(f.paths, "systemctl")
+		}, id: "systemd", want: StatusWarn, wantDetail: "不可判定", wantFixCmd: "sudo apt-get install -y systemd"},
+		{name: "有目录没 systemctl 也不崩", mutate: func(f *fixture) { delete(f.paths, "systemctl") },
+			id: "systemd", want: StatusWarn, wantDetail: "PATH 里没有 systemctl"},
+		{name: "不在容器里", id: "container", want: StatusOK},
+		{name: "在容器里 warn", mutate: func(f *fixture) { f.stat["/.dockerenv"] = fakeInfo{name: ".dockerenv"} },
+			id: "container", want: StatusWarn, wantDetail: "docker"},
+		{name: "cgroup 命中 kubepods 也算容器", mutate: func(f *fixture) {
+			f.read["/proc/1/cgroup"] = []byte("12:cpuset:/kubepods/burstable/pod123\n")
+		}, id: "container", want: StatusWarn, wantDetail: "kubepods"},
+		{name: "不是 WSL", id: "wsl", want: StatusOK},
+		{name: "WSL 里 warn", mutate: func(f *fixture) {
+			f.read["/proc/version"] = []byte("Linux version 5.15.153.1-microsoft-standard-WSL2 (root@x)\n")
+		}, id: "wsl", want: StatusWarn, wantDetail: "wsl.conf"},
+		{name: "普通用户运行", id: "runtime-user", want: StatusOK, wantDetail: "ubuntu"},
+		{name: "$USER 撒谎时按 uid 判定", mutate: func(f *fixture) { f.envUser = "root" },
+			id: "runtime-user", want: StatusOK, wantDetail: "以 ubuntu 运行（uid 1000）"},
+		{name: "root 运行 warn", mutate: func(f *fixture) { f.uid = 0; f.user = "root" },
+			id: "runtime-user", want: StatusWarn, wantDetail: "大面积误报", wantFixCmd: "sudo systemctl edit --full ai-stationd"},
+
+		// deps
+		{name: "curl 可用", id: "curl", want: StatusOK},
+		{name: "只有 wget 也算可用", mutate: func(f *fixture) {
+			delete(f.paths, "curl")
+			f.paths["wget"] = "/usr/bin/wget"
+		}, id: "curl", want: StatusOK, wantDetail: "wget"},
+		{name: "curl 与 wget 都没有 fail", mutate: func(f *fixture) { delete(f.paths, "curl") },
+			id: "curl", want: StatusFail, wantFixCmd: "sudo apt-get install -y curl"},
+		{name: "docker 装了", id: "docker", want: StatusOK},
+		{name: "docker 没装 skip", mutate: func(f *fixture) { delete(f.paths, "docker") },
+			id: "docker", want: StatusSkip, wantDetail: "不用容器"},
+		{name: "node 装了", id: "node", want: StatusOK},
+		{name: "node 没装 warn", mutate: func(f *fixture) { delete(f.paths, "node") },
+			id: "node", want: StatusWarn, wantFixCmd: "sudo apt-get install -y nodejs npm"},
+		{name: "git 装了", id: "git", want: StatusOK},
+		{name: "git 没装 warn", mutate: func(f *fixture) { delete(f.paths, "git") },
+			id: "git", want: StatusWarn, wantFixCmd: "sudo apt-get install -y git"},
+		{name: "agent 装了 3 个", id: "agent-cli", want: StatusOK, wantDetail: "已装 3 个 AI agent（claude / codex / aider），6 个常见 agent 没装"},
+		{name: "一个 agent 都没有 warn", mutate: func(f *fixture) {
+			for i := range f.tools.Items {
+				f.tools.Items[i].Installed = false
+			}
+			f.tools.Items[0].Hint = "npm i -g @anthropic-ai/claude-code"
+		}, id: "agent-cli", want: StatusWarn, wantFixCmd: "npm i -g @anthropic-ai/claude-code"},
+		{name: "工具扫描不可用 skip", mutate: func(f *fixture) {
+			f.tools = toolchain.Response{Available: false, Reason: "工具扫描未启用"}
+		}, id: "agent-cli", want: StatusSkip, wantDetail: "工具扫描不可用"},
+
+		// config
+		{name: "回环无 token 也算达标", id: "token", want: StatusOK, wantDetail: "回环"},
+		{name: "0.0.0.0 无 token fail", mutate: func(f *fixture) { f.cfg.Addr = "0.0.0.0:7777" },
+			id: "token", want: StatusFail, wantDetail: "403", wantFixCmd: "head -c16 /dev/urandom | base64"},
+		{name: "0.0.0.0 有 token 达标", mutate: func(f *fixture) {
+			f.cfg.Addr = "0.0.0.0:7777"
+			f.cfg.Token = "s3cret"
+		}, id: "token", want: StatusOK},
+		{name: "默认回环监听", id: "listen-addr", want: StatusOK, wantDetail: "127.0.0.1:7777"},
+		{name: "监听所有网卡 warn", mutate: func(f *fixture) { f.cfg.Addr = "0.0.0.0:7777" },
+			id: "listen-addr", want: StatusWarn, wantDetail: "所有网卡"},
+		{name: "监听 :: warn", mutate: func(f *fixture) { f.cfg.Addr = "[::]:7777" },
+			id: "listen-addr", want: StatusWarn, wantDetail: "[::]:7777"},
+		{name: "清单配好且 1 条", id: "services", want: StatusOK, wantDetail: "1 条服务"},
+		{name: "未配置 servicesPath warn", mutate: func(f *fixture) { f.cfg.ServicesPath = "" },
+			id: "services", want: StatusWarn, wantDetail: "未配置 servicesPath"},
+		{name: "配置文件不存在 warn", mutate: func(f *fixture) { delete(f.read, servicesPath) },
+			id: "services", want: StatusWarn, wantDetail: "文件不存在"},
+		{name: "清单不是合法 JSON fail", mutate: func(f *fixture) { f.read[servicesPath] = []byte("{oops") },
+			id: "services", want: StatusFail, wantDetail: "解析失败"},
+		{name: "清单 0 条 warn", mutate: func(f *fixture) { f.read[servicesPath] = []byte(`{"services":[]}`) },
+			id: "services", want: StatusWarn, wantDetail: "0 条服务"},
+		{name: "自检命令可执行", id: "selftest", want: StatusOK, wantDetail: "参数 --json"},
+		{name: "未配置自检命令 skip", mutate: func(f *fixture) { f.cfg.SelftestBin = "" },
+			id: "selftest", want: StatusSkip, wantDetail: "内置四项"},
+		{name: "自检命令不存在 fail", mutate: func(f *fixture) { delete(f.stat, selftestBin) },
+			id: "selftest", want: StatusFail, wantDetail: "文件不存在"},
+		{name: "自检命令没执行权限 fail", mutate: func(f *fixture) {
+			f.stat[selftestBin] = fakeInfo{name: "selftest", mode: 0o644}
+		}, id: "selftest", want: StatusFail, wantDetail: "可执行权限", wantFixCmd: "chmod +x " + selftestBin},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := baseFixture()
+			if tc.mutate != nil {
+				tc.mutate(f)
+			}
+			res := f.checker().Run(context.Background())
+			got := findCheck(t, res, tc.id)
+			if got.Status != tc.want {
+				t.Fatalf("%s status=%q，期望 %q（detail=%s）", tc.id, got.Status, tc.want, got.Detail)
+			}
+			if tc.wantDetail != "" && !strings.Contains(got.Detail, tc.wantDetail) {
+				t.Fatalf("%s detail=%q，应包含 %q", tc.id, got.Detail, tc.wantDetail)
+			}
+			if got.Detail == "" {
+				t.Fatalf("%s 的 detail 不能为空", tc.id)
+			}
+			if got.Title == "" {
+				t.Fatalf("%s 的 title 不能为空", tc.id)
+			}
+			if tc.wantFixCmd != "" && fixCommand(got.Fix) != tc.wantFixCmd {
+				t.Fatalf("%s fix.command=%q，期望 %q", tc.id, fixCommand(got.Fix), tc.wantFixCmd)
+			}
+			// fail 项必须告诉用户怎么补（至少一句 summary）
+			if got.Status == StatusFail && (got.Fix == nil || got.Fix.Summary == "") {
+				t.Fatalf("%s 是 fail，必须给 fix.summary", tc.id)
+			}
+		})
+	}
+}
+
+func fixCommand(f *Fix) string {
+	if f == nil {
+		return ""
+	}
+	return f.Command
+}
+
+// TestChecksAreComplete 守住契约 §10 的 14 条固定 id 与顺序。
+func TestChecksAreComplete(t *testing.T) {
+	want := []string{
+		"os", "systemd", "container", "wsl", "runtime-user",
+		"curl", "docker", "node", "git", "agent-cli",
+		"token", "listen-addr", "services", "selftest",
+	}
+	res := baseFixture().checker().Run(context.Background())
+	if len(res.Checks) != len(want) {
+		t.Fatalf("检查项数=%d，期望 %d", len(res.Checks), len(want))
+	}
+	for i, id := range want {
+		if res.Checks[i].ID != id {
+			t.Fatalf("第 %d 项 id=%q，期望 %q", i+1, res.Checks[i].ID, id)
+		}
+	}
+	for _, c := range res.Checks {
+		switch c.Group {
+		case GroupPlatform, GroupDeps, GroupConfig:
+		default:
+			t.Fatalf("%s 的 group 非法：%q", c.ID, c.Group)
+		}
+		if c.Status != StatusOK && c.Status != StatusWarn && c.Status != StatusFail && c.Status != StatusSkip {
+			t.Fatalf("%s 的 status 非法：%q", c.ID, c.Status)
+		}
+		if c.Status == StatusSkip && c.Detail == "" {
+			t.Fatalf("%s 是 skip，必须给 detail", c.ID)
+		}
+	}
+}
+
+func TestSummaryAndReady(t *testing.T) {
+	// 全部达标：ready 为 true
+	f := baseFixture()
+	res := f.checker().Run(context.Background())
+	if res.Summary.OK != 14 || res.Summary.Warn != 0 || res.Summary.Fail != 0 || res.Summary.Skip != 0 {
+		t.Fatalf("全达标时 summary=%+v，期望 14 ok", res.Summary)
+	}
+	if !res.Summary.Ready {
+		t.Fatalf("全达标时 ready 应为 true")
+	}
+	if res.GeneratedAt != "2026-12-06T21:04:11+08:00" {
+		t.Fatalf("generatedAt=%q", res.GeneratedAt)
+	}
+
+	// 只有 warn（docker 没装是 skip，node 没装是 warn）：ready 仍为 false
+	f = baseFixture()
+	delete(f.paths, "node")
+	res = f.checker().Run(context.Background())
+	if res.Summary.Warn != 1 || res.Summary.Fail != 0 || res.Summary.Ready {
+		t.Fatalf("只有 warn 时 summary=%+v，期望 ready=false", res.Summary)
+	}
+
+	// 有 fail：ready 为 false，且计数加起来是 14
+	f = baseFixture()
+	f.cfg.Addr = "0.0.0.0:7777"
+	delete(f.paths, "node")
+	res = f.checker().Run(context.Background())
+	if res.Summary.Fail != 1 || res.Summary.Warn != 2 || res.Summary.Ready {
+		t.Fatalf("fail=1 时 summary=%+v", res.Summary)
+	}
+	sum := res.Summary.OK + res.Summary.Warn + res.Summary.Fail + res.Summary.Skip
+	if sum != len(res.Checks) {
+		t.Fatalf("计数和=%d，检查项=%d", sum, len(res.Checks))
+	}
+}
+
+func TestCacheTenSeconds(t *testing.T) {
+	f := baseFixture()
+	c := f.checker()
+	first := c.Get(context.Background())
+	second := c.Get(context.Background())
+	if c.ProbeCount() != 1 {
+		t.Fatalf("缓存期内探测了 %d 次，期望 1 次", c.ProbeCount())
+	}
+	if first.GeneratedAt != second.GeneratedAt {
+		t.Fatalf("缓存命中时应返回同一份结果：%q vs %q", first.GeneratedAt, second.GeneratedAt)
+	}
+	// 把缓存时间推回 11 秒前：应当重新探测
+	c.mu.Lock()
+	c.cacheAt = time.Now().Add(-11 * time.Second)
+	c.mu.Unlock()
+	third := c.Get(context.Background())
+	if c.ProbeCount() != 2 {
+		t.Fatalf("缓存过期后探测次数=%d，期望 2", c.ProbeCount())
+	}
+	if len(third.Checks) != 14 {
+		t.Fatalf("重新探测后检查项=%d", len(third.Checks))
+	}
+}
+
+func TestPlatformFields(t *testing.T) {
+	f := baseFixture()
+	f.stat["/.dockerenv"] = fakeInfo{name: ".dockerenv"}
+	f.read["/proc/version"] = []byte("Linux version 6.6.1-microsoft-standard-WSL2\n")
+	res := f.checker().Run(context.Background())
+	p := res.Platform
+	if p.OS != "linux" || p.Arch != "amd64" || p.Kernel != "6.8.0-45-generic" {
+		t.Fatalf("platform=%+v", p)
+	}
+	if p.Distro != "Ubuntu 24.04.1 LTS" || p.User != "ubuntu" || p.IsRoot {
+		t.Fatalf("platform=%+v", p)
+	}
+	if !p.Systemd || !p.Container || !p.WSL {
+		t.Fatalf("platform 布尔位不对：%+v", p)
+	}
+}
+
+// TestNonLinuxDoesNotCrash：macOS 没有 /proc、没有 systemd，也必须给完整结果。
+func TestNonLinuxDoesNotCrash(t *testing.T) {
+	f := baseFixture()
+	f.goos, f.goarch = "darwin", "arm64"
+	f.read = map[string][]byte{}
+	f.stat = map[string]os.FileInfo{}
+	f.paths = map[string]string{}
+	f.tools = toolchain.Response{Available: true, Items: []toolchain.Tool{{ID: "claude", Category: toolchain.CatAgent}}}
+	res := f.checker().Run(context.Background())
+	if len(res.Checks) != 14 {
+		t.Fatalf("检查项=%d", len(res.Checks))
+	}
+	if got := findCheck(t, res, "os"); got.Status != StatusWarn {
+		t.Fatalf("os=%q", got.Status)
+	}
+	if got := findCheck(t, res, "systemd"); got.Status != StatusWarn {
+		t.Fatalf("systemd=%q", got.Status)
+	}
+	if got := findCheck(t, res, "wsl"); got.Status != StatusOK {
+		t.Fatalf("wsl=%q", got.Status)
+	}
+	if res.Platform.Kernel != "" || res.Platform.Distro != "" {
+		t.Fatalf("探测不到的字段应留空：%+v", res.Platform)
+	}
+}
+
+func TestFixCommandsFollowDistro(t *testing.T) {
+	cases := []struct {
+		name    string
+		osRel   string
+		wantCmd string
+	}{
+		{"debian 系用 apt-get", "PRETTY_NAME=\"Debian 12\"\nID=debian\n", "sudo apt-get install -y curl"},
+		{"ubuntu 走 apt-get", "ID=ubuntu\nID_LIKE=debian\n", "sudo apt-get install -y curl"},
+		{"arch 用 pacman", "PRETTY_NAME=\"Arch Linux\"\nID=arch\n", "sudo pacman -S --needed curl"},
+		{"fedora 用 dnf", "PRETTY_NAME=\"Fedora 41\"\nID=fedora\n", "sudo dnf install -y curl"},
+		{"未知发行版只给说明", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := baseFixture()
+			if tc.osRel == "" {
+				delete(f.read, "/etc/os-release")
+			} else {
+				f.read["/etc/os-release"] = []byte(tc.osRel)
+			}
+			delete(f.paths, "curl")
+			res := f.checker().Run(context.Background())
+			got := findCheck(t, res, "curl")
+			if got.Status != StatusFail {
+				t.Fatalf("status=%q", got.Status)
+			}
+			if got.Fix == nil || got.Fix.Summary == "" {
+				t.Fatalf("fail 项必须给 fix.summary")
+			}
+			if got.Fix.Command != tc.wantCmd {
+				t.Fatalf("command=%q，期望 %q", got.Fix.Command, tc.wantCmd)
+			}
+		})
+	}
+}
+
+func TestClassifyHost(t *testing.T) {
+	cases := []struct {
+		host      string
+		loop, all bool
+	}{
+		{"127.0.0.1", true, false},
+		{"::1", true, false},
+		{"localhost", true, false},
+		{"", false, true},
+		{"0.0.0.0", false, true},
+		{"::", false, true},
+		{"10.0.0.10", false, false},
+		{"workstation.local", false, false},
+	}
+	for _, tc := range cases {
+		loop, all := classifyHost(tc.host)
+		if loop != tc.loop || all != tc.all {
+			t.Fatalf("classifyHost(%q)=%v,%v 期望 %v,%v", tc.host, loop, all, tc.loop, tc.all)
+		}
+	}
+}

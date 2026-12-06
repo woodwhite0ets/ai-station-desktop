@@ -24,6 +24,7 @@ import (
 	"syscall"
 	"time"
 
+	"ai-station-desktop/daemon/internal/doctor"
 	"ai-station-desktop/daemon/internal/links"
 	"ai-station-desktop/daemon/internal/manifest"
 	"ai-station-desktop/daemon/internal/probe"
@@ -174,6 +175,7 @@ type server struct {
 	selfTest *selftest.Runner
 	links    *links.Store
 	man      *manifest.Store
+	doctor   *doctor.Checker
 }
 
 func newServer(cfg settings.Config) *server {
@@ -188,6 +190,7 @@ func newServer(cfg settings.Config) *server {
 		CacheTTL:     3 * time.Second,
 		Discover:     &services.Discoverer{},
 	}
+	tools := &toolchain.Scanner{}
 	return &server{
 		cfg:      cfg,
 		sampler:  sampler,
@@ -197,7 +200,9 @@ func newServer(cfg settings.Config) *server {
 		selfTest: &selftest.Runner{Bin: cfg.SelftestBin, Args: cfg.SelftestArgs, Timeout: cfg.SelftestTimeoutDuration()},
 		links:    &links.Store{Path: cfg.LinksPath},
 		man:      &manifest.Store{Path: manifestPath},
-		tools:    &toolchain.Scanner{},
+		tools:    tools,
+		// 体检复用同一个工具扫描器：它的 60 秒缓存也同时供 /api/tools 使用。
+		doctor: &doctor.Checker{Cfg: cfg, Probes: doctor.Probes{ScanTools: tools.Scan}},
 	}
 }
 
@@ -210,6 +215,7 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("GET /api/overview", s.handleOverview)
 	mux.HandleFunc("GET /api/services", s.handleServices)
 	mux.HandleFunc("GET /api/tools", s.handleTools)
+	mux.HandleFunc("GET /api/doctor", s.handleDoctor)
 	mux.HandleFunc("GET /api/wireguard", s.handleWireguard)
 	mux.HandleFunc("GET /api/selftest", s.handleSelftestGet)
 	mux.HandleFunc("POST /api/selftest/run", s.handleSelftestRun)
@@ -381,6 +387,15 @@ func (s *server) handleTools(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.tools.Scan(r.Context()))
+}
+
+// handleDoctor 返回只读体检结果：只读文件 / /proc / PATH，不执行任何命令（契约 §10）。
+func (s *server) handleDoctor(w http.ResponseWriter, r *http.Request) {
+	if s.doctor == nil { // 装配漏了也不能把进程打挂：仍然给一份真实体检
+		writeJSON(w, http.StatusOK, (&doctor.Checker{Cfg: s.cfg}).Get(r.Context()))
+		return
+	}
+	writeJSON(w, http.StatusOK, s.doctor.Get(r.Context()))
 }
 
 func (s *server) handleWireguard(w http.ResponseWriter, r *http.Request) {
