@@ -81,7 +81,8 @@ git tag v0.4.0 && git push origin v0.4.0    # 触发 .github/workflows/release.y
 + `AI Station_<version>_x64-setup.exe`（Windows 原生编译的 NSIS 安装包）。
 也可以 Actions → release → Run workflow 手动演练流水线。
 
-> 本仓库目前**没有配置 git remote**，所以流水线还不会自己跑；接上远端后即可用。
+> 仓库：`woodwhite0ets/ai-station-desktop`（私有）。最近一次成功发版：`v0.3.5`，
+> 资产含 `ai-stationd-linux-{amd64,arm64}` 与 `AI.Station_0.3.5_x64-setup.exe`。
 > 本地等价命令：`just release-daemon`（双架构二进制）+ `just check`（发版前守门）。
 
 ## 给实现模型（DeepSeek 等）的入口

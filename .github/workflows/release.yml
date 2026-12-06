@@ -28,7 +28,6 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache-dependency-path: daemon/go.sum
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -53,7 +52,6 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache-dependency-path: daemon/go.sum
       - name: 构建 ai-stationd（linux/${{ matrix.arch }}）
         env:
           CGO_ENABLED: '0'

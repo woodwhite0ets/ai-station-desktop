@@ -12,6 +12,13 @@ sudo bash scripts/bootstrap.sh \
   --token "$(head -c16 /dev/urandom | base64)"
 ```
 
+仓库已发布二进制时，可以不拷仓库、直接让它下载（arm64 就换成 `-arm64`）：
+
+```bash
+export AI_STATION_BINARY_URL=https://github.com/<owner>/<repo>/releases/latest/download/ai-stationd-linux-amd64
+sudo -E bash scripts/bootstrap.sh --stack orca --token "$(head -c16 /dev/urandom | base64)"
+```
+
 脚本做的事（幂等，重复执行安全）：
 
 | 步骤 | 内容 | 失败时 |
