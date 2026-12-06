@@ -29,8 +29,7 @@ export type Guidance = {
   command?: string
 }
 
-const BOOTSTRAP_CMD =
-  'sudo bash scripts/bootstrap.sh --stack orca --token "$(head -c16 /dev/urandom | base64)"'
+const BOOTSTRAP_CMD = 'sudo bash scripts/bootstrap.sh --addr 0.0.0.0:7777'
 
 export function classifyFailure(err: unknown): FailureKind {
   // 有状态码就先按状态码判断（daemon 的中文错误文案里不一定带数字）
@@ -119,7 +118,7 @@ export function guidanceFor(kind: FailureKind, ctx: FailureContext): Guidance {
           `目标：${target}`,
           '① 端口对不对（默认 7777，不是 80）② daemon 是否在跑：systemctl status ai-stationd',
           '③ 防火墙是否放行：ufw allow from <你的网段> to any port 7777 proto tcp',
-          '④ 还没装工作站？在 Linux 上跑下面这条命令',
+          '④ 还没装工作站？在 Linux 上跑下面这条命令（令牌自动生成并只打印一次，复制到上面的 Bearer Token 框）',
         ],
         command: BOOTSTRAP_CMD,
       }

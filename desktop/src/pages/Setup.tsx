@@ -380,22 +380,23 @@ export function SetupWizard({ onFinish }: { onFinish: () => void }) {
               {showNewMachine ? (
                 <div className="border-t border-line px-3 py-3">
                   <p className="meta mb-2 leading-relaxed">
-                    需要：一台常开的 Linux（x86_64 / arm64）。脚本会装二进制、生成配置、注册 systemd、探活，重复执行安全。
+                    需要：一台常开的 Linux（x86_64 / arm64）。脚本会装二进制、生成配置、注册 systemd、探活，重复执行安全；令牌不用自己准备，脚本会自动生成。
                   </p>
                   <pre className="mono overflow-x-auto border border-line bg-ground px-2.5 py-2 text-[10.5px] leading-relaxed text-muted">
 {`# 1) 把仓库拷到那台机器（或只拷 scripts/ 与 dist-bin/），然后：
-sudo bash scripts/bootstrap.sh \
-  --addr 0.0.0.0:7777 \
-  --token "$(head -c16 /dev/urandom | base64)"
+sudo bash scripts/bootstrap.sh --addr 0.0.0.0:7777
 
 # 没有现成二进制时，先在本机构建：
 just release-daemon`}
                   </pre>
+                  <p className="mt-2 text-[10.5px] leading-relaxed text-muted">
+                    装完脚本会打印一段「⚠️ 访问令牌（只显示这一次）」，那一行就是令牌——复制到上面的 Bearer Token 框；错过只能清空 config.json 里的 token 后重跑脚本。
+                  </p>
                   <div className="mt-2 flex items-center gap-2">
                     <button
                       className="cut flex items-center gap-1 border border-line-2 px-2 py-1 text-[11.5px] text-muted hover:border-line-3 hover:text-ink"
                       onClick={() => {
-                        const cmd = 'sudo bash scripts/bootstrap.sh --addr 0.0.0.0:7777 --token "$(head -c16 /dev/urandom | base64)"'
+                        const cmd = 'sudo bash scripts/bootstrap.sh --addr 0.0.0.0:7777'
                         void navigator.clipboard?.writeText(cmd)
                         setCopied(true)
                         window.setTimeout(() => setCopied(false), 1500)
