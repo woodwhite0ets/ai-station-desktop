@@ -3,7 +3,10 @@ import { BootScreen } from './boot/BootScreen'
 import { Sidebar, type PageKey } from './components/Sidebar'
 import { useStation } from './lib/useStation'
 import { useLinkHealth } from './lib/useLinkHealth'
+import { loadStations, activeStationId, switchStation } from './lib/stations'
+import { useFleet } from './lib/useFleet'
 import { OverviewPage } from './pages/Overview'
+import { FleetPage } from './pages/Fleet'
 import { NetworkPage } from './pages/Network'
 import { ProjectsPage } from './pages/Projects'
 import { HealthPage } from './pages/Health'
@@ -21,6 +24,10 @@ export default function App() {
   const [runningSelftest, setRunningSelftest] = useState(false)
 
   const station = useStation()
+  // 多站聚合：书签列表变了（新增/删除/切换）就重建
+  const [stationList, setStationList] = useState(() => loadStations())
+  const [activeStation, setActiveStation] = useState<string | null>(() => activeStationId())
+  const fleet = useFleet(stationList)
   const items = useMemo(() => station.links.groups.flatMap((g) => g.items), [station.links])
   const probes = useLinkHealth(items, station.mode === 'live' && booted)
 
@@ -135,6 +142,23 @@ export default function App() {
               onSaveLinks={(next) => void station.saveLinks(next)}
             />
           ) : null}
+          {page === 'fleet' ? (
+            <FleetPage
+              rows={fleet.rows}
+              online={fleet.online}
+              refreshing={fleet.refreshing}
+              activeId={activeStation}
+              onRefresh={() => void fleet.refresh()}
+              onSwitch={(st) => {
+                switchStation(st)
+                setActiveStation(st.id)
+                void station.refresh()
+                setPage('overview')
+              }}
+              onSelftest={(id) => void fleet.runSelftest(id)}
+              onSelftestAll={() => void fleet.runSelftest()}
+            />
+          ) : null}
           {page === 'network' ? <NetworkPage wireguard={station.wireguard} /> : null}
           {page === 'projects' ? <ProjectsPage /> : null}
           {page === 'health' ? (
@@ -142,7 +166,11 @@ export default function App() {
           ) : null}
           {page === 'settings' ? (
             <SettingsPage
-              onSaved={() => void station.refresh()}
+              onSaved={() => {
+                setStationList(loadStations())
+                setActiveStation(activeStationId())
+                void station.refresh()
+              }}
               onRerunSetup={() => {
                 clearSetupDone()
                 setSetupDone(false)
