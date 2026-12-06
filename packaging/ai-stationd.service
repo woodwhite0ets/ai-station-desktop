@@ -6,11 +6,12 @@
 #   sudoedit /etc/systemd/system/ai-stationd.service         # 改下面的 User/Group/Environment
 #   sudo systemctl enable --now ai-stationd
 #
-# 为什么是「用户身份 + 两个环境能力」而不是 root：
-#   1. 自检脚本是用户环境里的工具（依赖 HOME/PATH、`systemctl --user`、XDG 运行时）；
-#      用 root 跑会大面积误报（实测 28 项里 13 项失败，切回用户身份后只剩真实问题）。
-#   2. 只有读 `wg show` 需要额外权限，AmbientCapabilities 会把它一起传给 wg 子进程，
-#      不需要给守护进程完整 root。
+# 为什么用「工作站主人的用户身份」而不是 root：
+#   自检脚本是用户环境里的工具（依赖 HOME/PATH、`systemctl --user`、XDG 运行时），
+#   用 root 跑会大面积误报（实测 28 项里 13 项失败，切回用户身份后只剩真实问题）。
+#
+# 默认不含任何额外能力：客户端已没有 WireGuard 设备列表页（那部分路由器的管理后台更合适），
+# /api/wireguard 只留给脚本/第三方用。真要给它权限，取消下面 AmbientCapabilities 的注释。
 [Unit]
 Description=AI Station daemon (workstation control plane)
 After=network-online.target
@@ -25,9 +26,9 @@ Environment=HOME=/home/REPLACE_WITH_YOUR_USER
 Environment=XDG_RUNTIME_DIR=/run/user/REPLACE_WITH_YOUR_UID
 Environment=PATH=/home/REPLACE_WITH_YOUR_USER/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-# 只给「读 WireGuard 状态」这一点权限
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+# 只为 /api/wireguard 才需要（界面不依赖它，默认关闭）：
+# AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+# CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
 
 ExecStart=/usr/local/bin/ai-stationd
 Restart=on-failure

@@ -113,9 +113,12 @@ ProtectSystem=full
 
 > root 跑也行，但必须自己补 `Environment=HOME=` 和 `PATH=`，并且接受「依赖用户会话的检查会失败」。
 
-## 5.3 WireGuard 状态为什么需要权限
+## 5.3 WireGuard 接口（可选，界面已不用）
 
-`/api/wireguard` 靠 `wg show <if> dump` 读实时握手与流量，这需要 **NET_ADMIN**。三种跑法：
+> 客户端**没有**设备列表页：WireGuard 的在线设备/握手，路由器的管理后台或 `wg show` 本来就能看，
+> 为它单独要一份 NET_ADMIN 不值当。`/api/wireguard` 仍保留在契约里，供脚本或第三方客户端使用。
+
+它靠 `wg show <if> dump` 读实时握手与流量，需要 **NET_ADMIN**。要用的三种跑法：
 
 | 做法 | 命令 | 说明 |
 |---|---|---|
