@@ -19,6 +19,10 @@ bash scripts/bootstrap.sh --from-github <owner>/<repo>
 - **下载不会静默挂住**：打印「正在下载 …（约 6 MB）」，终端是 tty 时带进度条；
   连接超时 10 秒、单次最长 300 秒（wget 读超时 30 秒、不自己重试），失败隔 2 秒**重试一次**，
   两次都失败才报错，并给出可执行的出路（设 `https_proxy`、用 `AI_STATION_BINARY_URL=file://…` 喂本地文件）。
+- **设了代理也能正常重跑**：脚本对**本机回环地址的探测一律绕过代理**（端口预检与第 5 步 `/api/health`
+  探活都用 `--noproxy '*'` / 摘掉代理变量），所以 `export http_proxy=… https_proxy=…` 之后重跑不会被
+  误判成「端口被别的进程占用」。代理只用在**真正出网**的那一步（从 Release 下二进制），
+  你不需要为了跑这个脚本去改或临时清空环境变量。
 
 ### 没有 systemd 的机器（容器、WSL 默认、精简发行版）
 
@@ -95,6 +99,7 @@ sudo bash scripts/bootstrap.sh --stack orca       # 同上，并套用参考清�
 | 8 | 端口被别的服务占了 | 照常打印「完成」+ exit 0，探活失败只给一条跑不了的 `journalctl -u ai-stationd` | 第 1 步端口预检：报出占用者并非零退出；探活必须拿到 `"ok":true`，否则打印 daemon 实际输出并失败 |
 | 9 | 机器没有 systemd | 跳过服务注册后没人启动 daemon，照 README 的 `curl` 直接 connection refused | README / 本文都补了「手动前台启动」分支；脚本收尾改说「装好，但 daemon 还没在跑」而不是「完成」 |
 | 10 | 下载 GitHub 资产卡住 | `curl -fsSL` 没超时，光标停住 27 分钟不报错也不会自己失败，只能手动 `kill` | 连接 10s / 单次 300s 超时（wget `--tries=1`），下载前打印开始行、tty 下带进度条，失败重试一次，两次都失败才报错并给代理 / `file://` 本地文件两条出路 |
+| 11 | 用户 export 了 `http_proxy` 后重跑 | 回环探活被代理接走 → 代理连不到 `127.0.0.1` → 明明有 daemon 在跑，却被判成「端口被别的进程占用」并 exit 1（同一台机器，不带代理时 exit 0） | 探活一律绕过代理（curl `--noproxy '*'`；wget 分支摘掉 `*_proxy` 变量），代理只留给真正出网的下载 |
 
 顺带确认两条「没有也能跑」的路径：**没有 python3** → 按固定 schema 写配置；**没有 systemd** → 跳过服务注册并打印手动启动命令。
 

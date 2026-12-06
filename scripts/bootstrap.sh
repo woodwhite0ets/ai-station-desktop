@@ -102,12 +102,20 @@ need_root() {
   exit 1
 }
 
-# 探活请求：优先 curl，其次 wget（最小发行版常见只有 busybox wget）
+# 探活请求：优先 curl，其次 wget（最小发行版常见只有 busybox wget）。
+# 一律绕过代理：探的目标永远是本机自己的端点（回环，或本机网卡地址），
+# 代理连不到它。用户 export 了 http_proxy 之后，走代理的 curl 会连不上 127.0.0.1，
+# 于是「有 daemon 在应答」被判成「端口被别的进程占用」——这条修复专门堵这个误判。
+# 下载（download_once）不吃这条规则：那才是真需要代理出去的地方。
 probe_health() {
   if command -v curl >/dev/null 2>&1; then
-    curl -fsS --max-time 2 "$1" 2>/dev/null
+    curl -fsS --noproxy '*' --max-time 2 "$1" 2>/dev/null
   elif command -v wget >/dev/null 2>&1; then
-    wget -q -T 2 -O - "$1" 2>/dev/null
+    # wget 的「别用代理」选项各版本不一（GNU 认 --no-proxy，busybox 认 -Y），
+    # 直接把代理变量摘掉：两条分支上都是同一条规则，也不依赖 wget 的版本。
+    env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+        -u all_proxy -u ALL_PROXY -u ftp_proxy -u FTP_PROXY \
+      wget -q -T 2 -O - "$1" 2>/dev/null
   else
     return 127
   fi
