@@ -9,6 +9,7 @@ import {
   type Settings,
 } from "../api/client";
 import { explainFailure, type Guidance } from "../api/failures";
+import { ManifestEditor } from "../components/ManifestEditor";
 import { getAutostart, isTauri, setAutostart } from "../lib/tauri";
 import {
   activeStationId,
@@ -20,11 +21,17 @@ import {
 } from "../lib/stations";
 
 export function SettingsPage({
+  mode,
+  stationError,
   onSaved,
   onRerunSetup,
+  onManifestSaved,
 }: {
+  mode: "live" | "mock" | "local";
+  stationError: string | null;
   onSaved: () => void;
   onRerunSetup: () => void;
+  onManifestSaved: () => void;
 }) {
   const [form, setForm] = useState<Settings>(loadSettings());
   const [test, setTest] = useState<{
@@ -330,6 +337,15 @@ export function SettingsPage({
             </div>
           </div>
         </Panel>
+      </div>
+
+      {/* 服务清单：表单比上面两块宽（每条 6 个字段 + 探针），单独给一栅格 */}
+      <div className="max-w-[1080px]">
+        <ManifestEditor
+          mode={mode}
+          stationError={stationError}
+          onSaved={onManifestSaved}
+        />
       </div>
     </div>
   );

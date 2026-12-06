@@ -21,6 +21,14 @@ export type Overview = {
   }
 }
 
+/** 服务清单里的探针运行结果（`/api/services` 条目上的 `probe`，可缺省） */
+export type ServiceProbe = {
+  type: string
+  ok: boolean
+  ms: number
+  error: string
+}
+
 export type ServiceItem = {
   id: string
   kind: string
@@ -31,6 +39,8 @@ export type ServiceItem = {
   desc: string
   /** inventory = 用户清单；discovered = 本机自动发现（契约 §6.1） */
   source?: 'inventory' | 'discovered'
+  /** 配了探针才有：概览矩阵用它显示绿点与耗时 */
+  probe?: ServiceProbe
 }
 
 /** 契约 §7：可选能力缺失时 200 + available:false + reason，绝不 5xx */
@@ -95,3 +105,61 @@ export type LinkItem = {
 export type LinkGroup = { id: string; title: string; items: LinkItem[] }
 
 export type LinksFile = { groups: LinkGroup[] }
+
+/* ---------- 服务清单（GET/PUT /api/manifest） ----------
+   字段名与 daemon 契约逐字对齐；这里既是最新读到的清单，也是 PUT 的入参形状。 */
+
+/** http/tcp 探针的判定条件 */
+export type ProbeExpect = {
+  /** 期望的 HTTP 状态码（tcp 探针用不到，写 0） */
+  status: number
+  /** 响应体必须包含的片段，空串 = 不检查 */
+  bodyContains: string
+  /** 超过这个耗时算失败，0 = 不限制 */
+  maxMs: number
+}
+
+/** 单条服务的探针参数。`type` 只有 http / tcp（契约明确不接受 cmd）。 */
+export type ProbeSpec = {
+  type: 'http' | 'tcp'
+  /** type=http 时必填 */
+  url: string
+  /** type=tcp 时必填，形如 127.0.0.1:7777 */
+  hostPort: string
+  expect: ProbeExpect
+  timeoutMs: number
+}
+
+export type ManifestService = {
+  id: string
+  /** system / user / docker / cmd（下拉里的四个值，后端校验） */
+  kind: string
+  unit: string
+  /** 一行一个端口：元素可以是 443，也可以是 { port: 443, bind: 'lan' } */
+  ports: ManifestPort[]
+  /** 显示名 / 一句话描述，可为空（空时界面显示 id） */
+  desc: string
+  /** null = 不配探针（契约未定义 type="none"，这里用 null 表示「无」） */
+  probe: ProbeSpec | null
+}
+
+/** 清单里的端口。bind ∈ lan / local / public，可省略；v1 不在界面里编辑，只原样透传。 */
+export type ManifestPort = number | { port: number; bind?: string }
+
+export type ManifestFile = {
+  /** 清单来源，后端给什么就显示什么（如 file） */
+  source: string
+  /** 磁盘上的清单路径，只读展示 */
+  path: string
+  /** true = 当前清单不可写（daemon 侧决定） */
+  readOnly: boolean
+  services: ManifestService[]
+}
+
+/** PUT /api/manifest 成功后的回执 */
+export type ManifestSaveResult = {
+  ok: boolean
+  path: string
+  count: number
+  backup: string
+}

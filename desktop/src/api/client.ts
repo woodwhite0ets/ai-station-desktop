@@ -2,6 +2,9 @@ import { isTauri, nativeFetch } from '../lib/tauri'
 import type {
   Health,
   LinksFile,
+  ManifestFile,
+  ManifestSaveResult,
+  ManifestService,
   Overview,
   SelftestResult,
   ServiceLogs,
@@ -75,6 +78,8 @@ export class ApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    /** 400 时后端会带 field（如 services[1].id），用来高亮具体输入框 */
+    readonly field?: string,
   ) {
     super(message)
     this.name = 'ApiError'
@@ -135,13 +140,15 @@ export class StationClient {
       }
       if (!res.ok) {
         let message = `HTTP ${res.status}`
+        let field: string | undefined
         try {
-          const body = (await res.json()) as { error?: string }
+          const body = (await res.json()) as { error?: string; field?: string }
           if (body?.error) message = body.error
+          if (typeof body?.field === 'string' && body.field) field = body.field
         } catch {
           /* 保留状态码文案 */
         }
-        throw new ApiError(message, res.status)
+        throw new ApiError(message, res.status, field)
       }
       return (await res.json()) as T
     } finally {
@@ -199,6 +206,19 @@ export class StationClient {
       method: 'PUT',
       body: JSON.stringify(file),
     })
+  }
+
+  /** 服务清单：GET 拿磁盘上的清单 + 是否可写，PUT 全量覆盖（后端负责校验与备份）。 */
+  getManifest() {
+    return this.request<ManifestFile>('/api/manifest')
+  }
+
+  putManifest(services: ManifestService[]) {
+    return this.request<ManifestSaveResult>(
+      '/api/manifest',
+      { method: 'PUT', body: JSON.stringify({ services }) },
+      15_000,
+    )
   }
 }
 

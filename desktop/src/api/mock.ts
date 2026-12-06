@@ -1,6 +1,7 @@
 import type {
   Health,
   LinksFile,
+  ManifestFile,
   Overview,
   SelftestResult,
   ServicesResponse,
@@ -45,12 +46,100 @@ export const mockServices: ServicesResponse = {
   items: [
     { id: 'wireguard', kind: 'system', unit: 'wg-quick@wg0', active: true, probeOk: true, ports: [], desc: '私有网络入口（单 UDP 端口）' },
     { id: 'caddy', kind: 'system', unit: 'caddy', active: true, probeOk: true, ports: [443], desc: '泛域名 HTTPS 反代（DNS-01）' },
-    { id: 'model-gateway', kind: 'user', unit: 'model-gateway', active: true, probeOk: true, ports: [3425], desc: '统一模型路由与配额' },
+    {
+      id: 'model-gateway',
+      kind: 'user',
+      unit: 'model-gateway',
+      active: true,
+      probeOk: true,
+      ports: [3425],
+      desc: '统一模型路由与配额',
+      probe: { type: 'http', ok: true, ms: 12, error: '' },
+    },
     { id: 'kb-mcp', kind: 'user', unit: 'kb-mcp-http', active: true, probeOk: true, ports: [19095], desc: '共享上下文 / 知识库 MCP' },
-    { id: 'workbench', kind: 'user', unit: 'workbench', active: true, probeOk: true, ports: [6768], desc: 'Agent 工作台（headless）' },
+    {
+      id: 'workbench',
+      kind: 'user',
+      unit: 'workbench',
+      active: true,
+      probeOk: true,
+      ports: [6768],
+      desc: 'Agent 工作台（headless）',
+      probe: { type: 'tcp', ok: true, ms: 4, error: '' },
+    },
     { id: 'selftest-timer', kind: 'system', unit: 'selftest.timer', active: true, probeOk: true, ports: [], desc: '每日自检定时器' },
     { id: 'restic-timer', kind: 'system', unit: 'restic.timer', active: true, probeOk: true, ports: [], desc: '加密备份定时器' },
-    { id: 'preview-server', kind: 'user', unit: 'preview-server', active: false, probeOk: false, ports: [5173], desc: '按需项目预览（当前未启动）' },
+    {
+      id: 'preview-server',
+      kind: 'user',
+      unit: 'preview-server',
+      active: false,
+      probeOk: false,
+      ports: [5173],
+      desc: '按需项目预览（当前未启动）',
+      probe: { type: 'http', ok: false, ms: 2000, error: 'dial tcp 127.0.0.1:5173: connect: connection refused' },
+    },
+  ],
+}
+
+/* 服务清单样例：离线预览 / 后端还没合并时的界面填充。
+   它只用于「看界面长什么样」：读出来就是只读，保存按钮一律禁用，绝不伪装成保存成功。
+   故意留了两条带 bind 的端口（reverse-proxy / workbench），用来验证保存时 bind 是否原样透传。 */
+export const mockManifest: ManifestFile = {
+  source: 'mock',
+  path: '（离线预览：没有真实清单）',
+  readOnly: true,
+  services: [
+    {
+      id: 'model-gateway',
+      kind: 'user',
+      unit: 'model-gateway',
+      ports: [3425],
+      desc: '统一模型路由与配额',
+      probe: {
+        type: 'http',
+        url: 'http://127.0.0.1:3425/v1/models',
+        hostPort: '',
+        expect: { status: 200, bodyContains: '', maxMs: 1500 },
+        timeoutMs: 2000,
+      },
+    },
+    {
+      id: 'reverse-proxy',
+      kind: 'system',
+      unit: 'caddy',
+      ports: [{ port: 443, bind: 'lan' }],
+      desc: '反向代理 / 泛域名 HTTPS',
+      probe: {
+        type: 'http',
+        url: 'http://127.0.0.1:2019/config/',
+        hostPort: '',
+        expect: { status: 200, bodyContains: '', maxMs: 800 },
+        timeoutMs: 1500,
+      },
+    },
+    {
+      id: 'workbench',
+      kind: 'user',
+      unit: 'workbench',
+      ports: [{ port: 6768, bind: 'local' }],
+      desc: 'Agent 工作台（headless）',
+      probe: {
+        type: 'tcp',
+        url: '',
+        hostPort: '127.0.0.1:6768',
+        expect: { status: 0, bodyContains: '', maxMs: 0 },
+        timeoutMs: 2000,
+      },
+    },
+    {
+      id: 'restic-timer',
+      kind: 'system',
+      unit: 'restic.timer',
+      ports: [],
+      desc: '加密备份定时器（每日 03:20）',
+      probe: null,
+    },
   ],
 }
 

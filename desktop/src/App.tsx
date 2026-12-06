@@ -137,6 +137,7 @@ export default function App() {
               mode={station.mode}
               probes={probes}
               onSaveLinks={(next) => void station.saveLinks(next)}
+              onOpenSettings={() => setPage('settings')}
               fleet={{
                 rows: fleet.rows,
                 online: fleet.online,
@@ -157,11 +158,14 @@ export default function App() {
           ) : null}
           {page === 'settings' ? (
             <SettingsPage
+              mode={station.mode}
+              stationError={station.error}
               onSaved={() => {
                 setStationList(loadStations())
                 setActiveStation(activeStationId())
                 void station.refresh()
               }}
+              onManifestSaved={() => void station.refresh()}
               onRerunSetup={() => {
                 clearSetupDone()
                 setSetupDone(false)

@@ -22,6 +22,7 @@ export function OverviewPage({
   mode,
   probes,
   onSaveLinks,
+  onOpenSettings,
   fleet,
 }: {
   overview: OverviewData
@@ -30,6 +31,8 @@ export function OverviewPage({
   mode: 'live' | 'mock' | 'local'
   probes: Record<string, LinkProbe>
   onSaveLinks: (next: LinksFile) => void
+  /** 空态里「去设置 → 服务清单」的跳转 */
+  onOpenSettings: () => void
   fleet: {
     rows: FleetRow[]
     online: number
@@ -157,12 +160,14 @@ export function OverviewPage({
                   <Th className="w-8" />
                   <Th>服务</Th>
                   <Th className="w-20">端口</Th>
+                  <Th className="w-24">探针</Th>
                   <Th className="w-16 text-right">单元</Th>
                 </tr>
               </thead>
               <tbody>
                 {services.items.map((it) => {
                   const state = it.active && it.probeOk ? 'ok' : it.active ? 'warn' : 'fail'
+                  const probe = it.probe
                   return (
                     <tr
                       key={it.id}
@@ -187,6 +192,27 @@ export function OverviewPage({
                           {it.ports.length ? it.ports.join(' · ') : '—'}
                         </span>
                       </td>
+                      <td className="py-2">
+                        {probe ? (
+                          <span
+                            className="flex items-center gap-1.5"
+                            title={
+                              probe.ok
+                                ? `${probe.type} 探针通过 · ${probe.ms}ms`
+                                : probe.error || `${probe.type} 探针失败`
+                            }
+                          >
+                            <StatusDot state={probe.ok ? 'ok' : 'fail'} />
+                            <span
+                              className={`mono text-[10.5px] ${probe.ok ? 'text-muted' : 'text-err'}`}
+                            >
+                              {probe.ok ? `${probe.ms}ms` : '失败'}
+                            </span>
+                          </span>
+                        ) : (
+                          <span className="mono text-[10px] text-line-3">—</span>
+                        )}
+                      </td>
                       <td className="py-2 pr-4 text-right">
                         <span className="mono text-[10px] uppercase text-line-3">{it.kind}</span>
                       </td>
@@ -195,8 +221,19 @@ export function OverviewPage({
                 })}
                 {services.items.length === 0 ? (
                   <tr>
-                    <td colSpan={4} className="hatch px-4 py-8 text-center text-[12px] text-faint">
-                      服务清单为空：在 daemon 的 config.json 里设置 servicesPath
+                    <td colSpan={5} className="hatch px-4 py-8 text-center">
+                      <p className="text-[12px] text-muted">
+                        服务清单为空：
+                        <button
+                          className="text-accent underline-offset-4 hover:underline"
+                          onClick={onOpenSettings}
+                        >
+                          在设置 → 服务清单里添加
+                        </button>
+                      </p>
+                      <p className="meta mt-1.5">
+                        也可以在 daemon 的 config.json 里设置 servicesPath（指向服务清单 JSON）
+                      </p>
                     </td>
                   </tr>
                 ) : null}
