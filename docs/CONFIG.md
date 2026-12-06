@@ -32,7 +32,7 @@ curl -s 127.0.0.1:7777/api/health
 |---|---|---|
 | `addr` | `127.0.0.1:7777` | 监听地址。对外由本机反向代理暴露时保持回环 |
 | `token` | 空 | 设置后除 `/api/health` 外都要 `Authorization: Bearer <token>`；为空时**只允许回环访问** |
-| `servicesPath` | 空 | 服务清单 JSON（结构见 `docs/API-CONTRACT.md`，模板见 `config/services.example.json`） |
+| `servicesPath` | 空 | 服务清单 JSON（结构见 `docs/API-CONTRACT.md` §9，模板见 `config/services.example.json`）。留空时读默认路径 `~/.config/ai-station/services.json`，界面上的「服务清单」编辑保存也写到这里 |
 | `linksPath` | `~/.config/ai-station/links.json` | 快捷链接用户配置；文件不存在时回落到内置样例 |
 | `wgInterface` | `wg0` | `wg show <if> dump`，需要 root 或 `CAP_NET_ADMIN` |
 | `wgPeerNames` | `{}` | 公钥→设备名映射，如 `{"aB3...=":"ipad"}` |

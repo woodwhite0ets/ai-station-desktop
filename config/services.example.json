@@ -1,5 +1,5 @@
 {
-  "_comment": "服务清单模板：把你自己的服务写进来（systemd 单元名或 docker 容器名），daemon 只做只读探活，不执行任何 shell。ports 用对象数组便于以后加 bind 语义。",
+  "_comment": "服务清单模板：把你自己的服务写进来（systemd 单元名或 docker 容器名），daemon 只做只读探活，不执行任何 shell。ports 用对象数组便于以后加 bind 语义；probe 只允许 http / tcp 两类（见 docs/API-CONTRACT.md §9），可整体省略。",
   "services": [
     {
       "id": "ssh",
@@ -20,7 +20,13 @@
       "kind": "system",
       "unit": "caddy",
       "ports": [{ "port": 443, "bind": "lan" }],
-      "desc": "反向代理 / 泛域名 HTTPS"
+      "desc": "反向代理 / 泛域名 HTTPS",
+      "probe": {
+        "type": "http",
+        "url": "http://127.0.0.1:2019/config/",
+        "expect": { "status": 200, "bodyContains": "", "maxMs": 800 },
+        "timeoutMs": 1500
+      }
     },
     {
       "id": "docker",
@@ -34,7 +40,12 @@
       "kind": "user",
       "unit": "agent-workbench",
       "ports": [{ "port": 6768, "bind": "local" }],
-      "desc": "你自己的 Agent 工作台（替换成本机真实的用户单元）"
+      "desc": "你自己的 Agent 工作台（替换成本机真实的用户单元）",
+      "probe": {
+        "type": "tcp",
+        "hostPort": "127.0.0.1:6768",
+        "timeoutMs": 1000
+      }
     }
   ]
 }

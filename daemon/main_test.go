@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"ai-station-desktop/daemon/internal/links"
+	"ai-station-desktop/daemon/internal/manifest"
 	"ai-station-desktop/daemon/internal/selftest"
 	"ai-station-desktop/daemon/internal/services"
 	"ai-station-desktop/daemon/internal/settings"
@@ -54,7 +56,17 @@ func newTestServer(t *testing.T, cfg settings.Config) *server {
 		return []byte(selftestJSON), nil
 	}}
 	s.links = &links.Store{Path: cfg.LinksPath}
+	s.man = &manifest.Store{Path: cfg.ManifestPath()}
 	return s
+}
+
+// dockerPorts 生成 n 条 docker ps 的端口映射文本（n 个宿主端口）。
+func dockerPorts(n int) string {
+	parts := make([]string, 0, n)
+	for i := 1; i <= n; i++ {
+		parts = append(parts, fmt.Sprintf("0.0.0.0:%d->%d/tcp", 9000+i, i))
+	}
+	return strings.Join(parts, ", ")
 }
 
 type fakeUnitActive struct{}
@@ -436,5 +448,263 @@ func TestIsLoopback(t *testing.T) {
 		if got := isLoopback(in); got != want {
 			t.Fatalf("isLoopback(%q)=%v，期望 %v", in, got, want)
 		}
+	}
+}
+
+func TestManifestHTTPRoundTrip(t *testing.T) {
+	cfg := testConfig(t)
+	// 清单条目：只有 id/kind/unit/ports/desc/probe 六个字段。
+	legacy := `{"services":[
+		{"id":"caddy","kind":"system","unit":"caddy","ports":[{"port":443,"bind":"public"},80],"desc":"反代"},
+		{"id":"kb","kind":"user","unit":"kb","ports":[],"desc":"知识库"}
+	]}`
+	if err := os.WriteFile(cfg.ServicesPath, []byte(legacy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := newTestServer(t, cfg)
+	h := s.routes()
+
+	w := do(t, h, "GET", "/api/manifest", "127.0.0.1:1", nil, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET 失败: %d %s", w.Code, w.Body.String())
+	}
+	var got struct {
+		Source   string           `json:"source"`
+		Path     string           `json:"path"`
+		ReadOnly bool             `json:"readOnly"`
+		Services []map[string]any `json:"services"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("响应不是合法 JSON: %v", err)
+	}
+	if got.Source != "file" || got.Path != cfg.ServicesPath || got.ReadOnly {
+		t.Fatalf("source/path/readOnly 异常: %+v", got)
+	}
+	if len(got.Services) != 2 {
+		t.Fatalf("条目数=%d: %s", len(got.Services), w.Body.String())
+	}
+	// 六个字段，不多不少：不能再有 name / port / group / note。
+	allowed := map[string]bool{"id": true, "kind": true, "unit": true, "ports": true, "desc": true, "probe": true}
+	for _, svc := range got.Services {
+		for k := range svc {
+			if !allowed[k] {
+				t.Fatalf("GET manifest 多出了字段 %q: %s", k, w.Body.String())
+			}
+		}
+		if svc["probe"] != nil {
+			t.Fatalf("没有声明的条目不该出现 probe: %v", svc)
+		}
+		if svc["desc"] != "反代" && svc["id"] == "caddy" {
+			t.Fatalf("desc 未原样返回: %v", svc)
+		}
+	}
+
+	// 前端把 GET 结果原样保存：bind 必须还在，形状不能变。
+	putBody, err := json.Marshal(map[string]any{"services": got.Services})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w = do(t, h, "PUT", "/api/manifest", "127.0.0.1:1", map[string]string{"Content-Type": "application/json"}, string(putBody))
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT 失败: %d %s", w.Code, w.Body.String())
+	}
+	var put struct {
+		OK     bool   `json:"ok"`
+		Path   string `json:"path"`
+		Count  int    `json:"count"`
+		Backup string `json:"backup"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &put); err != nil {
+		t.Fatal(err)
+	}
+	if !put.OK || put.Count != 2 || put.Path != cfg.ServicesPath || put.Backup != cfg.ServicesPath+".bak" {
+		t.Fatalf("PUT 回执异常: %s", w.Body.String())
+	}
+	if _, err := os.Stat(put.Backup); err != nil {
+		t.Fatalf("旧清单未备份: %v", err)
+	}
+	saved, err := os.ReadFile(cfg.ServicesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var savedFile struct {
+		Services []map[string]json.RawMessage `json:"services"`
+	}
+	if err := json.Unmarshal(saved, &savedFile); err != nil {
+		t.Fatalf("写出的清单不是合法 JSON: %v", err)
+	}
+	for _, svc := range savedFile.Services {
+		for k := range svc {
+			if !allowed[k] {
+				t.Fatalf("写出的条目多出了字段 %q（只允许 id/kind/unit/ports/desc/probe）:\n%s", k, saved)
+			}
+		}
+	}
+	if !strings.Contains(string(saved), `"bind": "public"`) {
+		t.Fatalf("保存后 ports[].bind 被抹掉:\n%s", saved)
+	}
+
+	// 再 GET 一次：与保存前语义一致（界面保存一次不丢信息）。
+	w = do(t, h, "GET", "/api/manifest", "127.0.0.1:1", nil, "")
+	var again struct {
+		Services []map[string]any `json:"services"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &again); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := json.Marshal(got.Services)
+	after, _ := json.Marshal(again.Services)
+	if string(before) != string(after) {
+		t.Fatalf("读入→保存→再读，清单变了:\nbefore=%s\nafter=%s", before, after)
+	}
+
+	// 写入后立即生效：不用重启，/api/services 应立刻是新条目。
+	w = do(t, h, "GET", "/api/services", "127.0.0.1:1", nil, "")
+	if !strings.Contains(w.Body.String(), `"id":"kb"`) || strings.Contains(w.Body.String(), `"id":"demo"`) {
+		t.Fatalf("清单写入后没有立即生效: %s", w.Body.String())
+	}
+
+	// 校验失败要带 JSONPath 风格的 field 和一句人话。
+	bad := `{"services":[{"id":"orca","kind":"system","unit":"a"},{"id":"orca","kind":"system","unit":"b"}]}`
+	w = do(t, h, "PUT", "/api/manifest", "127.0.0.1:1", nil, bad)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("重复 id 应 400，实际 %d", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), `"field":"services[1].id"`) || !strings.Contains(w.Body.String(), "重复") {
+		t.Fatalf("400 响应缺 field/人话: %s", w.Body.String())
+	}
+
+	// bind 其它值必须拒绝（前端下拉框之外的输入不许落盘）。
+	badBind := `{"services":[{"id":"x","kind":"system","unit":"x","ports":[{"port":443,"bind":"wan"}]}]}`
+	w = do(t, h, "PUT", "/api/manifest", "127.0.0.1:1", nil, badBind)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"field":"services[0].ports[0].bind"`) {
+		t.Fatalf("非法 bind 应 400: %d %s", w.Code, w.Body.String())
+	}
+
+	// 硬边界：cmd 探针必须被拒，且不能退化成执行。
+	forbidden := `{"services":[{"id":"x","kind":"system","unit":"x","ports":[],"probe":{"type":"cmd"}}]}`
+	w = do(t, h, "PUT", "/api/manifest", "127.0.0.1:1", nil, forbidden)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"field":"services[0].probe.type"`) {
+		t.Fatalf("cmd 探针应 400: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestManifestGETDiscoversWhenNoFile(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.ServicesPath = filepath.Join(t.TempDir(), "missing.json")
+	s := newTestServer(t, cfg)
+	h := s.routes()
+
+	w := do(t, h, "GET", "/api/manifest", "127.0.0.1:1", nil, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET 失败: %d %s", w.Code, w.Body.String())
+	}
+	var got struct {
+		Source   string `json:"source"`
+		Path     string `json:"path"`
+		Services []any  `json:"services"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Source != "discovered" || got.Path != cfg.ServicesPath {
+		t.Fatalf("没有清单文件时应回落自动发现: %s", w.Body.String())
+	}
+	if got.Services == nil {
+		t.Fatalf("services 必须是数组而不是 null: %s", w.Body.String())
+	}
+}
+
+// 自动发现的 id/desc 是脏的（大写、@、超长、重名），但契约承诺 discovered
+// 条目能直接编辑后保存：GET 出来的每一条都必须能过 Validate，原样 PUT 回 200。
+func TestManifestDiscoveredIsEditable(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.ServicesPath = filepath.Join(t.TempDir(), "missing.json") // 没有清单文件 → discovered
+	s := newTestServer(t, cfg)
+	s.svc.Discover = &services.Discoverer{Exec: func(_ context.Context, name string, args ...string) ([]byte, error) {
+		userCall := false
+		for _, a := range args {
+			if a == "--user" {
+				userCall = true
+			}
+		}
+		switch {
+		case name == "systemctl" && userCall:
+			return nil, errors.New("no user bus")
+		case name == "systemctl":
+			return []byte(strings.Join([]string{
+				"NetworkManager.service loaded active running NetworkManager",
+				"Dirmngr@etc-pacman.d-gnupg.service loaded active running dirmngr",
+				"app-dev.lizardbyte.app.Sunshine.service loaded active running Sunshine",
+				"foo@x.service loaded active running " + strings.Repeat("长描述", 60),
+				"foo-x.service loaded active running 同一个 slug",
+			}, "\n")), nil
+		case name == "docker":
+			return []byte("Web.Front\tnginx:latest\t0.0.0.0:8080->80/tcp\n" +
+				"Many.Ports\timg:latest\t" + dockerPorts(10) + "\n"), nil
+		}
+		return nil, errors.New("unexpected command")
+	}}
+	h := s.routes()
+
+	w := do(t, h, "GET", "/api/manifest", "127.0.0.1:1", nil, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET 失败: %d %s", w.Code, w.Body.String())
+	}
+	var got struct {
+		Source   string            `json:"source"`
+		Services []json.RawMessage `json:"services"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Source != "discovered" || len(got.Services) == 0 {
+		t.Fatalf("应回落自动发现: %s", w.Body.String())
+	}
+
+	ids := map[string]bool{}
+	byID := map[string]manifest.Service{}
+	for _, raw := range got.Services {
+		var svc manifest.Service
+		if err := json.Unmarshal(raw, &svc); err != nil {
+			t.Fatalf("条目不是合法 JSON: %v", err)
+		}
+		// 单条校验通过 = 前端只改这一条也能保存。
+		if err := manifest.Validate([]manifest.Service{svc}); err != nil {
+			t.Fatalf("自动发现条目过不了自己的校验: %v（%s）", err, raw)
+		}
+		if len([]rune(svc.Desc)) > manifest.MaxDescLen {
+			t.Fatalf("desc 未按 rune 截断: %d rune", len([]rune(svc.Desc)))
+		}
+		if ids[svc.ID] {
+			t.Fatalf("id 重复: %s", svc.ID)
+		}
+		ids[svc.ID] = true
+		byID[svc.ID] = svc
+	}
+	for _, want := range []string{"networkmanager", "dirmngr-etc-pacman.d-gnupg", "app-dev.lizardbyte.app.sunshine", "foo-x", "foo-x-2", "web.front", "many.ports"} {
+		if !ids[want] {
+			t.Fatalf("缺少归一后的 id %q，实际: %v", want, ids)
+		}
+	}
+	// 10 个端口的容器：清单里只带前 8 个（校验上限），否则原样回灌必 400。
+	if got := len(byID["many.ports"].Ports); got != manifest.MaxPorts {
+		t.Fatalf("10 端口的容器应截到 %d 个，实际 %d", manifest.MaxPorts, got)
+	}
+
+	// 原样回灌：编辑器打开后直接点保存，必须 200。
+	body, err := json.Marshal(map[string]any{"services": got.Services})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w = do(t, h, "PUT", "/api/manifest", "127.0.0.1:1", map[string]string{"Content-Type": "application/json"}, string(body))
+	if w.Code != http.StatusOK {
+		t.Fatalf("discovered 条目回灌应 200，实际 %d %s", w.Code, w.Body.String())
+	}
+
+	// 落盘后就是普通清单了。
+	w = do(t, h, "GET", "/api/manifest", "127.0.0.1:1", nil, "")
+	if !strings.Contains(w.Body.String(), `"source":"file"`) {
+		t.Fatalf("保存后 source 应为 file: %s", w.Body.String())
 	}
 }

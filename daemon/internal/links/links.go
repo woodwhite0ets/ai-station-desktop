@@ -8,8 +8,9 @@ import (
 	"fmt"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
+
+	"ai-station-desktop/daemon/internal/fsutil"
 )
 
 // Item 是单个网页入口。
@@ -98,7 +99,7 @@ func (s *Store) Put(raw []byte) (File, error) {
 		return File{}, err
 	}
 	pretty = append(pretty, '\n')
-	if err := atomicWrite(s.Path, pretty); err != nil {
+	if err := fsutil.WriteAtomically(s.Path, pretty, 0o644); err != nil {
 		return File{}, err
 	}
 	return f, nil
@@ -162,32 +163,4 @@ func validateURL(raw string) error {
 		return errors.New("缺少主机名")
 	}
 	return nil
-}
-
-func atomicWrite(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".links-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmpName, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, path)
 }

@@ -52,9 +52,10 @@ def main() -> int:
             print(f"❌ 内嵌样例与仓库样例不一致：{src} ≠ {dst}\n   跑 `just sync-assets` 后再提交")
             failed = True
 
-    # 参考清单的契约字段自检：id/kind/unit/desc 必须齐，ports 必须是数字或 {port}
+    # 参考清单的契约字段自检：id/kind/unit/desc 必须齐，ports 必须是数字或 {port}，
+    # probe 只能是 http / tcp（cmd 之类的执行型探针在契约层就不存在）
     for rel in JSON_FILES:
-        if "/stacks/" not in rel:
+        if "/stacks/" not in rel and not rel.endswith("services.example.json"):
             continue
         data = json.loads((root / rel).read_text(encoding="utf-8"))
         for item in data.get("services", []):
@@ -68,6 +69,11 @@ def main() -> int:
             for port in item.get("ports", []):
                 if not isinstance(port, (int, dict)):
                     print(f"❌ {rel}: ports 元素非法 {port!r}（{item.get('id')}）")
+                    failed = True
+            probe = item.get("probe")
+            if probe is not None:
+                if probe.get("type") not in ("http", "tcp"):
+                    print(f"❌ {rel}: probe.type 只能是 http / tcp，实际 {probe.get('type')!r}（{item.get('id')}）")
                     failed = True
 
     if failed:

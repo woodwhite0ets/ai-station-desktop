@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"regexp"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -24,6 +25,8 @@ import (
 	"time"
 
 	"ai-station-desktop/daemon/internal/links"
+	"ai-station-desktop/daemon/internal/manifest"
+	"ai-station-desktop/daemon/internal/probe"
 	"ai-station-desktop/daemon/internal/selftest"
 	"ai-station-desktop/daemon/internal/services"
 	"ai-station-desktop/daemon/internal/settings"
@@ -94,7 +97,7 @@ func main() {
 		log.Printf("提示：%s", w)
 	}
 	if cfg.ServicesPath == "" {
-		log.Printf("提示：未配置 servicesPath，/api/services 会返回空列表（模板见 config/services.example.json）")
+		log.Printf("提示：未配置 servicesPath，服务清单用默认路径 %s（界面保存会写到这里；文件不存在时自动发现本机服务）", cfg.ManifestPath())
 	}
 	if !cfg.HasSelftest() {
 		log.Printf("提示：未配置 selftestBin，/api/selftest 会返回「未配置」而不是报错")
@@ -170,14 +173,17 @@ type server struct {
 	wg       *wireguard.Reader
 	selfTest *selftest.Runner
 	links    *links.Store
+	man      *manifest.Store
 }
 
 func newServer(cfg settings.Config) *server {
 	sampler := sysinfo.NewSampler()
 	sampler.Start()
+	manifestPath := cfg.ManifestPath()
 	loader := &services.Loader{
-		Path:         cfg.ServicesPath,
+		Path:         manifestPath,
 		Runner:       services.ExecRunner{},
+		Prober:       probe.Prober{},
 		ProbeTimeout: 700 * time.Millisecond,
 		CacheTTL:     3 * time.Second,
 		Discover:     &services.Discoverer{},
@@ -190,6 +196,7 @@ func newServer(cfg settings.Config) *server {
 		wg:       &wireguard.Reader{Iface: cfg.WGInterface, Dumper: wireguard.ExecDumper{}, Names: cfg.WGPeerNames},
 		selfTest: &selftest.Runner{Bin: cfg.SelftestBin, Args: cfg.SelftestArgs, Timeout: cfg.SelftestTimeoutDuration()},
 		links:    &links.Store{Path: cfg.LinksPath},
+		man:      &manifest.Store{Path: manifestPath},
 		tools:    &toolchain.Scanner{},
 	}
 }
@@ -210,6 +217,8 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("POST /api/services/{id}/restart", s.handleServiceRestart)
 	mux.HandleFunc("GET /api/links", s.handleLinksGet)
 	mux.HandleFunc("PUT /api/links", s.handleLinksPut)
+	mux.HandleFunc("GET /api/manifest", s.handleManifestGet)
+	mux.HandleFunc("PUT /api/manifest", s.handleManifestPut)
 	return s.cors(s.auth(mux))
 }
 
@@ -411,6 +420,114 @@ func (s *server) handleLinksPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, f)
+}
+
+// handleManifestGet 返回当前生效的服务清单；文件不存在时用自动发现兜底（source=discovered）。
+func (s *server) handleManifestGet(w http.ResponseWriter, r *http.Request) {
+	f, err := s.man.Read()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if f.Source == manifest.SourceDiscovered {
+		// 复用 /api/services 的自动发现结果，让编辑器打开时就有东西可编。
+		f.Services = discoveredManifest(s.svc.Get())
+	}
+	writeJSON(w, http.StatusOK, f)
+}
+
+// handleManifestPut 校验后原子写盘，并立刻生效（清缓存重读清单，不重启 daemon）。
+func (s *server) handleManifestPut(w http.ResponseWriter, r *http.Request) {
+	body, err := readLimited(r, 256<<10)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := s.man.Write(body)
+	if err != nil {
+		var ve *manifest.ValidationError
+		if errors.As(err, &ve) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": ve.Message, "field": ve.Field})
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.svc.Invalidate()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "path": res.Path, "count": res.Count, "backup": res.Backup,
+	})
+}
+
+// discoveredManifest 把自动发现结果转成清单条目（只填能从单元信息得出的字段）。
+//
+// 自动发现的 id 来自 systemd 单元名 / docker 容器名（可能大写、含 @、超长），
+// desc 可能是整行英文说明。契约 §9 承诺 discovered 条目能直接编辑后保存，
+// 所以这里先把 id / desc 规整成合法形态：小写、非法字符换 -、去重加后缀、
+// desc 按 rune 截到 80。
+func discoveredManifest(resp services.Response) []manifest.Service {
+	out := []manifest.Service{}
+	used := map[string]bool{}
+	for _, it := range resp.Items {
+		if it.Source != "discovered" {
+			continue
+		}
+		// 端口只取前 MaxPorts 个：校验上限是 8，多出来的带回去必然 400。
+		ports := it.Ports
+		if len(ports) > manifest.MaxPorts {
+			ports = ports[:manifest.MaxPorts]
+		}
+		out = append(out, manifest.Service{
+			ID:    uniqueSlug(it.ID, used),
+			Kind:  it.Kind,
+			Unit:  truncateRunes(it.Unit, manifest.MaxUnitLen),
+			Ports: manifest.PortsFromInts(ports),
+			Desc:  truncateRunes(it.Desc, manifest.MaxDescLen),
+		})
+	}
+	return out
+}
+
+// slugInvalid 是 id 字符集之外的所有字符（含 @ 空格 : / 等），连续一段换成一个 -。
+var slugInvalid = regexp.MustCompile(`[^a-z0-9._-]+`)
+
+// slugify 把单元名 / 容器名变成合法 id：小写 → 非法字符换 - → 去首尾标点 →
+// 截到 64 字符（id 校验上限）。
+func slugify(raw string) string {
+	s := slugInvalid.ReplaceAllString(strings.ToLower(raw), "-")
+	s = strings.Trim(s, "-._")
+	if len(s) > 64 {
+		s = s[:64]
+	}
+	if s == "" {
+		s = "service"
+	}
+	return s
+}
+
+// uniqueSlug 给归一后重名的条目加 -2、-3…（后缀也算在 64 字符内）。
+func uniqueSlug(raw string, used map[string]bool) string {
+	base := slugify(raw)
+	candidate := base
+	for i := 2; used[candidate]; i++ {
+		suffix := "-" + strconv.Itoa(i)
+		trimmed := base
+		if len(trimmed)+len(suffix) > 64 {
+			trimmed = trimmed[:64-len(suffix)]
+		}
+		candidate = trimmed + suffix
+	}
+	used[candidate] = true
+	return candidate
+}
+
+// truncateRunes 按 rune 截断，不切半个字。
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max])
 }
 
 func readLimited(r *http.Request, max int64) ([]byte, error) {

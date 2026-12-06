@@ -174,6 +174,16 @@ func (c Config) SelftestTimeoutDuration() time.Duration {
 // HasSelftest 表示是否配置了自检命令。
 func (c Config) HasSelftest() bool { return strings.TrimSpace(c.SelftestBin) != "" }
 
+// ManifestPath 返回生效的服务清单路径：配置了 servicesPath 就用它，
+// 否则用默认路径 <配置目录>/services.json（PUT /api/manifest 会写到这里，
+// 不需要先手动创建文件）。契约见 docs/API-CONTRACT.md §9。
+func (c Config) ManifestPath() string {
+	if p := strings.TrimSpace(c.ServicesPath); p != "" {
+		return p
+	}
+	return filepath.Join(configHome(), "services.json")
+}
+
 func applyEnv(c *Config) {
 	set := func(dst *string, key string) {
 		if v, ok := os.LookupEnv(key); ok {

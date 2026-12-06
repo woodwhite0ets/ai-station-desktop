@@ -1,16 +1,14 @@
 // Package services 读取服务清单 JSON，并做只读探活。
 //
-// 安全边界：清单里的 `probe` 是 shell 字符串（历史遗留），本包**绝不执行**它；
-// 探活只用两种确定性手段：
+// 安全边界：清单里的探针只允许 http / tcp 两类（见 internal/manifest）；
+// 本包**绝不执行**任何命令。探活手段：
 //  1. systemd 单元状态（systemctl is-active，参数固定、无 shell）
-//  2. 对 ports[].port 做本地 TCP 连接探测（127.0.0.1，短超时）
+//  2. 对声明的 TCP 端口做本地连接探测（127.0.0.1，短超时）
+//  3. 清单里声明的 http / tcp 自定义探针（internal/probe）
 package services
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -18,6 +16,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"ai-station-desktop/daemon/internal/manifest"
+	"ai-station-desktop/daemon/internal/probe"
 )
 
 // Item 对应 /api/services 的 items 元素（字段名与 API 契约一致）。
@@ -29,8 +30,18 @@ type Item struct {
 	ProbeOk bool   `json:"probeOk"`
 	Ports   []int  `json:"ports"`
 	Desc    string `json:"desc"`
+	// Probe 是清单声明的自定义探针结论；没声明探针时不出现（向后兼容）。
+	Probe *ProbeResult `json:"probe,omitempty"`
 	// Source 标记来源：inventory（用户清单）或 discovered（自动发现）。
 	Source string `json:"source,omitempty"`
+}
+
+// ProbeResult 是自定义探针的结论（契约 §3 的 probe 字段）。
+type ProbeResult struct {
+	Type  string `json:"type"`
+	OK    bool   `json:"ok"`
+	Ms    int    `json:"ms"`
+	Error string `json:"error"`
 }
 
 // Response 是 GET /api/services 的响应体。
@@ -41,57 +52,6 @@ type Response struct {
 	Items     []Item `json:"items"`
 	Available bool   `json:"available"`
 	Reason    string `json:"reason,omitempty"`
-}
-
-// rawItem 是清单文件的宽松形态：ports 既可能是数字也可能是 {port,bind}。
-type rawItem struct {
-	ID    string            `json:"id"`
-	Kind  string            `json:"kind"`
-	Unit  string            `json:"unit"`
-	Ports []json.RawMessage `json:"ports"`
-	Desc  string            `json:"desc"`
-}
-
-type rawFile struct {
-	Services []rawItem `json:"services"`
-}
-
-// parsePort 解析 `22` 与 `{"port":22,"bind":"lan"}` 两种写法。
-func parsePort(raw json.RawMessage) (int, bool) {
-	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 {
-		return 0, false
-	}
-	if raw[0] == '{' {
-		var obj struct {
-			Port int `json:"port"`
-		}
-		if err := json.Unmarshal(raw, &obj); err != nil {
-			return 0, false
-		}
-		return obj.Port, obj.Port > 0
-	}
-	var n int
-	if err := json.Unmarshal(raw, &n); err != nil {
-		return 0, false
-	}
-	return n, n > 0
-}
-
-// ParseInventory 解析清单文件内容；同时接受 {"services":[...]} 与裸数组。
-func ParseInventory(b []byte) ([]rawItem, error) {
-	if t := bytes.TrimSpace(b); len(t) > 0 && t[0] == '[' {
-		var arr []rawItem
-		if err := json.Unmarshal(t, &arr); err != nil {
-			return nil, fmt.Errorf("解析服务清单失败: %w", err)
-		}
-		return arr, nil
-	}
-	var f rawFile
-	if err := json.Unmarshal(b, &f); err != nil {
-		return nil, fmt.Errorf("解析服务清单失败: %w", err)
-	}
-	return f.Services, nil
 }
 
 // Runner 抽象外部只读命令，便于单测注入。
@@ -166,6 +126,7 @@ func (r ExecRunner) UnitActive(kind, unit string) bool {
 type Loader struct {
 	Path         string
 	Runner       Runner
+	Prober       probe.Prober
 	ProbeTimeout time.Duration
 	CacheTTL     time.Duration
 	// Discover 用于「没配清单」时自动发现本机服务（ARCHITECTURE §6.1）。
@@ -174,6 +135,13 @@ type Loader struct {
 	mu       sync.Mutex
 	cached   Response
 	cachedAt time.Time
+}
+
+// Invalidate 清空探活缓存：PUT /api/manifest 之后立刻重新读清单，不用重启 daemon。
+func (l *Loader) Invalidate() {
+	l.mu.Lock()
+	l.cached, l.cachedAt = Response{}, time.Time{}
+	l.mu.Unlock()
 }
 
 // Get 返回（可能命中的）探活结果。
@@ -202,11 +170,11 @@ func (l *Loader) probe() Response {
 	if err != nil {
 		return l.discoverFallback(resp, "服务清单读不到："+l.Path+"，以下为本机自动发现")
 	}
-	raws, err := ParseInventory(b)
+	services, err := manifest.Parse(b)
 	if err != nil {
 		return Response{Items: []Item{}, Available: false, Reason: err.Error()}
 	}
-	items := l.probeItems(raws)
+	items := l.probeItems(services)
 	resp.Items = items
 	if av, ok := l.Runner.(interface{ Available() bool }); ok && !av.Available() {
 		hasUnits := false
@@ -238,40 +206,47 @@ func (l *Loader) discoverFallback(resp Response, reason string) Response {
 	return Response{Items: items, Available: true, Reason: reason}
 }
 
-func (l *Loader) probeItems(raws []rawItem) []Item {
-	items := make([]Item, len(raws))
+func (l *Loader) probeItems(services []manifest.Service) []Item {
+	items := make([]Item, len(services))
 	var wg sync.WaitGroup
-	for i, r := range raws {
+	for i, s := range services {
 		wg.Add(1)
-		go func(i int, r rawItem) {
+		go func(i int, s manifest.Service) {
 			defer wg.Done()
-			ports := make([]int, 0, len(r.Ports))
-			for _, p := range r.Ports {
-				if n, ok := parsePort(p); ok {
-					ports = append(ports, n)
-				}
+			ports := s.PortInts()
+			if ports == nil {
+				ports = []int{}
 			}
+			// kind=cmd 没有可查的单元（契约 §3）：不做 systemctl/docker 查询，
+			// 存活信号只由 ports 或自定义探针给出。
 			active := false
-			if l.Runner != nil {
-				active = l.Runner.UnitActive(r.Kind, r.Unit)
+			if l.Runner != nil && s.Kind != "cmd" {
+				active = l.Runner.UnitActive(s.Kind, s.Unit)
 			}
-			probeOK := probePorts(ports, l.probeTimeout())
-			if len(ports) == 0 {
-				// UDP-only 或 oneshot 服务没有可拨的 TCP 端口，
-				// 用单元状态作为代理信号，避免永远显示黄灯。
-				probeOK = active
+			it := Item{
+				ID:     s.ID,
+				Kind:   s.Kind,
+				Unit:   s.Unit,
+				Active: active,
+				Ports:  ports,
+				Desc:   s.Desc,
+				Source: "inventory",
 			}
-			items[i] = Item{
-				ID:      r.ID,
-				Kind:    r.Kind,
-				Unit:    r.Unit,
-				Active:  active,
-				ProbeOk: probeOK,
-				Ports:   ports,
-				Desc:    r.Desc,
-				Source:  "inventory",
+			if s.Probe == nil {
+				it.ProbeOk = probePorts(ports, l.probeTimeout())
+				if len(ports) == 0 {
+					// UDP-only 或 oneshot 服务没有可拨的 TCP 端口，
+					// 用单元状态作为代理信号，避免永远显示黄灯。
+					it.ProbeOk = active
+				}
+			} else {
+				// 声明了探针就以探针结论为准（不执行任何命令，只发 HTTP / TCP 连接）。
+				res := l.Prober.Run(context.Background(), *s.Probe)
+				it.Probe = &ProbeResult{Type: s.Probe.Type, OK: res.OK, Ms: res.Ms, Error: res.Err}
+				it.ProbeOk = res.OK
 			}
-		}(i, r)
+			items[i] = it
+		}(i, s)
 	}
 	wg.Wait()
 	return items
@@ -307,7 +282,9 @@ func probePorts(ports []int, timeout time.Duration) bool {
 	return false
 }
 
-// Healthy 统计总数与健康数（单元 active 且端口探测通过）。
+// Healthy 统计总数与健康数（单元 active 且探活通过）。
+//
+// 条目自带 probe 时 probeOk 已经是探针结论，口径不变。
 func Healthy(resp Response) (total, healthy int) {
 	for _, it := range resp.Items {
 		total++

@@ -1,60 +1,18 @@
 package services
 
 import (
-	"encoding/json"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"ai-station-desktop/daemon/internal/probe"
 )
-
-func TestParseInventoryBothShapes(t *testing.T) {
-	// 契约实际用的形态：ports 是 {port,bind} 对象数组。
-	obj := []byte(`{"services":[
-		{"id":"ssh","kind":"system","unit":"sshd","ports":[{"port":22,"bind":"lan"}],"desc":"SSH"},
-		{"id":"wg","kind":"system","unit":"wg-quick@wg0","ports":[]}
-	]}`)
-	items, err := ParseInventory(obj)
-	if err != nil {
-		t.Fatalf("解析对象形态失败: %v", err)
-	}
-	if len(items) != 2 || items[0].ID != "ssh" || items[0].Kind != "system" {
-		t.Fatalf("解析结果异常: %+v", items)
-	}
-
-	// 裸数组形态也要容忍。
-	arr := []byte(`[{"id":"a","ports":[8080]}]`)
-	items, err = ParseInventory(arr)
-	if err != nil || len(items) != 1 {
-		t.Fatalf("解析数组形态失败: %v %+v", err, items)
-	}
-
-	if _, err := ParseInventory([]byte(`{bad json`)); err == nil {
-		t.Fatal("非法 JSON 应当报错")
-	}
-}
-
-func TestParsePort(t *testing.T) {
-	cases := map[string]struct {
-		want int
-		ok   bool
-	}{
-		`22`:                         {22, true},
-		`{"port":8080,"bind":"lan"}`: {8080, true},
-		`{"port":0}`:                 {0, false},
-		`0`:                          {0, false},
-		`"22"`:                       {0, false},
-	}
-	for raw, want := range cases {
-		got, ok := parsePort(json.RawMessage(raw))
-		if ok != want.ok || got != want.want {
-			t.Fatalf("parsePort(%s)=%d,%v，期望 %d,%v", raw, got, ok, want.want, want.ok)
-		}
-	}
-}
 
 type fakeRunner struct {
 	active map[string]bool
@@ -181,5 +139,143 @@ func TestExecRunnerMissingBinaryIsFalse(t *testing.T) {
 	}
 	if (ExecRunner{}).UnitActive("system", "") {
 		t.Fatal("空 unit 必须返回 false")
+	}
+}
+
+func TestLoaderCustomProbeWins(t *testing.T) {
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true,"marker":"alive"}`))
+	}))
+	defer healthy.Close()
+	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer broken.Close()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "services.json")
+	content := `{"services":[
+		{"id":"api","kind":"user","unit":"api","ports":[{"port":8080,"bind":"local"}],"desc":"接口","probe":{"type":"http","url":"` + healthy.URL + `/health","expect":{"status":200,"bodyContains":"alive"},"timeoutMs":1000}},
+		{"id":"broken","kind":"system","unit":"broken","probe":{"type":"http","url":"` + broken.URL + `","expect":{"status":200},"timeoutMs":1000}},
+		{"id":"closed","kind":"cmd","unit":"closed","probe":{"type":"tcp","hostPort":"127.0.0.1:1","timeoutMs":500}},
+		{"id":"legacy","kind":"system","unit":"legacy","ports":[{"port":1}],"desc":"旧条目无探针"}
+	]}`
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	l := &Loader{
+		Path:         path,
+		Runner:       fakeRunner{active: map[string]bool{"user:api": true, "system:broken": true}},
+		Prober:       probe.Prober{},
+		ProbeTimeout: 200 * time.Millisecond,
+		CacheTTL:     time.Minute,
+	}
+	byID := map[string]Item{}
+	for _, it := range l.Get().Items {
+		byID[it.ID] = it
+	}
+
+	api := byID["api"]
+	if !api.Active || api.Probe == nil || !api.Probe.OK || api.Probe.Type != "http" || api.Probe.Error != "" {
+		t.Fatalf("http 探针应通过并覆盖 probeOk: %+v", api)
+	}
+	if !api.ProbeOk {
+		t.Fatalf("有自定义探针时 probeOk 应取探针结论: %+v", api)
+	}
+	if api.Ports == nil || len(api.Ports) != 1 || api.Ports[0] != 8080 {
+		t.Fatalf("端口应取自 ports: %+v", api.Ports)
+	}
+
+	brokenSvc := byID["broken"]
+	if brokenSvc.Probe == nil || brokenSvc.Probe.OK || !strings.Contains(brokenSvc.Probe.Error, "502") {
+		t.Fatalf("502 应判失败并说明状态码: %+v", brokenSvc.Probe)
+	}
+	if brokenSvc.ProbeOk {
+		t.Fatalf("探针失败时 probeOk 应为 false: %+v", brokenSvc)
+	}
+
+	closed := byID["closed"]
+	if closed.Probe == nil || closed.Probe.OK || closed.Probe.Error == "" {
+		t.Fatalf("连不上的 tcp 探针应给出人话错误: %+v", closed.Probe)
+	}
+
+	legacy := byID["legacy"]
+	if legacy.Probe != nil {
+		t.Fatalf("没有声明的条目不应出现 probe 字段: %+v", legacy.Probe)
+	}
+	if legacy.Desc != "旧条目无探针" || legacy.ProbeOk {
+		t.Fatalf("旧条目应保持 desc 与原端口口径: %+v", legacy)
+	}
+}
+
+func TestLoaderInvalidateReloadsManifest(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "services.json")
+	write := func(body string) {
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(`{"services":[{"id":"a","name":"A","kind":"cmd","unit":"a"}]}`)
+	l := &Loader{Path: path, Runner: fakeRunner{}, CacheTTL: time.Minute}
+	if got := len(l.Get().Items); got != 1 {
+		t.Fatalf("初始条目数=%d，期望 1", got)
+	}
+	write(`{"services":[{"id":"a","name":"A","kind":"cmd","unit":"a"},{"id":"b","name":"B","kind":"cmd","unit":"b"}]}`)
+	if got := len(l.Get().Items); got != 1 {
+		t.Fatalf("缓存期内不应重读，条目数=%d", got)
+	}
+	l.Invalidate()
+	if got := len(l.Get().Items); got != 2 {
+		t.Fatalf("Invalidate 之后应立即重读，条目数=%d", got)
+	}
+}
+
+// kind=cmd 没有可查的单元（契约 §3）：即使 unit 名字撞上真实活动单元，也不许 true。
+func TestCmdKindNeverActive(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "services.json")
+	content := `{"services":[
+		{"id":"cmd-unit","kind":"cmd","unit":"sshd","ports":[]},
+		{"id":"real-unit","kind":"system","unit":"sshd","ports":[]}
+	]}`
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	l := &Loader{
+		Path:         path,
+		Runner:       fakeRunner{active: map[string]bool{"system:sshd": true}},
+		ProbeTimeout: 100 * time.Millisecond,
+		CacheTTL:     time.Minute,
+	}
+	byID := map[string]Item{}
+	for _, it := range l.Get().Items {
+		byID[it.ID] = it
+	}
+	if byID["cmd-unit"].Active || byID["cmd-unit"].ProbeOk {
+		t.Fatalf("kind=cmd 不应查询单元、也不该凭单元状态点亮: %+v", byID["cmd-unit"])
+	}
+	if !byID["real-unit"].Active || !byID["real-unit"].ProbeOk {
+		t.Fatalf("system 条目仍应按单元状态判定: %+v", byID["real-unit"])
+	}
+}
+
+// 历史对象形态的 probe（{"cmd": …}）读作无探针：loader 不跑探针、不执行，
+// probeOk 仍按端口 + 单元状态判定。
+func TestLegacyObjectProbeNeverRuns(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "services.json")
+	content := `{"services":[
+		{"id":"legacy","kind":"cmd","unit":"x","ports":[{"port":1}],"desc":"老","probe":{"cmd":"rm -rf /"}},
+		{"id":"typed","kind":"system","unit":"y","ports":[],"desc":"老2","probe":{"type":"cmd"}}
+	]}`
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	l := &Loader{Path: path, Runner: fakeRunner{}, ProbeTimeout: 100 * time.Millisecond, CacheTTL: time.Minute}
+	for _, it := range l.Get().Items {
+		if it.Probe != nil {
+			t.Fatalf("%s 的历史 probe 不该被执行或返回结论: %+v", it.ID, it.Probe)
+		}
 	}
 }
