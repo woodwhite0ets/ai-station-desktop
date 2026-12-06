@@ -7,6 +7,7 @@ import { loadStations, activeStationId, switchStation } from './lib/stations'
 import { useFleet } from './lib/useFleet'
 import { OverviewPage } from './pages/Overview'
 import { HealthPage } from './pages/Health'
+import { DoctorPage } from './pages/Doctor'
 import { SettingsPage } from './pages/Settings'
 import { SetupWizard, clearSetupDone, isSetupNeeded } from './pages/Setup'
 import { TitleBar } from './components/TitleBar'
@@ -174,8 +175,10 @@ export default function App() {
               links={station.links}
               mode={station.mode}
               probes={probes}
+              doctor={station.doctor.data?.summary ?? null}
               onSaveLinks={(next) => void station.saveLinks(next)}
               onOpenSettings={() => navigate('settings')}
+              onOpenDoctor={() => navigate('doctor')}
               fleet={{
                 rows: fleet.rows,
                 online: fleet.online,
@@ -193,6 +196,14 @@ export default function App() {
           ) : null}
           {page === 'health' ? (
             <HealthPage selftest={station.selftest} onRun={() => void runSelftest()} running={runningSelftest} />
+          ) : null}
+          {page === 'doctor' ? (
+            <DoctorPage
+              mode={station.mode}
+              stationError={station.error}
+              doctor={station.doctor}
+              onRecheck={station.checkDoctor}
+            />
           ) : null}
           {page === 'settings' ? (
             <SettingsPage

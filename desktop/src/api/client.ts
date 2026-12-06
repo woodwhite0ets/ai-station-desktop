@@ -1,5 +1,6 @@
 import { isTauri, nativeFetch } from '../lib/tauri'
 import type {
+  DoctorResponse,
   Health,
   LinksFile,
   ManifestFile,
@@ -158,6 +159,12 @@ export class StationClient {
 
   health() {
     return this.request<Health>('/api/health')
+  }
+
+  /* 体检：daemon 侧 10 秒缓存，探测只读文件与 PATH，不产生子进程；
+     慢机器的 /proc 与 PATH 扫描仍可能拖到几秒，给比默认宽松的上限。 */
+  doctor() {
+    return this.request<DoctorResponse>('/api/doctor', undefined, 20_000)
   }
 
   overview() {
