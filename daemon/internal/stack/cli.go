@@ -15,8 +15,8 @@ import (
 
 // RunCLI 处理 `ai-stationd stack <子命令>`。
 //
-// 这一版只有只读子命令：list / plan / status。执行面（--apply）属于 M6，
-// 现在连入口都不给，免得有人以为已经有了一键装。
+// 这里只有**只读**子命令：list / plan / status / uninstall。执行面是 `stack apply`，
+// 由 main 直接分发到 package apply（apply 依赖本包，本包不能反向 import 它）。
 func RunCLI(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		usage(stderr)
@@ -45,11 +45,14 @@ func usage(w io.Writer) {
 	fmt.Fprint(w, strings.TrimSpace(`
 用法：ai-stationd stack <子命令> [选项]
 
-子命令（都是只读的，不改系统）：
+子命令（本文件里都是只读的，不改系统）：
   list      列出可用档位与组件数
   plan      打印某个档位的装配计划（步骤、体积、端口、权限、运行方式、验收、agent 配置）
   status    探测这个档位里每个组件现在装没装
   uninstall 预览卸载会动什么、会保留什么（本版只预览，不删任何东西）
+
+真装配在另一条命令上（会改动系统，先看 help）：
+  ai-stationd stack apply --help
 
 公共选项：
   --stack <id>       档位 id（默认 orca）

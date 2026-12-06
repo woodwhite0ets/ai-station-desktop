@@ -30,7 +30,9 @@ import (
 	"time"
 
 	"ai-station-desktop/daemon/internal/actions"
+	"ai-station-desktop/daemon/internal/apply"
 	"ai-station-desktop/daemon/internal/doctor"
+	"ai-station-desktop/daemon/internal/execute"
 	"ai-station-desktop/daemon/internal/links"
 	"ai-station-desktop/daemon/internal/manifest"
 	"ai-station-desktop/daemon/internal/probe"
@@ -60,8 +62,15 @@ func buildVersion() string {
 }
 
 func main() {
-	// 子命令：装配计划的只读入口。放在 flag 解析之前，避免和 daemon 的启动参数混在一起。
+	// 子命令：装配（plan / status 只读，apply 真的装）。放在 flag 解析之前，
+	// 避免和 daemon 的启动参数混在一起。
+	//
+	// apply 单独分发是因为它要 import package stack（拿配方与计划），而 package stack
+	// 不能再 import apply（会成环）——所以「谁分发谁」放在这里，两个包都保持单向依赖。
 	if len(os.Args) > 1 && os.Args[1] == "stack" {
+		if len(os.Args) > 2 && os.Args[2] == "apply" {
+			os.Exit(apply.RunCLI(os.Args[3:], os.Stdout, os.Stderr))
+		}
 		os.Exit(stack.RunCLI(os.Args[2:], os.Stdout, os.Stderr))
 	}
 
@@ -653,7 +662,7 @@ func (s *server) handleActionRun(w http.ResponseWriter, r *http.Request) {
 	}
 	// 动作不绑在请求 ctx 上：客户端断开（刷新、关标签）不许中断正在跑的 apt-get，
 	// 装到一半被杀比慢更危险。预算由 actions 自己的总/单步超时负责。
-	res, err := s.acts.Run(context.WithoutCancel(r.Context()), id, sourceOf(r))
+	res, err := s.acts.Run(execute.Detached(r.Context()), id, sourceOf(r))
 	if err != nil {
 		var f *actions.Failure
 		if errors.As(err, &f) {

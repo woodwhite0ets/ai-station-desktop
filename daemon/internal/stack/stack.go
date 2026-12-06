@@ -686,6 +686,9 @@ func (c Check) validate() *ValidationError {
 	return nil
 }
 
+// IsAbsOrHomePath 是「这个路径能直接交给执行器」的唯一判据（导出给装配用同一份规则）。
+func IsAbsOrHomePath(p string) bool { return isAbsOrHomePath(p) }
+
 // isAbsOrHomePath 是「这个路径能直接交给执行器」的唯一判据：绝对路径或 ~ 开头，
 // 且**不许出现 `..` 段**（`~/../../etc/passwd` 这种能绕过「只在自己家目录里写」的假设）。
 // 裸名字一律不算——那会让执行结果取决于谁在什么环境里跑。

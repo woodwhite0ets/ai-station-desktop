@@ -6,7 +6,8 @@
 
 **一个 Windows 11 原生的「工作站控制中心」，加一个约 7 MB 的 Linux 守护进程。** 桌面端是 Tauri 2 + React + Tailwind，守护进程 `ai-stationd` 是单文件静态二进制，零运行时依赖。
 
-**装配这一层（M5 只读版）**：`ai-stationd stack plan` 把「一台干净 Linux 该装哪些组件」摊开成有序计划——
+**装配这一层（M5 只读 + M6 真装）**：`ai-stationd stack plan` 把「一台干净 Linux 该装哪些组件」摊开成有序计划，
+`ai-stationd stack apply` 按同一份计划真装（幂等、失败即停、验收过了才算完、装完自动登记进服务清单并把 agent 接到网关）——
 默认档 `orca` 只有三件：**Orca 工作台 + magpie 模型网关 + 一个 markdown 知识库**，三件全部来自公开渠道；
 装配完还会把本机已装的 agent 接到网关上（M6）。**不装向量库、不装 embedding 模型**——知识库是文件，
 agent 直接读。`ai-stationd stack status` 如实报每个组件现在装没装。配方是数据不是脚本

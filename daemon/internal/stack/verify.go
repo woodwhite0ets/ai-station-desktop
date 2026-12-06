@@ -79,7 +79,7 @@ func (d *Detector) verifyOne(ctx context.Context, c Check, allowCommand bool) Ve
 		if d.ListDir == nil {
 			return VerifyResult{Kind: c.Kind, Detail: "跳过：没有注入目录探针（" + c.Path + " 未检查）"}
 		}
-		names, err := d.ListDir(d.expand(c.Path))
+		names, err := d.ListDir(d.Expand(c.Path))
 		if err != nil {
 			return VerifyResult{Kind: c.Kind, Detail: "目录 " + c.Path + " 不可读：" + err.Error()}
 		}

@@ -599,7 +599,7 @@ daemon **从不自己提权**（不做 `sudo` 提权之外的任何手段、不�
         "envKeys": ["PATH"],
         "enable": true
       },
-      "verify": ["tcp 127.0.0.1:6768 可连", "http GET http://127.0.0.1:6768/ → 200 且含 Orca Web"],
+      "verify": ["tcp 127.0.0.1:6768 可连", "命令 orca-ide --version 退出码 0"],
       "notes": "……"
     },
     {

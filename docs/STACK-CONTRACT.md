@@ -1,8 +1,9 @@
 # 装配契约（STACK-CONTRACT）
 
-> 状态：**M5 已落地（只读）**。`plan` / `status` 已经能跑；`apply`（真的装、生成 unit、写 agent 配置）是 M6，
-> 本文件里凡是标 **M6** 的都还没实现，写在这里是为了先把形状定死。
-> 当前形状覆盖三块：**怎么跑**（§2.1.1 `service`）、**怎么接**（§2.6 `agents/`）、**知识库长什么样**（§2.7）。
+> 状态：**M5 + M6 已落地**。`plan` / `status` 只读；`apply`（真的装、生成 unit、写 agent 配置）已实现，
+> 参数与产物的实际形状记在 §7（M6 提案落地后回填）。
+> 当前形状覆盖四块：**怎么跑**（§2.1.1 `service`）、**怎么接**（§2.6 `agents/`）、
+> **知识库长什么样**（§2.7）、**apply 怎么执行**（§7）。
 
 ## 0. 这个契约解决什么
 
@@ -290,6 +291,7 @@ ai-stationd stack list      [--recipes DIR] [--json]   # 可用档位（字段�
 ai-stationd stack plan      [--stack orca] [--recipes DIR] [--agents DIR] [--json]
 ai-stationd stack status    [--stack orca] [--recipes DIR] [--json]
 ai-stationd stack uninstall [--stack orca] [--recipes DIR] [--json]   # 只读预览，不删任何东西
+ai-stationd stack apply     [--stack orca] [--recipes DIR] [--agents DIR] [--only id,...] [--dry-run] [--yes]  # M6：真装，见 §7
 ```
 
 - `plan`：打印有序步骤、安装方式、端口、体积、依赖、**运行方式（service）**、验收判据、备注；
@@ -299,7 +301,8 @@ ai-stationd stack uninstall [--stack orca] [--recipes DIR] [--json]   # 只读�
   退出码：`0` = 必需组件都在位；`1` = 有必需组件缺失或参数/配方错误；`2` = 用法错误。
 - `uninstall`：**只读预览**——按依赖倒序列出每个组件「会停什么 unit、会删什么、会保留什么」，
   知识库那句「知识库目录保留了你的笔记：<路径>」必定出现。本版不执行删除（真删在 M6）。
-- 本版**没有 `apply`**：`ai-stationd stack apply` 直接返回用法错误（2），免得有人以为已经能一键装。
+- `apply` 是唯一的执行面（M6）：无 `--yes` 且非 tty 时直接退出 2（不猜）；`--dry-run` 只打印不执行；
+  退出码 `0` 全成功 / `1` 有失败或必需缺失 / `2` 用法或配方错误。细节见 §7。
 - 同一份数据的 HTTP 面（桌面端「装配」页用）：`GET /api/stack` 与 `GET /api/stack/status`，
   形状见 `docs/API-CONTRACT.md` §13；`status` 在 HTTP 面有 10 秒缓存，`plan` 不缓存。
   两个端点都只读，与 CLI 共用 `BuildPlan` / `recipeStatus` / `Verify`，不另算一遍。
@@ -344,8 +347,67 @@ ai-stationd stack uninstall [--stack orca] [--recipes DIR] [--json]   # 只读�
 | 阶段 | 内容 | 验收 |
 | --- | --- | --- |
 | **M5（已完成）** | 本文件 + `recipes/` + `stack list/plan/status` | 干净机器上 `plan` 出默认三件、`status` 如实报未安装；`go test ./...` 绿 |
-| **M6** | `apply`：受控执行器逐 step 幂等安装、超时重试、日志落 `~/.local/state/ai-station/`、失败非零；**并完成「串起来」两件事**：按 `service` 块生成 unit（`@LAN_ADDRESS@` 与 `env.PATH` 在装配时替换）并按 `enable` 决定是否 `enable --now`、按 `agents/` 配方把已装 agent 接到网关（key 从 `~/.config/magpie/caller-keys.json` 取，0600 校验）| 干净 `ubuntu:24.04` 容器里从零装到 `status` 全 ✓、`verify` 全过，且 `orca` / `magpie` 都在跑、任一 agent 能请求到模型 |
+| **M6（已完成）** | `apply`：受控执行器逐 step 幂等安装、超时重试、日志落 `~/.local/state/ai-station/`、失败非零；**并完成「串起来」两件事**：按 `service` 块生成 unit（`@LAN_ADDRESS@` 与 `env.PATH` 在装配时替换）并按 `enable` 决定是否 `enable --now`、按 `agents/` 配方把已装 agent 接到网关（key 从 `~/.config/magpie/caller-keys.json` 取，0600 校验）| 干净 `ubuntu:24.04` 容器里从零装到 `status` 全 ✓、`verify` 全过，且 `orca` / `magpie` 都在跑、任一 agent 能请求到模型 |
 | **M7** | 桌面端「装配」页：选档 → plan 预览（含「配置」区块）→ 复制那条 sudo 命令 → 回来刷状态 | 界面能跑完一次真实装配 |
 
-M6 / M7 的具体参数不在本文件里写死：`apply` 的 CLI 形状、日志位置、审计字段、unit 模板的具体写法，
-等 M6 提案时再定。本文件只负责把**形状**（`service` 块、`agents/` 配方、知识库形态）定死。
+M7 的具体参数不在本文件里写死：桌面端「装配」页的交互，等 M7 提案时再定。
+M6 落地后的实际形状（CLI、状态/日志文件、unit 模板、以及契约没写清处的选择）见 §7。
+
+## 7. M6 落地后的实际形状（apply）
+
+契约把「怎么跑 / 怎么接 / 知识库形态」的形状定死了，但把 `apply` 的参数留到这里定。以下是**已经实现**的那一份，
+`ai-stationd stack apply --help` 与代码（`daemon/internal/apply`）都以本节为准。
+
+### 7.1 四段式与失败语义
+
+每个组件固定四段：**detect → install → service → verify**。
+
+- `detect` 在位 → 打印证据并**跳过 install**（不重复下载/解包），随后仍会走 service（补齐 unit）与 verify；
+- `verify` 不全绿 ⇒ 这个组件失败，**本次装配立即停**，依赖它的组件不再继续，退出码 `1`；
+- 全部 `install` 都是 `manual` 的组件：打印「人工」，**不算失败**，结束时单独提醒「人工 N 项」；
+- 失败组件**不会**出现在状态文件里（状态文件 = 已经验收通过的东西）。
+
+### 7.2 状态与日志
+
+| 文件 | 模式 | 内容 |
+| --- | --- | --- |
+| `~/.local/state/ai-station/apply.state.json` | 0600 | 已完成组件 + 已完成 agent + 时间戳（重跑时用来提示「上次跑到哪」；**跳过安装的判据始终是 detect，不是这个文件**） |
+| `~/.local/state/ai-station/apply-<UTC>.log` | 0600 | 每次运行一个文件，一行一条：`时间 ⇥ 步骤 ⇥ argv ⇥ 退出码 ⇥ 耗时`，**不记输出**（输出里可能有 token） |
+
+`$XDG_STATE_HOME` 优先。
+
+### 7.3 unit 模板
+
+`systemd-user` 写到 `~/.config/systemd/user/<unit>.service`（`systemd-system` 写 `/etc/systemd/system/`，要 root）：
+
+```ini
+# 由 ai-stationd stack apply 按配方 recipes/<id>.json 的 service 块生成。
+# 手改这个文件会在下次装配时被判成「与配方不一致」：要改就改配方。
+[Unit]
+Description=<配方 title>
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=<exec> <args…>
+Environment="PATH=<装配时的 PATH>"
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target
+```
+
+`@LAN_ADDRESS@` 取**默认路由那块网卡**的私有 IPv4（不是「排序第一个私有地址」：这台机器上 10.66.66.1 是隧道地址），
+取不到时用 `127.0.0.1` 并在输出里说明「只本机能配对」。
+
+### 7.4 契约没写清、M6 必须自己定的三处（都写进代码注释与本表）
+
+| 情形 | M6 的选择 | 理由 |
+| --- | --- | --- |
+| 本机没有可用的 `systemd --user`（容器） | **明确降级**：不写 unit，直接按 `exec` + `args` 后台拉起（`Setsid` 脱离终端，日志与 pid 落在状态目录），输出里说明「不随开机自启」 | 契约只写了「systemd-user → 生成 unit」，没说本来就没有 systemd 时怎么办；不降级的话干净容器里 `apply` 必失败、也无法验收 |
+| `toml-merge` / `yaml-merge` | **文本级合并**：只改列 0 的顶层标量键（`key = value` / `key: value`），其余行（含注释、缩进、表）原样保留；目标键是多行/集合/下面带嵌套块、或同名键出现两次、或文件看不出是这种格式 → **停手并指出行号**，原文不动 | `go.mod` 零依赖是硬线，标准库没有 TOML/YAML；自己写完整解析器写坏了是用户配置的数据事故。文本级合并能证明「只改点名的键」，比「解析后重写」更保守（注释都不丢） |
+| `release-binary` 的 `tar.zst` / `tar.xz` | **加载能过、执行时明确拒绝**，提示改用 `bin` / `tar.gz` | 标准库没有 zstd/xz，调外部 `tar` 等于把「能不能装」押在目标机器装了什么；宁可说清楚 |
+| `orca` 配方的 `verify` 原来是「`GET /` 200 且响应体含 `Orca Web`」 | M6 实测后改成 **`tcp 6768` + `orca-ide --version`** | server-only tarball 的 `orcad` 只提供 WS 中继（`GET /` 一律 404，`orcad/out` 里只有 `cli` 与 `mobile-web`），旧判据只对桌面版安装成立、对这条配方装出来的东西**永远不成立**——不改就会在干净机器上永远装配失败 |
+

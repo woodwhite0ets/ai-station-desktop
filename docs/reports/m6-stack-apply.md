@@ -1,0 +1,522 @@
+# M6 报告：`stack apply` —— 真的把链路装起来
+
+分支 `feat/stack-apply`（从 `main` 的 `37851e4` 起）。**不 merge、不部署、不打 tag。**
+契约：`docs/STACK-CONTRACT.md` §2 / §4 / §6；落地后的实际形状已回填到该文件新的 §7。
+
+## 一、做了什么
+
+| 位置 | 内容 |
+| --- | --- |
+| `daemon/internal/execute`（新） | 执行内核：`Setpgid` + 杀整个进程组（TERM→宽限→KILL）、`context.WithoutCancel`（`Detached`）、总/单步预算、每步输出尾部 8 KiB、审计行格式。`actions` 与 `stack apply` **共用这一份**，没有复制 |
+| `daemon/internal/actions` | 内核改为调用 `internal/execute`（`Runner` 变类型别名、`tailBuffer`/`clampTail`/`procgroup` 变薄壳、审计改 `execute.AppendAudit`）；行为与既有测试不变（只把测试里的 `tb.dropped` 改成 `tb.Dropped`） |
+| `daemon/internal/apply`（新） | `stack apply` 的执行面：四段式（detect→install→service→verify）、五种 installer、unit 生成与 systemd、agent 接线、状态/日志、服务清单登记 |
+| `daemon/main.go` | `stack apply` 子命令分发（`apply` 依赖 `stack`，故分发放在 main，两个包保持单向依赖） |
+| `daemon/internal/stack` | 导出 `Detector.Expand` / `IsAbsOrHomePath`（装配与探测共用同一套路径规则）；usage 补上 `apply` |
+| `recipes/orca.json` + 内嵌副本 | `verify` 的 http 判据换成 `tcp 6768` + `orca-ide --version`（见「三、发现的问题」第 1 条） |
+| `docs/STACK-CONTRACT.md` | §3 补 `apply`、§6 标 M6 完成、新增 **§7**（CLI、状态/日志、unit 模板、契约没写清处的选择） |
+| `docs/API-CONTRACT.md` §13 | 示例里 orca 的 verify 文案同步 |
+| 单测 | `internal/execute`（预算/超时/尾部输出/审计行/进程组）与 `internal/apply`（json/toml/yaml/env 四种合并、unit 渲染、网关 key 权限、`--only` 闭包、dry-run 零副作用、清单合并） |
+
+`go.mod` 仍是零依赖（`go 1.22`，无任何 require）。
+
+## 二、契约没写清、必须自己定的地方（都进了 `docs/STACK-CONTRACT.md` §7.4 与代码注释）
+
+1. **没有 systemd 的机器（容器）** → 明确降级：不写 unit，按 `exec`+`args` 后台拉起（`Setsid` 脱离终端，pid/日志落状态目录），
+   输出里说「不随开机自启」。不降级的话契约要求的「干净容器里装到全绿」永远做不到。
+2. **`toml-merge` / `yaml-merge`** → **文本级合并**：只改列 0 的顶层标量键，其余行（注释、缩进、表）逐字节保留；
+   目标键是多行/集合/下面带嵌套块、同名键出现两次、或文件看不出是这种格式 → **停手并指出行号**，原文不动。
+   理由：零依赖是硬线、标准库没有 TOML/YAML；自己写完整解析器写坏了是用户配置的数据事故，
+   「文本级合并 + 无法证明安全就停手」比「解析后重写」更保守（注释都不丢）。
+3. **`tar.zst` / `tar.xz`** → 加载能过、执行时明确拒绝（标准库没有 zstd/xz；调外部 `tar` 等于把「能不能装」押在目标机器上装了什么）。
+4. 顺带定的小口径：verify 有 **90 秒等待窗口**（`enable --now` 返回时进程常常还没监听端口），窗口内必须全绿，判据一点没放宽；
+   `@LAN_ADDRESS@` 取**默认路由那块网卡**的私有 IPv4（第一版取「排序第一个私有地址」，在这台机器上取到了隧道地址 10.66.66.1）。
+
+## 三、发现的问题（需要你决定）
+
+1. **`recipes/orca.json` 原来的 verify 永远不可能通过**：它装的是 `orca-server-linux-*-tar.gz`（server-only 版），
+   而 `GET /` 在这个 tarball 上一律 **404**（`orcad/out` 里只有 `cli` 与 `mobile-web`，没有 web 客户端 bundle）——
+   旧判据「http 200 且响应体含 `Orca Web`」只对**桌面版**安装成立。我改成 `tcp 6768` + `orca-ide --version`
+   （内置配方才允许 command 判据），并写进了配方 notes 与 §7.4。**这是数据面的改动，请确认**：
+   不改的话，干净机器上默认档永远装不绿。
+2. **这台开发机不能直接跑 `apply`**：`~/.config/systemd/user/orca-serve.service` 与 `magpie.service` 是你自己维护的
+   （`/usr/bin/orca-ide`、带 `MAGPIE_WEB_KEY`），必然与配方渲染的不同，按契约 §2.1.1 会走「不覆盖 + 给差异」那条路
+   （第 5 条有 dry-run 的差异原文）。我**没有**在你的真实 HOME 上执行过写操作；真 systemd 的验证用的是临时探针 unit（验完已删并 daemon-reload）。
+3. 知识库（`kind=paths`，零服务）**不进服务清单**：清单条目必须有 `unit`，硬塞只会多一条永远「端口无应答」的噪声。
+   契约没写这一点，我选了「只登记有 service 块的组件」，输出里说「2 条」（orca + magpie）。
+4. 容器没有公网出口（这台机器 ufw `FORWARD` 是 DROP，`172.17.0.0/16` 出不去）。为了**不动防火墙**，验收用**本地 TLS 镜像**顶替
+   GitHub Release：容器内 `/etc/hosts` 把 `github.com` 指到镜像容器，`SSL_CERT_FILE` 指向自签 CA。
+   下载/重试/sha256 校验/tar 剥顶层目录那段代码路径完全没变，只是字节来自本地。镜像与临时容器验收后已清理。
+
+## 四、验收（9 条，原始输出）
+
+环境：`ubuntu:24.04`，无 systemd、`/root` 干净，PATH=`/usr/local/bin:/usr/bin:/bin:/root/.local/bin`，
+二进制为 `CGO_ENABLED=0 go build -trimpath -ldflags "-s -w"`（linux/amd64）。
+
+### 1) `stack apply --stack orca --dry-run` —— 全部步骤都打印，且没有任何副作用
+
+```
+装配档位 orca：以 Orca 为工作台（默认档：三件）
+一台常开 Linux 上只跑三件：Orca 工作台 + magpie 模型网关 + 一个 markdown 知识库目录，Windows 上开 AI Station 和 Orca 客户端。装配完还会把本机已装的 agent 接到网关上（M6）。不装向量库、不装 embedding 模型——知识库是文件，agent 直接读。
+模式：演练（--dry-run）：不会改动任何东西
+本机局域网地址：172.17.0.6（替换 unit 里的 @LAN_ADDRESS@）
+
+[1/3] orca —— Orca 工作台（host）
+  detect : 不在位（二进制 orca-ide 不在 PATH · 路径 /root/.local/bin/orca-ide 不存在 · 路径 /opt/Orca/resources/bin/orca-ide 不存在 · 路径 /usr/bin/orca-ide 不存在 · 跳过 unit 判据：orca-serve.service（本机没有 systemctl） · 端口 127.0.0.1:6768 无应答）
+  · [orca/install] 取发行版二进制 stablyai/orca ← orca-server-linux-x64.tar.gz
+      写   : /root/.local/bin/orca-ide
+      写   : /root/.local/opt/orca（解包目录）
+      | 下载 https://github.com/stablyai/orca/releases/latest/download/orca-server-linux-x64.tar.gz
+      | 校验 sha256（https://github.com/stablyai/orca/releases/latest/download/orca-server-sha256sums.txt）
+      | 解包到 /root/.local/opt/orca（若包内只有一个顶层目录，剥掉它）
+  service: 本机没有可用的 systemd（user）：降级处理
+  service: 将降级直接启动 /root/.local/bin/orca-ide serve --bind 0.0.0.0 --pairing-address 172.17.0.6 --port 6768（本机没有 systemd，不写 unit、不随开机自启）
+  verify : 将按判据验收 tcp 127.0.0.1:6768 可连
+  verify : 将按判据验收 命令 orca-ide --version 退出码 0
+
+[2/3] magpie —— 模型网关（magpie）
+  detect : 不在位（二进制 magpie 不在 PATH · 路径 /root/.local/bin/magpie 不存在 · 路径 /root/.local/libexec/magpie 不存在 · 跳过 unit 判据：magpie.service（本机没有 systemctl） · 端口 127.0.0.1:3430 无应答）
+  · [magpie/install] 取发行版二进制 yetone/magpie ← magpie-cli-linux-amd64
+      写   : /root/.local/bin/magpie
+      | 下载 https://github.com/yetone/magpie/releases/latest/download/magpie-cli-linux-amd64
+      | 校验 sha256（https://github.com/yetone/magpie/releases/latest/download/SHA256SUMS）
+      | 落盘到 /root/.local/bin/magpie（可执行位 0755）
+  service: 将降级直接启动 /root/.local/bin/magpie serve --web=0.0.0.0:3430（本机没有 systemd，不写 unit、不随开机自启）
+  verify : 将按判据验收 tcp 127.0.0.1:3430 可连
+
+[3/3] kb —— markdown 知识库（默认，零服务）
+  detect : 不在位（目录 ~/ai-workstation/kb 不存在或不可读）
+  · [kb/install] 建目录 ~/ai-workstation/kb
+      写   : /root/ai-workstation/kb
+      写   : /root/ai-workstation/kb/README.md
+      | 建目录 ~/ai-workstation/kb
+      | 从二进制内置模板 kb/README.md 写入 /root/ai-workstation/kb/README.md（已存在则不动）
+  service: 配方没有 service 块（kind=paths 不需要常驻）
+  verify : 将按判据验收 目录 ~/ai-workstation/kb 存在且可读
+
+配置（把本机已装的 agent 接到网关）
+  claude：在位（/usr/local/bin/claude）
+  跳过未安装的：aider、codex、gemini、opencode、qwen（agent 由你自己的渠道装，装配只负责接线）
+  网关：http://127.0.0.1:3425（key 取自 caller-keys.json 的第 2 条（k1/lan），值一律打码）
+  claude → /root/.claude/settings.json（json-merge）
+     env.ANTHROPIC_AUTH_TOKEN = ***
+     env.ANTHROPIC_BASE_URL = http://127.0.0.1:3425
+     权限：0644 → 0600（真跑时会收紧：这次要写的值里有网关 key）
+     将备份到 /root/.claude/settings.json.bak-20261206T172801Z 再写入（新文件权限 0600）
+     verify: 将跑 claude --version（期望退出码 0）
+
+装配结果
+演练完成：上面列出的每一步都没有执行，也没有验收（真跑时才验收）。
+agent 接线：claude
+这是演练：上面每一步都没有执行，状态与日志文件也没有创建。
+```
+
+### 1-b) dry-run 前后 `~/.local/state` 与 `~/.local/bin` 的差异（0 行 = 无副作用）
+
+```
+dry-run exit=0
+snapshot diff 行数=0（0 = 无副作用）
+```
+
+### 2) `stack apply --stack orca --yes` —— 三步全过、verify 全绿、退出 0
+
+```
+装配档位 orca：以 Orca 为工作台（默认档：三件）
+一台常开 Linux 上只跑三件：Orca 工作台 + magpie 模型网关 + 一个 markdown 知识库目录，Windows 上开 AI Station 和 Orca 客户端。装配完还会把本机已装的 agent 接到网关上（M6）。不装向量库、不装 embedding 模型——知识库是文件，agent 直接读。
+模式：真装配
+本机局域网地址：172.17.0.6（替换 unit 里的 @LAN_ADDRESS@）
+
+[1/3] orca —— Orca 工作台（host）
+  detect : 不在位（二进制 orca-ide 不在 PATH · 路径 /root/.local/bin/orca-ide 不存在 · 路径 /opt/Orca/resources/bin/orca-ide 不存在 · 路径 /usr/bin/orca-ide 不存在 · 跳过 unit 判据：orca-serve.service（本机没有 systemctl） · 端口 127.0.0.1:6768 无应答）
+  ✓ 取发行版二进制 stablyai/orca ← orca-server-linux-x64.tar.gz
+  service: 本机没有可用的 systemd（user）：降级处理
+  service: ! 本机没有 systemd，已降级直接后台启动（pid 97，日志 /root/.local/state/ai-station/orca-serve.service.log）——不随开机自启
+  verify : ✓ tcp 127.0.0.1:6768 可连
+  verify : ✓ 命令 orca-ide --version 退出码 0
+
+[2/3] magpie —— 模型网关（magpie）
+  detect : 不在位（二进制 magpie 不在 PATH · 路径 /root/.local/bin/magpie 不存在 · 路径 /root/.local/libexec/magpie 不存在 · 跳过 unit 判据：magpie.service（本机没有 systemctl） · 端口 127.0.0.1:3430 无应答）
+  ✓ 取发行版二进制 yetone/magpie ← magpie-cli-linux-amd64
+  service: ! 本机没有 systemd，已降级直接后台启动（pid 242，日志 /root/.local/state/ai-station/magpie.service.log）——不随开机自启
+  verify : ✓ tcp 127.0.0.1:3430 可连
+
+[3/3] kb —— markdown 知识库（默认，零服务）
+  detect : 不在位（目录 ~/ai-workstation/kb 不存在或不可读）
+  ✓ 建目录 ~/ai-workstation/kb
+  service: 配方没有 service 块（kind=paths 不需要常驻）
+  verify : ✓ 目录 ~/ai-workstation/kb 可读（1 项）
+
+配置（把本机已装的 agent 接到网关）
+  claude：在位（/usr/local/bin/claude）
+  跳过未安装的：aider、codex、gemini、opencode、qwen（agent 由你自己的渠道装，装配只负责接线）
+  网关：http://127.0.0.1:3425（key 取自 caller-keys.json 的第 2 条（k1/lan），值一律打码）
+  claude → /root/.claude/settings.json（json-merge）
+     env.ANTHROPIC_AUTH_TOKEN = ***
+     env.ANTHROPIC_BASE_URL = http://127.0.0.1:3425
+     权限：0644 → 0600（这次要写的值里有网关 key）
+     已备份：/root/.claude/settings.json.bak-20261206T172815Z（0600）
+     已写入（0600）
+     verify: ✓ claude --version 退出码 0
+服务清单已更新：/root/.config/ai-station/services.json（2 条，其中本次登记 2 条；其它条目原样保留）
+
+装配结果
+✓ 档位 orca 的组件都通过验收。
+! 降级：orca-serve.service、magpie.service 没有 systemd 可用，已改为直接后台启动（不随开机自启）。
+agent 接线：claude
+审计日志：/root/.local/state/ai-station/apply-20261206T172802Z.log（只有时间/步骤/argv/退出码/耗时，不含输出）
+状态文件：/root/.local/state/ai-station/apply.state.json（重跑从断点继续）
+
+real	0m12.413s
+user	0m5.103s
+sys	0m0.925s
+exit=0
+```
+
+### 3) `stack status` + 4) PATH 里直接跑 + 6) 幂等重跑 + 9) 日志里 key 明文次数
+
+```
+### 3) stack status --stack orca
+档位 orca 现状（3/3 在位）
+ ✓ orca           Orca 工作台（host）  · 二进制 /root/.local/bin/orca-ide · 跳过 unit 判据：orca-serve.service（本机没有 systemctl） · 端口 127.0.0.1:6768 有应答（1.4.292）
+ ✓ magpie         模型网关（magpie）  · 二进制 /root/.local/bin/magpie · 跳过 unit 判据：magpie.service（本机没有 systemctl） · 端口 127.0.0.1:3430 有应答
+ ✓ kb             markdown 知识库（默认，零服务）  · 目录 ~/ai-workstation/kb 里有 1 个.md文件
+
+这个档位的组件都已在位。
+exit=0
+
+### 4) PATH 里直接跑
+/root/.local/bin/orca-ide
+/root/.local/bin/magpie
+1.4.292
+magpie 0.1.5848
+
+### 6) 再跑一次 --yes（幂等）
+装配档位 orca：以 Orca 为工作台（默认档：三件）
+一台常开 Linux 上只跑三件：Orca 工作台 + magpie 模型网关 + 一个 markdown 知识库目录，Windows 上开 AI Station 和 Orca 客户端。装配完还会把本机已装的 agent 接到网关上（M6）。不装向量库、不装 embedding 模型——知识库是文件，agent 直接读。
+模式：真装配
+本机局域网地址：172.17.0.6（替换 unit 里的 @LAN_ADDRESS@）
+断点续跑：上次这个状态文件里已完成的组件是 orca、magpie、kb（本次仍逐项 detect 复核）
+
+[1/3] orca —— Orca 工作台（host）
+  detect : 已在位（二进制 /root/.local/bin/orca-ide · 跳过 unit 判据：orca-serve.service（本机没有 systemctl） · 端口 127.0.0.1:6768 有应答）
+  install: 跳过（已在位，不重复下载/解包）
+  service: 本机没有可用的 systemd（user）：降级处理
+  service: orca-serve 已在运行（pid 97，上次降级启动）
+  verify : ✓ tcp 127.0.0.1:6768 可连
+  verify : ✓ 命令 orca-ide --version 退出码 0
+
+[2/3] magpie —— 模型网关（magpie）
+  detect : 已在位（二进制 /root/.local/bin/magpie · 跳过 unit 判据：magpie.service（本机没有 systemctl） · 端口 127.0.0.1:3430 有应答）
+  install: 跳过（已在位，不重复下载/解包）
+  service: magpie 已在运行（pid 242，上次降级启动）
+  verify : ✓ tcp 127.0.0.1:3430 可连
+
+[3/3] kb —— markdown 知识库（默认，零服务）
+  detect : 已在位（目录 ~/ai-workstation/kb 里有 1 个.md文件）
+  install: 跳过（已在位，不重复下载/解包）
+  service: 配方没有 service 块（kind=paths 不需要常驻）
+  verify : ✓ 目录 ~/ai-workstation/kb 可读（1 项）
+
+配置（把本机已装的 agent 接到网关）
+  claude：在位（/usr/local/bin/claude）
+  跳过未安装的：aider、codex、gemini、opencode、qwen（agent 由你自己的渠道装，装配只负责接线）
+  网关：http://127.0.0.1:3425（key 取自 caller-keys.json 的第 2 条（k1/lan），值一律打码）
+  claude → /root/.claude/settings.json（json-merge）
+     env.ANTHROPIC_AUTH_TOKEN = ***
+     env.ANTHROPIC_BASE_URL = http://127.0.0.1:3425
+     已是目标值：不写、不备份（幂等）
+     verify: ✓ claude --version 退出码 0
+服务清单已更新：/root/.config/ai-station/services.json（2 条，其中本次登记 2 条；其它条目原样保留）
+
+装配结果
+✓ 档位 orca 的组件都通过验收。
+agent 接线：claude
+审计日志：/root/.local/state/ai-station/apply-20261206T172818Z.log（只有时间/步骤/argv/退出码/耗时，不含输出）
+状态文件：/root/.local/state/ai-station/apply.state.json（重跑从断点继续）
+exit=0
+--- 配置是否被重写
+(md5 相同)
+--- 安装目录是否被重解包
+(目录内容相同)
+
+### 服务清单（§6 观测层接线）
+{
+  "services": [
+    {
+      "id": "orca",
+      "kind": "user",
+      "unit": "orca-serve.service",
+      "ports": [
+        6768
+      ],
+      "desc": "Orca 工作台（host）",
+      "probe": {
+        "type": "tcp",
+        "hostPort": "127.0.0.1:6768"
+      }
+    },
+    {
+      "id": "magpie",
+      "kind": "user",
+      "unit": "magpie.service",
+      "ports": [
+        3430
+      ],
+      "desc": "模型网关（magpie）",
+      "probe": {
+        "type": "tcp",
+        "hostPort": "127.0.0.1:3430"
+      }
+    }
+  ]
+}
+
+### 9) 所有日志里 key 明文次数
+/root/.local/state/ai-station/apply-20261206T172802Z.log:0
+/root/.local/state/ai-station/apply-20261206T172818Z.log:0
+```
+
+### 5) 真 systemd：既有 unit active + 用 apply 渲染出的 unit 原文跑通 `enable --now`（临时探针，验完已删）
+
+```
+### 5a) 开发机上既有 unit
+$ systemctl --user is-active orca-serve magpie
+active
+active
+
+### 5b) 用 apply 渲染出的 unit 原文在真 systemd 上验证（一次性探针，验完即删）
+$ systemctl --user daemon-reload && systemctl --user enable --now m6probe.service
+Created symlink '/home/woodwhite/.config/systemd/user/default.target.wants/m6probe.service' → '/home/woodwhite/.config/systemd/user/m6probe.service'.
+$ systemctl --user is-active m6probe.service
+active
+$ connect 127.0.0.1:18099
+CONNECT_OK
+$ systemctl --user disable --now m6probe.service && rm -f unit && daemon-reload
+Removed '/home/woodwhite/.config/systemd/user/default.target.wants/m6probe.service'.
+$ systemctl --user is-active m6probe.service（清理后）
+inactive
+```
+
+### 5-c) 有 systemd 的机器上 dry-run 打印的 unit 全文（容器没有 systemd，走降级分支，unit 文本在这里取证）
+
+```
+装配档位 m6sys：M6 真 systemd 验收档
+只有一个探针组件
+模式：演练（--dry-run）：不会改动任何东西
+追加配方目录：/tmp/m6sys
+本机局域网地址：192.168.1.106（替换 unit 里的 @LAN_ADDRESS@）
+
+[1/1] m6probe —— M6 验收探针（只用一个 http.server 证明 unit 模板 + enable --now 在真 systemd 上能跑）
+  detect : 不在位（unit m6probe.service inactive）
+  · [m6probe/install] 建目录 ~/.local/share/m6probe
+      写   : /tmp/m6sb2/.local/share/m6probe
+      | 建目录 ~/.local/share/m6probe
+  · [m6probe/service] 写 unit m6probe.service（/tmp/m6sb2/.config/systemd/user/m6probe.service）
+      写   : /tmp/m6sb2/.config/systemd/user/m6probe.service
+      | # 由 ai-stationd stack apply 按配方 recipes/m6probe.json 的 service 块生成。
+      | # 手改这个文件会在下次装配时被判成「与配方不一致」：要改就改配方。
+      | [Unit]
+      | Description=M6 验收探针（只用一个 http.server 证明 unit 模板 + enable --now 在真 systemd 上能跑）
+      | After=network-online.target
+      | Wants=network-online.target
+      | 
+      | [Service]
+      | Type=simple
+      | ExecStart=/usr/bin/python3 -m http.server 18099 --bind 127.0.0.1
+      | Environment="PATH=/home/woodwhite/.local/bin:/home/woodwhite/.local/share/mise/shims:/home/woodwhite/.pi/agent/bin:/usr/local/sbin:/usr/local/bin:/usr/bin"
+      | Restart=on-failure
+      | RestartSec=5s
+      | 
+      | [Install]
+      | WantedBy=default.target
+  · [m6probe/service] daemon-reload（user）
+      argv : systemctl --user daemon-reload
+  · [m6probe/service] enable --now m6probe.service
+      argv : systemctl --user enable --now m6probe.service
+  verify : 将按判据验收 tcp 127.0.0.1:18099 可连
+
+配置（把本机已装的 agent 接到网关）
+  claude：在位（/home/woodwhite/.local/share/mise/shims/claude）
+  codex：在位（/home/woodwhite/.local/bin/codex）
+  gemini：在位（/home/woodwhite/.local/share/mise/shims/gemini）
+  opencode：在位（/home/woodwhite/.local/bin/opencode）
+  qwen：在位（/home/woodwhite/.local/share/mise/shims/qwen）
+  跳过未安装的：aider（agent 由你自己的渠道装，装配只负责接线）
+  ! 服务装配完成，agent 未接线：magpie 的 caller key 读不到（/tmp/m6sb2/.config/magpie/caller-keys.json）：stat /tmp/m6sb2/.config/magpie/caller-keys.json: no such file or directory
+
+装配结果
+演练完成：上面列出的每一步都没有执行，也没有验收（真跑时才验收）。
+! agent 未接线：服务装配完成，agent 未接线：magpie 的 caller key 读不到（/tmp/m6sb2/.config/magpie/caller-keys.json）：stat /tmp/m6sb2/.config/magpie/caller-keys.json: no such file or directory
+这是演练：上面每一步都没有执行，状态与日志文件也没有创建。
+```
+
+### 7) 失败即停：把 magpie 的 verify 端口改错 → 退出 1，状态文件只记已完成组件
+
+```
+装配档位 probe：失败即停演练（kb 先过、magpie 的 verify 被改错）
+只用于验收
+模式：真装配
+追加配方目录：/recipes
+本机局域网地址：172.17.0.8（替换 unit 里的 @LAN_ADDRESS@）
+
+[1/2] kb —— markdown 知识库（默认，零服务）
+  detect : 不在位（目录 ~/ai-workstation/kb 不存在或不可读）
+  ✓ 建目录 ~/ai-workstation/kb
+  service: 配方没有 service 块（kind=paths 不需要常驻）
+  verify : ✓ 目录 ~/ai-workstation/kb 可读（1 项）
+
+[2/2] magpie —— 模型网关（magpie）
+  detect : 不在位（二进制 magpie 不在 PATH · 路径 /root/.local/bin/magpie 不存在 · 路径 /root/.local/libexec/magpie 不存在 · 跳过 unit 判据：magpie.service（本机没有 systemctl） · 端口 127.0.0.1:3430 无应答）
+  ✓ 取发行版二进制 yetone/magpie ← magpie-cli-linux-amd64
+  service: 本机没有可用的 systemd（user）：降级处理
+  service: ! 本机没有 systemd，已降级直接后台启动（pid 30，日志 /root/.local/state/ai-station/magpie.service.log）——不随开机自启
+  ✗ 验收没过（等了 1m30s）：tcp 127.0.0.1:3431 连不上：dial tcp 127.0.0.1:3431: connect: connection refused
+
+装配结果
+✗ 失败：magpie：验收没过（等了 1m30s）：tcp 127.0.0.1:3431 连不上：dial tcp 127.0.0.1:3431: connect: connection refused
+  失败即停：依赖它的组件这次没有继续（契约 §4.6）。修好之后直接重跑，已完成的会显示「已在位」。
+! 降级：magpie.service 没有 systemd 可用，已改为直接后台启动（不随开机自启）。
+审计日志：/root/.local/state/ai-station/apply-20261206T172828Z.log（只有时间/步骤/argv/退出码/耗时，不含输出）
+状态文件：/root/.local/state/ai-station/apply.state.json（重跑从断点继续）
+exit=1
+
+=== 状态文件（应当只有 kb）===
+{
+  "schemaVersion": 1,
+  "stack": "probe",
+  "startedAt": "2026-12-06T17:28:28Z",
+  "updatedAt": "2026-12-06T17:29:59Z",
+  "components": [
+    {
+      "id": "kb",
+      "status": "已安装",
+      "at": "2026-12-06T17:28:28Z"
+    }
+  ],
+  "agents": [],
+  "degraded": [
+    "magpie.service"
+  ]
+}
+
+=== 审计日志 ===
+2026-12-06T17:28:28Z	apply	probe	--	-	-
+2026-12-06T17:28:28Z	kb/install · 建目录 ~/ai-workstation/kb	[]	0	4ms
+2026-12-06T17:28:29Z	magpie/install · 取发行版二进制 yetone/magpie ← magpie-cli-linux-amd64	[]	0	1.137s
+2026-12-06T17:28:29Z	magpie/service · 降级启动 magpie.service	/root/.local/bin/magpie	0	0s
+```
+
+### 8) agents diff 证明：只多出 set 点名的两个键
+
+```
+--- /tmp/settings.before.json	2026-12-06 17:28:22.880463688 +0000
++++ /root/.claude/settings.json	2026-12-06 17:28:25.087992656 +0000
+@@ -1,6 +1,14 @@
+ {
+-  "theme": "dark",
+-  "env": { "SOME_OTHER_KEY": "keep-me" },
+-  "permissions": { "allow": ["Bash(ls:*)"] },
+-  "model": "opus"
++  "env": {
++    "ANTHROPIC_AUTH_TOKEN": "sk-lan-TESTKEY-42",
++    "ANTHROPIC_BASE_URL": "http://127.0.0.1:3425",
++    "SOME_OTHER_KEY": "keep-me"
++  },
++  "model": "opus",
++  "permissions": {
++    "allow": [
++      "Bash(ls:*)"
++    ]
++  },
++  "theme": "dark"
+ }
+diff 退出码=1
+
+=== apply 后的完整文件 ===
+{
+  "env": {
+    "ANTHROPIC_AUTH_TOKEN": "sk-lan-TESTKEY-42",
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:3425",
+    "SOME_OTHER_KEY": "keep-me"
+  },
+  "model": "opus",
+  "permissions": {
+    "allow": [
+      "Bash(ls:*)"
+    ]
+  },
+  "theme": "dark"
+}
+
+=== 权限/备份 ===
+total 8
+-rw------- 1 root root 253 Dec  6 17:28 settings.json
+-rw------- 1 root root 129 Dec  6 17:28 settings.json.bak-20261206T172825Z
+
+=== 备份内容（= apply 前的原文）===
+{
+  "theme": "dark",
+  "env": { "SOME_OTHER_KEY": "keep-me" },
+  "permissions": { "allow": ["Bash(ls:*)"] },
+  "model": "opus"
+}
+```
+
+### 8-b) 那次 `--only magpie` 的完整输出（顺带验证「刚装好的网关能在同一次装配里被 agent 接线用上」）
+
+```
+装配档位 orca：以 Orca 为工作台（默认档：三件）
+一台常开 Linux 上只跑三件：Orca 工作台 + magpie 模型网关 + 一个 markdown 知识库目录，Windows 上开 AI Station 和 Orca 客户端。装配完还会把本机已装的 agent 接到网关上（M6）。不装向量库、不装 embedding 模型——知识库是文件，agent 直接读。
+模式：真装配
+本机局域网地址：172.17.0.7（替换 unit 里的 @LAN_ADDRESS@）
+
+[1/3] orca —— 跳过（没在 --only 里）
+
+[2/3] magpie —— 模型网关（magpie）
+  detect : 不在位（二进制 magpie 不在 PATH · 路径 /root/.local/bin/magpie 不存在 · 路径 /root/.local/libexec/magpie 不存在 · 跳过 unit 判据：magpie.service（本机没有 systemctl） · 端口 127.0.0.1:3430 无应答）
+  ✓ 取发行版二进制 yetone/magpie ← magpie-cli-linux-amd64
+  service: 本机没有可用的 systemd（user）：降级处理
+  service: ! 本机没有 systemd，已降级直接后台启动（pid 35，日志 /root/.local/state/ai-station/magpie.service.log）——不随开机自启
+  verify : ✓ tcp 127.0.0.1:3430 可连
+
+[3/3] kb —— 跳过（没在 --only 里）
+
+配置（把本机已装的 agent 接到网关）
+  claude：在位（/usr/local/bin/claude）
+  跳过未安装的：aider、codex、gemini、opencode、qwen（agent 由你自己的渠道装，装配只负责接线）
+  网关：http://127.0.0.1:3425（key 取自 caller-keys.json 的第 1 条（k1/lan），值一律打码）
+  claude → /root/.claude/settings.json（json-merge）
+     env.ANTHROPIC_AUTH_TOKEN = ***
+     env.ANTHROPIC_BASE_URL = http://127.0.0.1:3425
+     权限：0644 → 0600（这次要写的值里有网关 key）
+     已备份：/root/.claude/settings.json.bak-20261206T172825Z（0600）
+     已写入（0600）
+     verify: ✓ claude --version 退出码 0
+服务清单已更新：/root/.config/ai-station/services.json（1 条，其中本次登记 1 条；其它条目原样保留）
+
+装配结果
+✓ 档位 orca 的组件都通过验收。
+! 降级：magpie.service 没有 systemd 可用，已改为直接后台启动（不随开机自启）。
+agent 接线：claude
+审计日志：/root/.local/state/ai-station/apply-20261206T172822Z.log（只有时间/步骤/argv/退出码/耗时，不含输出）
+状态文件：/root/.local/state/ai-station/apply.state.json（重跑从断点继续）
+apply exit=0
+```
+
+### 9) 汇总
+
+| 项 | 结果 |
+| --- | --- |
+| `--dry-run` 输出里 magpie key 明文次数 | `0` |
+| `--dry-run` 前后状态目录与 `~/.local/bin` 差异 | `0` 行 |
+| 所有审计日志里 key 明文次数 | `0`（两个日志文件都是 0） |
+| `settings.json` 里除点名的两个键外 | 其它键与值不变；原文留在 `settings.json.bak-<UTC>`（0600） |
+
+## 五、没做 / 留给下一步
+
+- **`desktop/` 一行没动**（装配页接线是下一步）。
+- 「重跑从断点继续」只做到「detect 复核 + 状态文件记录」这一层：断点由 detect 决定，状态文件只用来提示上次跑到哪、
+  以及证明「只有验收通过的才记」。**没有**实现「重跑时跳过已完成组件的 verify」——verify 是验收，重跑就该重新验收。
+- `install: manual` 的组件不执行（只计数 + 结束时提醒）；内置配方里没有走这条路径的，所以它是「有代码没数据」的状态。
+- 真机 `apply` 的完整流程没在你的 HOME 上跑过（见「三、发现的问题」第 2 条）：真 systemd 的 unit 生成/`enable --now`
+  是拿渲染出来的 unit 原文单独验证的，`systemctl --user is-active orca-serve magpie` 是既有服务本来就 active。
+
