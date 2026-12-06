@@ -1,6 +1,6 @@
 [package]
 name = "ai-station-desktop"
-version = "0.6.4"
+version = "0.6.5"
 description = "AI Station Desktop — workstation control plane client"
 edition = "2021"
 rust-version = "1.77"
