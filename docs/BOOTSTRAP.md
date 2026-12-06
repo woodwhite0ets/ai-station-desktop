@@ -32,6 +32,40 @@ sudo -E bash scripts/bootstrap.sh --stack orca --token "$(head -c16 /dev/urandom
 常用开关：`--dry-run`（只打印）、`--no-service`（容器/无 systemd）、`--user`、`--addr`、`--token`、
 `--stack <minimal|agent|orca|team|none>`（把参考清单装到 `/etc/ai-station/stacks/` 并写进 `servicesPath`）。
 
+## 三种拿到二进制的方式
+
+| 方式 | 命令 | 适用 |
+|---|---|---|
+| 本地文件（最快） | 把 `dist-bin/ai-stationd-linux-amd64` 拷到机器上，脚本会自动发现 | 能 scp 的同内网机器 |
+| GitHub Release | `--from-github owner/repo [--github-tag v0.3.5]` | 仓库**私有**也行（走已登录的 `gh`） |
+| 直链下载 | `AI_STATION_BINARY_URL=https://...\/ai-stationd-linux-amd64` | 公开仓库 / 内网文件服务 |
+
+> 私有仓库的 `releases/latest/download/...` **匿名和带 token 都会 404** —— GitHub 私有资产只能用 API 或 `gh`，所以脚本提供了 `--from-github`。
+
+## 首次体验实测（在一个干净 `debian:12` 里走完整流程后发现的卡点，已全部修掉）
+
+| # | 卡点 | 现象 | 现在 |
+|---|---|---|---|
+| 1 | 用 `sh` 跑脚本 | `set: Illegal option -o pipefail`，第 10 行就退出 | 检测到非 bash 自动 `exec bash` 续跑 |
+| 2 | 机器没有 `curl`/`wget` | 下载失败，提示含糊 | 直接给出 apt / dnf / pacman / apk 四条安装命令 |
+| 3 | 私有仓 Release 资产 | 匿名与带 token 都 `404` | 新增 `--from-github`（走已登录 `gh`） |
+| 4 | 目标目录不存在 | `install: 无法创建普通文件` | 先 `install -d` 建目录 |
+| 5 | 装完却以 **64** 退出 | Arch 的 `hostname` 不支持 `-I`，`set -e` 把成功当失败，且打印空 IP | 三级兜底取 IP，赋值不再致命 |
+| 6 | 下载到 404 页面 | 327 字节 HTML 被当成二进制装进去 | 校验 ELF 魔数，失败即中止（且不留产物） |
+
+顺带确认两条「没有也能跑」的路径：**没有 python3** → 按固定 schema 写配置；**没有 systemd** → 跳过服务注册并打印手动启动命令。
+
+## 防火墙（systemd 机器上别忘）
+
+```bash
+# Ubuntu/Debian（ufw 若已启用）
+sudo ufw allow from 10.0.0.0/24 to any port 7777 proto tcp
+# Fedora/Rocky
+sudo firewall-cmd --permanent --add-port=7777/tcp && sudo firewall-cmd --reload
+```
+
+只给局域网放行即可；要跨网使用请上 WireGuard（1 个 UDP 端口），别把 7777 映射到公网。
+
 ## 装完之后
 
 1. **桌面端填地址**：`http://<那台机器IP>:7777`（需要 `--addr 0.0.0.0:7777` 且防火墙放行），或反代后的 https 域名（推荐，同源 `/api`，不需要 CORS）。

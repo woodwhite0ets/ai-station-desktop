@@ -7,6 +7,8 @@
 # 做的事：装二进制 → 生成配置 →（可选）套用参考清单 → 注册服务 → 探活 → 打印下一步。
 # 幂等：已存在的配置和服务不会被覆盖；重复执行安全。
 # 不含任何个人域名/IP：二进制来源、监听地址、令牌全部由参数或环境变量给出。
+# 脚本用了 bash 特性（pipefail/数组）；被 sh 调用时自动切回 bash，避免第 10 行就报错
+if [ -z "${BASH_VERSION:-}" ]; then exec bash "$0" "$@"; fi
 set -euo pipefail
 
 ADDR="${AI_STATION_ADDR:-127.0.0.1:7777}"
@@ -17,6 +19,8 @@ UNIT_PATH="/etc/systemd/system/ai-stationd.service"
 BINARY_URL="${AI_STATION_BINARY_URL:-}"
 STACK="${AI_STATION_STACK:-}"
 STACKS_DIR="/etc/ai-station/stacks"
+FROM_GITHUB="${AI_STATION_FROM_GITHUB:-}"   # owner/repo：用 gh 从 Release 取二进制
+GITHUB_TAG="${AI_STATION_GITHUB_TAG:-}"
 DRY_RUN=0
 NO_SERVICE=0
 
@@ -36,6 +40,8 @@ while [ $# -gt 0 ]; do
     --token) TOKEN="$2"; shift 2 ;;
     --user) USER_NAME="$2"; shift 2 ;;
     --stack) STACK="$2"; shift 2 ;;   # minimal | agent | orca | team | none
+    --from-github) FROM_GITHUB="$2"; shift 2 ;;   # owner/repo（私有仓也行，走已登录的 gh）
+    --github-tag) GITHUB_TAG="$2"; shift 2 ;;
     --no-service) NO_SERVICE=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
@@ -45,6 +51,15 @@ done
 
 need_root() {
   [ "$(id -u)" -eq 0 ] && return 0
+  # 目标目录（或它最近的已存在上级）可写时不需要 root
+  local dir probe
+  dir="$(dirname "$BIN_DST")"
+  probe="$dir"
+  while [ ! -d "$probe" ] && [ "$probe" != "/" ]; do probe="$(dirname "$probe")"; done
+  if [ -w "$probe" ]; then
+    say "  提示：$dir 当前用户可写，不需要 root（仅二进制安装这一步）"
+    return 0
+  fi
   say "需要 root 权限安装到 $BIN_DST —— 请用 sudo 重跑，或设置 AI_STATION_BIN 指向可写路径"
   exit 1
 }
@@ -57,6 +72,51 @@ probe_health() {
     wget -q -T 2 -O - "$1" 2>/dev/null
   else
     return 127
+  fi
+}
+
+TOKEN_GH="${AI_STATION_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}"
+
+# 下载：curl 优先，其次 wget；私有仓可用 AI_STATION_GITHUB_TOKEN / GITHUB_TOKEN
+download_binary() {
+  local url="$1" out="$2"
+  if command -v curl >/dev/null 2>&1; then
+    if [ -n "$TOKEN_GH" ]; then
+      curl -fsSL -H "Authorization: Bearer $TOKEN_GH" "$url" -o "$out"
+    else
+      curl -fsSL "$url" -o "$out"
+    fi
+    return $?
+  fi
+  if command -v wget >/dev/null 2>&1; then
+    if [ -n "$TOKEN_GH" ]; then
+      wget -q --header="Authorization: Bearer $TOKEN_GH" -O "$out" "$url"
+    else
+      wget -q -O "$out" "$url"
+    fi
+    return $?
+  fi
+  say "  ✗ 本机没有 curl 也没有 wget，装一个再跑：" >&2
+  say "      Debian/Ubuntu: apt-get update && apt-get install -y curl" >&2
+  say "      Fedora/Rocky : dnf install -y curl" >&2
+  say "      Arch         : pacman -S --noconfirm curl" >&2
+  say "      Alpine       : apk add curl" >&2
+  return 1
+}
+
+# 校验：必须是 ELF 可执行文件（防止把 404 页面当成二进制装进去）
+verify_binary() {
+  local f="$1"
+  if [ ! -s "$f" ]; then
+    say "  ✗ 下载到的文件是空的" >&2
+    return 1
+  fi
+  local magic
+  magic="$(dd if="$f" bs=1 count=4 2>/dev/null | od -An -c | tr -d ' \n')"
+  if [ "$magic" != "177ELF" ]; then
+    say "  ✗ 下载到的不是 Linux 可执行文件（可能是 404 页面或需要鉴权）" >&2
+    say "     私有仓库请设置 AI_STATION_GITHUB_TOKEN，或改用本地二进制 / dist-bin/" >&2
+    return 1
   fi
 }
 
@@ -85,11 +145,47 @@ pick_binary() {
       return 0
     fi
   done
+  if [ -n "$FROM_GITHUB" ]; then
+    if ! command -v gh >/dev/null 2>&1; then
+      say "  ✗ --from-github 需要已登录的 gh CLI（私有仓的 release 资产不能用匿名 URL 下载）" >&2
+      say "      装 gh 并登录后重跑；或把二进制拷到目标机（dist-bin/ 会被自动发现）" >&2
+      exit 1
+    fi
+    local tmp_asset
+    tmp_asset="$(mktemp)"
+    say "  从 GitHub Release 取 ai-stationd-linux-$arch（$FROM_GITHUB）" >&2
+    if [ "$DRY_RUN" -eq 1 ]; then
+      printf '  [dry-run] gh release download %s --repo %s --pattern ai-stationd-linux-%s\n' "${GITHUB_TAG:-latest}" "$FROM_GITHUB" "$arch"
+    else
+      if [ -n "$GITHUB_TAG" ]; then
+        gh release download "$GITHUB_TAG" --repo "$FROM_GITHUB" --pattern "ai-stationd-linux-$arch" --output "$tmp_asset" --clobber
+      else
+        gh release download --repo "$FROM_GITHUB" --pattern "ai-stationd-linux-$arch" --output "$tmp_asset" --clobber
+      fi
+      verify_binary "$tmp_asset" || { say "  ✗ 二进制校验失败，中止安装" >&2; exit 1; }
+    fi
+    printf '%s\n' "$tmp_asset"
+    return 0
+  fi
   if [ -n "$BINARY_URL" ]; then
-    say "  从 $BINARY_URL 下载" >&2
+    say "  从 $BINARY_URL 下载$([ -n "$TOKEN_GH" ] && echo '（带 token）')" >&2
     local tmp
     tmp="$(mktemp)"
-    run curl -fsSL "$BINARY_URL" -o "$tmp"
+    if [ "$DRY_RUN" -eq 1 ]; then
+      printf '  [dry-run] download %s -> %s\n' "$BINARY_URL" "$tmp"
+    else
+      download_binary "$BINARY_URL" "$tmp" || {
+        # 没有下载工具时 download_binary 已给出安装指引，别再误导成「鉴权问题」
+        if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+          exit 1
+        fi
+        say "  ✗ 下载失败。私有仓库的 release 资产需要鉴权：" >&2
+        say "      export AI_STATION_GITHUB_TOKEN=<有 repo 权限的 token> 后重跑" >&2
+        say "      或者把 ai-stationd 二进制拷到目标机（dist-bin/ 会被自动发现）" >&2
+        exit 1
+      }
+      verify_binary "$tmp" || { say "  ✗ 二进制校验失败，中止安装" >&2; exit 1; }
+    fi
     printf '%s\n' "$tmp"
     return 0
   fi
@@ -151,6 +247,11 @@ say "  systemd    : $(command -v systemctl >/dev/null 2>&1 && echo '可用' || e
 
 step "2/5 安装二进制"
 SRC_BIN="$(pick_binary)"
+if [ "$DRY_RUN" -eq 0 ] && { [ -z "$SRC_BIN" ] || [ ! -s "$SRC_BIN" ]; }; then
+  say "  ✗ 没有拿到可用的二进制（源为空），中止安装" >&2
+  exit 1
+fi
+run install -d -m 0755 "$(dirname "$BIN_DST")"
 run install -m 0755 "$SRC_BIN" "$BIN_DST"
 case "$SRC_BIN" in
   /tmp/*) [ "$DRY_RUN" -eq 1 ] || rm -f "$SRC_BIN" ;;
@@ -248,7 +349,13 @@ else
 fi
 
 step "完成"
-LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+# 取内网 IP：hostname -I 不是所有系统都支持（Arch 的 inetutils 就没有 -I），
+# 失败时退回 ip route，再不行就留占位符。赋值本身绝不能把脚本带崩（set -e）。
+LAN_IP=""
+LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}')" || true
+if [ -z "$LAN_IP" ]; then
+  LAN_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')" || true
+fi
 cat <<NEXT
 
 下一步（都在桌面端 AI Station 里点，不用再敲命令）：
