@@ -308,7 +308,7 @@ export type ManifestSaveResult = {
   backup: string
 }
 
-/* ---------- 装配（GET /api/stack/list & /api/stack & /api/stack/status，契约 §13） ----------
+/* ---------- 装配（GET /api/stack & /api/stack/status，契约 §13） ----------
    字段名逐字对齐契约 §13，界面不自创字段。语义与安全边界见 docs/STACK-CONTRACT.md。
    这一版只读：界面不调 POST，也不执行任何安装（apply 是 M6）。 */
 

@@ -58,10 +58,13 @@ export function StackPage({
 
   const live = mode === 'live'
   const plan = stack.plan.data
-  /** 档位清单与计划是同一次 `/api/stack` 请求带回来的，不再有第二次往返 */
+  /** 档位清单与计划是同一次 `/api/stack` 请求带回来的，不再有第二次往返。
+      失败时保留上一次成功的清单：选择器是唯一的出口，不能跟着失败一起消失。 */
   const availableStacks = plan?.availableStacks ?? []
+  /** 一个档位都没有 = 合法但为空的状态（daemon 回 200 + availableStacks: []），不是错误 */
+  const isEmpty = plan !== null && availableStacks.length === 0
   const status = stack.status.data
-  const headline = status ? stackHeadline(status.summary, status.components) : null
+  const headline = status && !isEmpty ? stackHeadline(status.summary, status.components) : null
 
   return (
     <div className="space-y-4">
@@ -126,12 +129,21 @@ export function StackPage({
         />
       ) : null}
 
-      {/* `/api/stack` 本身拿不到：404（旧 daemon / 未知档位 / 一个档位都没有）、400（配方不合法）、
-          连不上，各有各的说法。清单与计划同源，所以这一个块就说清了选择器为什么是空的。 */}
+      {/* 一句说明：例如「上次选的档位不存在，已回到默认档」——恢复动作做了，就得说出来 */}
+      {live && stack.notice ? (
+        <p className="border border-line border-l-accent/60 bg-panel/60 px-3.5 py-2 text-[12px] text-muted">
+          <span className="mono mr-2 text-[10px] tracking-[0.12em] text-line-3">NOTE</span>
+          {stack.notice}
+        </p>
+      ) : null}
+
+      {/* `/api/stack` 本身拿不到：404（旧 daemon / 不认识这个档位）、400（配方不合法，含用户配方
+          带 command 判据）、连不上，各有各的说法。失败不清场：上一次的档位清单与计划还在下面，
+          选择器照样能点。 */}
       {live && stack.plan.failure ? <FailureBlock failure={stack.plan.failure} /> : null}
 
-      {/* 空档位列表：不是加载失败，是 recipes 目录里什么都没有 */}
-      {live && plan !== null && availableStacks.length === 0 ? (
+      {/* 空档位列表：不是加载失败，是 recipes 目录里一个档位都没有（200 + availableStacks: []） */}
+      {live && isEmpty ? (
         <Degrade
           tone="warn"
           tag="NO STACKS"
@@ -154,12 +166,15 @@ export function StackPage({
         >
           <div className="flex flex-wrap gap-2">
             {availableStacks.map((s) => {
+              // 高亮只认「数据里生效的档位」；点了还没回来的是 pending（显示载入中）
               const active = s.id === stack.selected
+              const pending = s.id === stack.pendingId && stack.plan.loading
               return (
                 <button
                   key={s.id}
                   onClick={() => stack.select(s.id)}
                   aria-pressed={active}
+                  aria-busy={pending}
                   className={`cut min-w-[180px] max-w-[280px] border px-3 py-2 text-left transition-colors ${
                     active
                       ? 'border-accent/60 bg-panel-2'
@@ -170,7 +185,9 @@ export function StackPage({
                     <span className={`mono text-[11px] tracking-[0.08em] ${active ? 'text-accent' : 'text-faint'}`}>
                       {s.id}
                     </span>
-                    {s.isDefault ? (
+                    {pending ? (
+                      <span className="mono ml-auto text-[9px] tracking-[0.1em] text-accent">载入中…</span>
+                    ) : s.isDefault ? (
                       <span className="mono ml-auto border border-line px-1 text-[9px] tracking-[0.1em] text-line-3">
                         默认
                       </span>
@@ -186,7 +203,7 @@ export function StackPage({
           </div>
           <p className="mono mt-2.5 text-[10px] leading-relaxed text-line-3">
             档位清单与计划来自同一次 GET /api/stack（availableStacks + steps）；切档位重拉这一次，
-            现状另走 /api/stack/status。
+            现状另走 /api/stack/status。高亮只在数据真的切过去之后才动——旧数据不会挂在别的档位名下。
           </p>
         </Panel>
       ) : null}
@@ -245,7 +262,7 @@ export function StackPage({
       ) : null}
 
       {/* 03 计划表 */}
-      {live && plan ? (
+      {live && plan && !isEmpty ? (
         <Panel
           index="03"
           title="计划"
@@ -284,7 +301,7 @@ export function StackPage({
       ) : null}
 
       {/* 04 状态明细 */}
-      {live && status ? (
+      {live && status && !isEmpty ? (
         <Panel
           index="04"
           title="现状"
@@ -306,7 +323,7 @@ export function StackPage({
       ) : null}
 
       {/* 05 执行面：M6 才做。这里只有禁用按钮 + 一条可复制的纯文本计划 */}
-      {live && plan ? (
+      {live && plan && !isEmpty ? (
         <Panel
           index="05"
           title="执行"
@@ -501,23 +518,22 @@ function StatusRow({ component: c }: { component: StackComponentStatus }) {
   )
 }
 
-/** 单个请求失败块：daemon 的 error 原话必须露出来（400 时尤其），一句话说明这是哪一段失败 */
+/** 单个请求失败块：daemon 回的 JSON 错误标「daemon 原话」，浏览器/网络层的错误标「原始错误」——
+    别把 `Failed to fetch` 说成 daemon 说的话。`what` 说明这是哪一段失败（计划 / 现状）。 */
 function FailureBlock({ failure, what }: { failure: StackFailure; what?: string }) {
-  // 两种「不是坏了、是该改配方或该升级」的情况用告警色：它们不是网络/服务错误
-  const soft = failure.kind === 'old-daemon' || failure.kind === 'empty-stacks' || failure.kind === 'unknown-stack'
+  // 两种「不是坏了、是该升级或该换档位」的情况用告警色：它们不是网络/服务错误
+  const soft = failure.kind === 'old-daemon' || failure.kind === 'unknown-stack'
   const tone = soft ? 'warn' : 'err'
   const tag =
     failure.kind === 'old-daemon'
       ? 'OLD DAEMON'
-      : failure.kind === 'empty-stacks'
-        ? 'NO STACKS'
-        : failure.kind === 'unknown-stack'
-          ? 'UNKNOWN STACK'
-          : failure.kind === 'bad-recipe'
-            ? 'BAD RECIPE'
-            : failure.kind === 'contract'
-              ? 'CONTRACT'
-              : 'ERROR'
+      : failure.kind === 'unknown-stack'
+        ? 'UNKNOWN STACK'
+        : failure.kind === 'bad-recipe'
+          ? 'BAD RECIPE'
+          : failure.kind === 'contract'
+            ? 'CONTRACT'
+            : 'ERROR'
   return (
     <Degrade
       tone={tone}
@@ -525,7 +541,7 @@ function FailureBlock({ failure, what }: { failure: StackFailure; what?: string 
       title={failure.title}
       hints={[
         ...failure.hints,
-        `daemon 原话：${failure.message}`,
+        `${failure.fromDaemon ? 'daemon 原话' : '原始错误'}：${failure.message}`,
         ...(failure.detail && !failure.hints.includes(failure.detail) ? [`detail：${failure.detail}`] : []),
       ]}
     />

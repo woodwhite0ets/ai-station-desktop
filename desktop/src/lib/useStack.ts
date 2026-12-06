@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiError, StationClient, loadSettings } from '../api/client'
 import { explainFailure, type FailureKind } from '../api/failures'
 import { classifyStack404 } from './stackPlan'
-import type { StackPlanResponse, StackStatusResponse } from '../api/types'
+import type { AvailableStack, StackPlanResponse, StackStatusResponse } from '../api/types'
 
 /* 装配页的数据源：两个只读端点（契约 §13）。
  *
@@ -11,20 +11,26 @@ import type { StackPlanResponse, StackStatusResponse } from '../api/types'
  * 单独拉（它是真探测：PATH / systemctl / docker / 端口 / 固定 argv，daemon 侧有
  * 10 秒缓存）。切档位 = 再拉一次 plan + status；**不挂轮询**。
  *
- * 失败分类复用 failures.ts 的口径（401 / 连不上 / 403 各有各的说法），只额外拆出
- * 装配特有的几种：404（旧 daemon / 未知档位 / 一个档位都没有）与 400（配方不合法）。 */
+ * 两条硬规矩（复审打回过一次，别再改回去）：
+ * 1. **高亮只认数据**：`selected` 是「响应里实际生效的档位」，用户点的那一枚记在
+ *    `pendingId` 里。切档位时旧请求作废（generation），新数据没回来之前高亮不动——
+ *    界面不会先跳到新档位再显示旧档位的计划。
+ * 2. **失败不清场**：拉不到新数据时保留上一次成功的 `availableStacks` / 计划，
+ *    选择器永远是可点的出口；提示语说的「回选择器」必须真的存在。 */
 
 /** 契约 §13 的配方版本：不认识就不渲染，不猜、不降级 */
 const STACK_SCHEMA_VERSION = 1
 
-export type StackFailureKind = FailureKind | 'old-daemon' | 'unknown-stack' | 'empty-stacks' | 'bad-recipe' | 'contract'
+export type StackFailureKind = FailureKind | 'old-daemon' | 'unknown-stack' | 'bad-recipe' | 'contract'
 
 export type StackFailure = {
   kind: StackFailureKind
   title: string
   hints: string[]
-  /** daemon 的原话（error 字段）：排查时有用，界面小字显示，绝不吞 */
+  /** 原始错误（daemon 的 error 字段，或浏览器/网络层的原话） */
   message: string
+  /** true = 这句是 daemon 回的 JSON 错误；false = 浏览器/网络层（别标成「daemon 原话」） */
+  fromDaemon: boolean
   /** daemon 给的 detail：为什么、怎么办 */
   detail?: string
   /** 400 时可能带：哪一个字段不合规 */
@@ -42,10 +48,12 @@ export type StackState = {
   plan: StackSlice<StackPlanResponse>
   /** `/api/stack/status`：逐组件现状 */
   status: StackSlice<StackStatusResponse>
-  /** 当前请求的档位 id（以请求参数为准；响应里的 stack.id 才是权威） */
+  /** 数据里实际生效的档位（高亮只认它，不认点击） */
   selected: string | null
-  /** availableStacks 为空：不是加载失败，是 recipes 目录里一个档位都没有 */
-  empty: boolean
+  /** 点了、但数据还没回来的档位；用来在那一枚上显示「载入中」 */
+  pendingId: string | null
+  /** 一句说明（例如「上次选的档位不存在，已回到默认档」），下一次用户操作时清掉 */
+  notice: string | null
 }
 
 const emptySlice = <T,>(): StackSlice<T> => ({ data: null, loading: false, failure: null })
@@ -54,58 +62,48 @@ const initial: StackState = {
   plan: emptySlice<StackPlanResponse>(),
   status: emptySlice<StackStatusResponse>(),
   selected: null,
-  empty: false,
+  pendingId: null,
+  notice: null,
 }
 
-/** 失败 → 人能看懂的一段。plan 与 status 是同一套口径：404/400/连不上各有各的说法 */
+/** 失败 → 人能看懂的一段。404 分两种（旧 daemon / 不认识这个档位），400 单独说。 */
 function describeStackFailure(err: unknown): StackFailure {
   const settings = loadSettings()
   const message = err instanceof Error ? err.message : String(err)
+  const fromDaemon = err instanceof ApiError && err.status > 0
   const detail = err instanceof ApiError ? err.detail : undefined
   const field = err instanceof ApiError ? err.field : undefined
 
   if (err instanceof ApiError && err.status === 404) {
-    // 三种 404 不能混成一句：旧 daemon 没这个接口 / 没有这个档位 / 一个档位都没有
-    switch (classifyStack404(message, detail)) {
-      case 'old-daemon':
-        return {
-          kind: 'old-daemon',
-          title: 'daemon 版本较旧，没有装配接口',
-          hints: [
-            '这台 daemon 不认识 GET /api/stack（返回 404）：它还没升级到带装配接口的版本',
-            '升级后这一屏才有内容：换上新的 ai-stationd 二进制，再 systemctl restart ai-stationd',
-            '也可以先用 CLI 看同一份数据：ai-stationd stack list / stack plan',
-          ],
-          message,
-          detail,
-        }
-      case 'empty-stacks':
-        return {
-          kind: 'empty-stacks',
-          title: '没有找到任何档位，检查 daemon 的 recipes 目录',
-          hints: [
-            'daemon 能加载配方，但一个档位都没有：内置配方应当自带 minimal 与 orca 两档',
-            '内置配方在 ai-stationd 二进制里（构建时 embed），用户配方用 --recipes <dir> 或 AI_STATION_RECIPES 追加',
-            '核对一下：ai-stationd stack list 在同一台机器上应当列出至少两个档位',
-          ],
-          message,
-          detail,
-        }
-      default:
-        return {
-          kind: 'unknown-stack',
-          title: 'daemon 不认这个档位',
-          hints: [
-            '装配接口在，但这次请求的档位它不认识：多半是配方目录刚被改过（用户目录里的 stacks/*.json）',
-            '回上面的选择器重新选一个档位；要核对 daemon 到底认哪些档位，跑 ai-stationd stack list',
-          ],
-          message,
-          detail,
-        }
+    if (classifyStack404(message) === 'old-daemon') {
+      return {
+        kind: 'old-daemon',
+        title: 'daemon 版本较旧，没有装配接口',
+        hints: [
+          '这台 daemon 不认识 GET /api/stack（返回 404）：它还没升级到带装配接口的版本',
+          '升级后这一屏才有内容：换上新的 ai-stationd 二进制，再 systemctl restart ai-stationd',
+          '也可以先用 CLI 看同一份数据：ai-stationd stack list / stack plan',
+        ],
+        message,
+        fromDaemon: false, // 旧 daemon 的 404 是 ServeMux 的纯文本，解析不出 JSON
+        detail,
+      }
+    }
+    return {
+      kind: 'unknown-stack',
+      title: 'daemon 不认这个档位',
+      hints: [
+        '装配接口在，但这次请求的档位它不认识：多半是配方目录刚被改过（用户目录里的 stacks/*.json）',
+        '回上面的选择器重新选一个档位；要核对 daemon 到底认哪些档位，跑 ai-stationd stack list',
+      ],
+      message,
+      fromDaemon: true,
+      detail,
     }
   }
 
-  // 400：配方不合法 / schemaVersion 不认。daemon 的原话必须原样露出来，不吞、不改写
+  // 400：配方不合法 / schemaVersion 不认 / 用户配方带了 command 判据。
+  // daemon 的原话必须原样露出来，不吞、不改写。
   if (err instanceof ApiError && err.status === 400) {
     return {
       kind: 'bad-recipe',
@@ -116,6 +114,7 @@ function describeStackFailure(err: unknown): StackFailure {
         '按上面的位置改配方文件（内置的在 recipes/，用户的在 --recipes 指的目录），改完再重试',
       ],
       message,
+      fromDaemon: true,
       detail,
       field,
     }
@@ -125,7 +124,14 @@ function describeStackFailure(err: unknown): StackFailure {
     baseUrl: settings.baseUrl,
     pageProtocol: typeof window === 'undefined' ? undefined : window.location.protocol,
   })
-  return { kind: guidance.kind, title: guidance.title, hints: guidance.hints, message, detail }
+  return {
+    kind: guidance.kind,
+    title: guidance.title,
+    hints: guidance.hints,
+    message,
+    fromDaemon,
+    detail,
+  }
 }
 
 /** 契约版本不认：别渲染，把两边版本都摆出来 */
@@ -139,11 +145,12 @@ function contractFailure(generator: { version: string; schemaVersion: number }):
       '把桌面端和 daemon 升到同一版本再回这一屏',
     ],
     message: `schemaVersion ${generator.schemaVersion}`,
+    fromDaemon: true,
   }
 }
 
 export type StackController = StackState & {
-  /** 切档位：重拉这个档位的 plan + status */
+  /** 切档位：重拉这个档位的 plan + status（在途的旧请求作废） */
   select: (id: string) => void
   /** 手动重读当前档位（status 在 daemon 侧有 10 秒缓存） */
   reload: () => void
@@ -155,9 +162,12 @@ export type StackController = StackState & {
  */
 export function useStack(enabled: boolean): StackController {
   const [state, setState] = useState<StackState>(initial)
-  /** 每次请求 +1：晚到的旧响应不许覆盖新选择 */
+  /** 每次请求 +1：晚到的旧响应（以及它的 status）一律丢弃 */
   const gen = useRef(0)
-  const inFlight = useRef(false)
+  /** 在途请求的目标档位：只用来挡「同一目标重复发」（StrictMode 双挂载 / 连点同一枚） */
+  const inflight = useRef<{ gen: number; target: string | null } | null>(null)
+  /** 最近一次成功响应里的档位清单：失败恢复时用它找默认档（不靠 state，免得 load 依赖乱跳） */
+  const lastStacks = useRef<AvailableStack[]>([])
   const mounted = useRef(true)
   useEffect(() => {
     mounted.current = true
@@ -166,85 +176,140 @@ export function useStack(enabled: boolean): StackController {
     }
   }, [])
 
-  /**
-   * 拉一个档位：`id` 省略 = 让 daemon 用默认档，响应里的 `stack.id` 是权威。
-   * plan 与 status 各自独立收尾：status 探测慢或失败，不该把已经拿到的计划抹掉。
-   */
-  const load = useCallback(async (id?: string) => {
-    if (inFlight.current) return
-    inFlight.current = true
-    const settings = loadSettings()
+  const load = useCallback(async (id?: string, opts: { notice?: string } = {}) => {
+    const target = id ?? null
+    // 同一目标正在跑就不重复发；**不同**目标一律覆盖（切档位不许被吞掉）
+    if (inflight.current && inflight.current.target === target) return
     const myGen = ++gen.current
-    const client = new StationClient(settings)
+    inflight.current = { gen: myGen, target }
+    const done = () => {
+      if (inflight.current?.gen === myGen) inflight.current = null
+    }
 
+    const settings = loadSettings()
+    const client = new StationClient(settings)
     setState((s) => ({
       ...s,
+      // 保留上一次成功的数据：失败也不清场（选择器是唯一的出口）
       plan: { ...s.plan, loading: true, failure: null },
       status: { ...s.status, loading: true, failure: null },
+      pendingId: target,
+      notice: opts.notice ?? null,
     }))
 
     let plan: StackPlanResponse | null = null
     try {
       const data = await client.stackPlan(id)
-      if (!mounted.current || myGen !== gen.current) return
+      if (!mounted.current || myGen !== gen.current) {
+        done()
+        return
+      }
       if (data.generator && data.generator.schemaVersion !== STACK_SCHEMA_VERSION) {
         setState((s) => ({
           ...s,
           plan: { data: null, loading: false, failure: contractFailure(data.generator) },
           status: { data: null, loading: false, failure: null },
-          empty: false,
+          pendingId: null,
         }))
+        done()
         return
       }
       plan = data
-      const stacks = data.availableStacks ?? []
+      lastStacks.current = data.availableStacks ?? []
+      // 高亮这一刻才跟着数据走（之前一直停在旧档位上，界面不说谎）
       setState((s) => ({
         ...s,
         plan: { data, loading: false, failure: null },
-        selected: data.stack.id || (stacks.find((x) => x.isDefault)?.id ?? null),
-        empty: stacks.length === 0,
+        selected: data.stack.id || null,
+        pendingId: null,
       }))
     } catch (err) {
-      if (!mounted.current || myGen !== gen.current) return
+      if (!mounted.current || myGen !== gen.current) {
+        done()
+        return
+      }
       const failure = describeStackFailure(err)
+      // 不认识这个档位：不摆一个「错误」吓人，回默认档重发一次并说明（选择器不消失）
+      if (failure.kind === 'unknown-stack' && target !== null) {
+        const fallback = lastStacks.current.find((x) => x.isDefault)?.id ?? null
+        const notice = `上次选的档位不存在（${target}），已回到默认档${fallback ? `（${fallback}）` : ''}`
+        setState((s) => ({
+          ...s,
+          plan: { ...s.plan, loading: false, failure: null },
+          status: { ...s.status, loading: false, failure: null },
+          pendingId: null,
+          notice,
+        }))
+        done()
+        void load(undefined, { notice })
+        return
+      }
       setState((s) => ({
         ...s,
-        plan: { data: null, loading: false, failure },
+        plan: { ...s.plan, loading: false, failure },
         status: { data: null, loading: false, failure: null },
-        // 一个档位都没有也是 404（默认档都不存在），这时选择器没有东西可选
-        empty: failure.kind === 'empty-stacks',
+        pendingId: null,
       }))
-      inFlight.current = false
+      done()
       return
     }
 
-    // 计划拿到了：现状单独拉（第二个请求，且只有这一个后续请求）
     if (!plan) {
-      inFlight.current = false
+      done()
       return
     }
-    const statusId = plan.stack.id
+    if (!plan.stack.id) {
+      // 一个档位都没有：没有「生效档位」，也就没有组件可探——不再发第二个请求
+      setState((s) => ({ ...s, status: { data: null, loading: false, failure: null } }))
+      done()
+      return
+    }
+
+    // 计划拿到了：现状单独拉（第二个请求，也是唯一的后续请求）
     try {
-      const data = await client.stackStatus(statusId)
-      if (!mounted.current || myGen !== gen.current) return
+      const data = await client.stackStatus(plan.stack.id)
+      if (!mounted.current || myGen !== gen.current) {
+        done()
+        return
+      }
       setState((s) => ({ ...s, status: { data, loading: false, failure: null } }))
     } catch (err) {
-      if (!mounted.current || myGen !== gen.current) return
+      if (!mounted.current || myGen !== gen.current) {
+        done()
+        return
+      }
       setState((s) => ({
         ...s,
         status: { data: null, loading: false, failure: describeStackFailure(err) },
       }))
     } finally {
-      inFlight.current = false
+      done()
     }
   }, [])
 
   const select = useCallback(
     (id: string) => {
-      setState((s) => (s.selected === id ? s : { ...s, selected: id }))
+      if (id === state.selected) {
+        // 点回「正在显示的那一枚」：
+        // ① 有别的档位在途 → 取消这次切换（旧响应作废），界面立刻回到已显示的数据；
+        // ② 上次请求失败过 → 重试这一刻；
+        // ③ 其它情况（就是在看它）→ 不发请求，省掉一次无意义的往返。
+        if (inflight.current) {
+          gen.current++
+          inflight.current = null
+          setState((s) => ({
+            ...s,
+            plan: { ...s.plan, loading: false, failure: null },
+            status: { ...s.status, loading: false },
+            pendingId: null,
+          }))
+          return
+        }
+        if (!state.plan.failure) return
+      }
       void load(id)
     },
-    [load],
+    [state.selected, state.plan.failure, load],
   )
 
   const reload = useCallback(() => {
@@ -257,7 +322,7 @@ export function useStack(enabled: boolean): StackController {
     if (!enabled) {
       // 掉线 / 切到本机模式：结论一律作废，不拿上一台机器的结论糊这一屏
       gen.current++
-      inFlight.current = false
+      inflight.current = null
       setState(initial)
       return
     }

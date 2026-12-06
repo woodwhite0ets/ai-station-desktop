@@ -60,23 +60,23 @@ export function verifyLines(lines: string[]): VerifyLine[] {
 }
 
 /**
- * `GET /api/stack` 的 404 有三种，界面必须分开说（合同 §13 的状态码表）：
+ * `GET /api/stack` 的 404 有两种，界面必须分开说（契约 §13 的状态码表）：
  *
  * - `old-daemon`：旧 daemon 压根没有这个端点。Go 的 ServeMux 回的是纯文本
  *   `404 page not found`，前端解析不出 JSON，拿到的 message 只有 `HTTP 404`——
  *   所以「message 里没有『没有这个档位』」就是端点不存在。
- * - `empty-stacks`：档位 id 不被认识，且 daemon 的 `detail` 是「可用档位：」后面什么都没有
- *   （连默认档都不存在 = recipes 目录里一个档位都没有）。
- * - `unknown-stack`：仅仅是不认识这个 id，`detail` 列着别的可用档位。
+ * - `unknown-stack`：仅仅是不认识这个 id（配方目录在列表与点击之间被改过），
+ *   daemon 的 message 是「没有这个档位：<id>」、`detail` 列着别的可用档位。
  *
- * 这个判断写成纯函数是为了能被测试钉住：三种 404 混成一句，用户就不知道该升级还是该改配方。
+ * 「一个档位都没有」不是 404：那是合法但为空的状态，daemon 回 200 + `availableStacks: []`
+ * （契约 §13），界面按空档位渲染，不在这条判断里。
+ *
+ * 这个判断写成纯函数是为了能被测试钉住：两种 404 混成一句，用户就不知道该升级还是该换档位。
  */
-export type Stack404Kind = 'old-daemon' | 'empty-stacks' | 'unknown-stack'
+export type Stack404Kind = 'old-daemon' | 'unknown-stack'
 
-export function classifyStack404(message: string, detail?: string): Stack404Kind {
-  if (!/没有这个档位/.test(message)) return 'old-daemon'
-  if (detail !== undefined && /可用档位：\s*$/.test(detail)) return 'empty-stacks'
-  return 'unknown-stack'
+export function classifyStack404(message: string): Stack404Kind {
+  return /没有这个档位/.test(message) ? 'unknown-stack' : 'old-daemon'
 }
 
 export type StackHeadline = {

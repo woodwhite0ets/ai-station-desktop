@@ -198,15 +198,11 @@ test('空计划也给出可读文本，不吐半截清单', () => {
   assert.match(text, /尚未安装/)
 })
 
-test('三种 404 分开认：旧 daemon / 未知档位 / 一个档位都没有', () => {
+test('两种 404 分开认：旧 daemon / 未知档位（空档位是 200，不走这条）', () => {
   // 旧 daemon：ServeMux 回纯文本，前端只拿到 HTTP 404，解析不出 daemon 的原文
   assert.equal(classifyStack404('HTTP 404'), 'old-daemon')
   assert.equal(classifyStack404('404 page not found'), 'old-daemon')
-  // 未知档位：daemon 说了「没有这个档位」，detail 里列着别的档位
-  assert.equal(classifyStack404('没有这个档位：mine', '可用档位：minimal, orca'), 'unknown-stack')
-  // 一个档位都没有：detail 是「可用档位：」后面什么都没写
-  assert.equal(classifyStack404('没有这个档位：orca', '可用档位：'), 'empty-stacks')
-  assert.equal(classifyStack404('没有这个档位：orca', '可用档位：  '), 'empty-stacks')
-  // detail 缺失时不猜成空目录（宁可说「不认识这个档位」）
+  // 未知档位：daemon 说了「没有这个档位」
+  assert.equal(classifyStack404('没有这个档位：mine'), 'unknown-stack')
   assert.equal(classifyStack404('没有这个档位：orca'), 'unknown-stack')
 })
