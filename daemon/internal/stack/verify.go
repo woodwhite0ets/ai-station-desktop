@@ -22,17 +22,24 @@ type VerifyResult struct {
 // Verify 跑一个组件配方里的全部验收判据。
 //
 // 这是本包唯一会跑子进程的地方，但它**不接受外部输入**：argv 来自配方里写死的
-// Check.Argv，没有 shell、没有参数拼接、没有调用方能影响的字段。HTTP 只会调用
-// 这里的固定形状，不新增任何可执行入口。
-func (d *Detector) Verify(ctx context.Context, checks []Check) []VerifyResult {
+// Check.Argv，没有 shell、没有参数拼接、没有调用方能影响的字段。
+//
+// `allowCommand` 是执行能力的闸门（契约 §4.1）：只有**内置配方**（随二进制分发，
+// 等价于代码）可以带 verify.kind=command；用户目录里的配方只能是数据。加载阶段已经
+// 会拒掉越界的配方，这里再挡一道——不依赖单一检查点，也让任何绕过加载的路径
+// （测试构造、将来的新代码）都不可能跑到用户定义的 argv。
+func (d *Detector) Verify(ctx context.Context, checks []Check, allowCommand bool) []VerifyResult {
 	out := make([]VerifyResult, 0, len(checks))
 	for _, c := range checks {
-		out = append(out, d.verifyOne(ctx, c))
+		out = append(out, d.verifyOne(ctx, c, allowCommand))
 	}
 	return out
 }
 
-func (d *Detector) verifyOne(ctx context.Context, c Check) VerifyResult {
+// ErrCommandNeedsBuiltin 是用户配方带 command 判据时的唯一说法（加载与执行两处共用同一句）。
+const ErrCommandNeedsBuiltin = "用户配方不允许 command 判据（只有内置配方可以；执行能力的边界由配方来源决定）"
+
+func (d *Detector) verifyOne(ctx context.Context, c Check, allowCommand bool) VerifyResult {
 	// 单条判据的时间上限与 detect 同一口径：卡住的命令不能把整个 status 拖死。
 	ctx, cancel := context.WithTimeout(ctx, d.timeout()*4)
 	defer cancel()
@@ -69,6 +76,10 @@ func (d *Detector) verifyOne(ctx context.Context, c Check) VerifyResult {
 		return VerifyResult{Kind: c.Kind, OK: true, Detail: detail}
 
 	case "command":
+		if !allowCommand {
+			// 不是「跳过」也不是「没过」：这条判据本身就不被允许，如实说清来源规则。
+			return VerifyResult{Kind: c.Kind, Detail: ErrCommandNeedsBuiltin}
+		}
 		if len(c.Argv) == 0 {
 			// 校验阶段就会拒掉，这里只是不让零值走到 index panic。
 			return VerifyResult{Kind: c.Kind, Detail: "跳过：command 判据没有 argv"}

@@ -117,7 +117,7 @@ func runList(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if cf.asJSON {
-		// 与 HTTP 面（契约 §13 GET /api/stack/list）用的是同一份 StackList，字段名也一致。
+		// 与 HTTP 面（契约 §13 GET /api/stack 的 availableStacks）用的是同一份 StackList，字段名也一致。
 		return writeJSON(stdout, stderr, set.StackList())
 	}
 	fmt.Fprintf(stdout, "可用档位（共 %d 个，配方 %d 份）\n", len(set.Stacks), len(set.Recipes))

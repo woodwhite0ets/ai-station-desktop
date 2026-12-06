@@ -80,7 +80,11 @@ func parseStackQuery(r *http.Request) stackQuery {
 // 目录不可用 / 配方不合规 / schemaVersion 不认 → 400（说明原因，不猜不降级）；
 // 其余 → 500。
 func (s *server) loadStackSet(w http.ResponseWriter, q stackQuery) (*stack.Set, bool) {
-	set, err := stack.Load(q.Recipes...)
+	load := s.stackLoader
+	if load == nil {
+		load = stack.Load
+	}
+	set, err := load(q.Recipes...)
 	if err == nil {
 		return set, true
 	}
@@ -125,6 +129,19 @@ func (s *server) handleStackPlan(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// 一个档位都没有是**合法但为空**的状态，不是配方错误：回 200 + availableStacks: []，
+	// 界面据此显示「没有找到任何档位」（契约 §13）。这时没有「生效档位」，
+	// stack 是空壳（id/title/desc 空串、components 为 []），steps 为 []。
+	if !set.HasStacks() {
+		empty := stack.EmptyPlanView()
+		writeJSON(w, http.StatusOK, stackPlanResponse{
+			Generator:       stackGeneratorOf(),
+			AvailableStacks: set.StackList(),
+			Stack:           empty.Stack,
+			Steps:           empty.Steps,
+		})
+		return
+	}
 	if _, exists := set.Stacks[q.Stack]; !exists {
 		writeStackNotFound(w, set, q.Stack)
 		return
@@ -148,6 +165,17 @@ func (s *server) handleStackStatus(w http.ResponseWriter, r *http.Request) {
 	q := parseStackQuery(r)
 	set, ok := s.loadStackSet(w, q)
 	if !ok {
+		return
+	}
+	// 一个档位都没有：没有组件可探，回 200 + 空组件 + 零计数（不探测、不占缓存键）
+	if !set.HasStacks() {
+		empty := stack.EmptyStatusReport()
+		writeJSON(w, http.StatusOK, stackStatusResponse{
+			Generator:  stackGeneratorOf(),
+			Stack:      empty.Stack,
+			Components: empty.Components,
+			Summary:    empty.Summary,
+		})
 		return
 	}
 	if _, exists := set.Stacks[q.Stack]; !exists {

@@ -199,6 +199,8 @@ type server struct {
 	acts *actions.Service
 	// stack 是装配的只读面（契约 §13）：plan 纯计算，status 探测并带 10 秒缓存。
 	stack *stack.Service
+	// stackLoader 默认 nil = 用 stack.Load 读配方；测试用它注入「一个档位都没有」这类状态。
+	stackLoader func(dirs ...string) (*stack.Set, error)
 }
 
 func newServer(cfg settings.Config) *server {

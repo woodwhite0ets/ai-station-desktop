@@ -76,6 +76,27 @@ func (s *Set) StackList() []StackInfo {
 	return out
 }
 
+// HasStacks 表示这次加载到底有没有档位。一个都没有是合法状态（不是配方错误）：
+// HTTP 面据此回 200 + availableStacks: []（契约 §13），界面显示「没有找到任何档位」。
+func (s *Set) HasStacks() bool { return len(s.Stacks) > 0 }
+
+// EmptyPlanView 是「一个档位都没有」时的计划视图：空壳，不是错误。
+// 空集合一律给 []，与其它形状同一套空值口径（前端不用为两种空值写分支）。
+func EmptyPlanView() *PlanView {
+	return &PlanView{
+		Stack: StackView{Components: make([]StackComponent, 0)},
+		Steps: make([]PlanStepView, 0),
+	}
+}
+
+// EmptyStatusReport 是「一个档位都没有」时的现状视图：没有组件要探，计数全 0。
+func EmptyStatusReport() *StatusReport {
+	return &StatusReport{
+		Components: make([]ComponentStatus, 0),
+		Summary:    StatusSummary{},
+	}
+}
+
 // PlanView 出计划的对外形状。步骤直接来自 BuildPlan 的拓扑序结果。
 func (s *Set) PlanView(stackID string) (*PlanView, error) {
 	plan, err := s.BuildPlan(stackID)
@@ -178,7 +199,7 @@ func (s *Set) StatusReport(ctx context.Context, stackID string, d *Detector) (*S
 			Present:  st.Installed,
 			Version:  st.Version,
 			Evidence: emptyIfNil(st.Evidence),
-			Verify:   d.Verify(ctx, r.Verify),
+			Verify:   d.Verify(ctx, r.Verify, r.Builtin),
 		}
 		rep.Components = append(rep.Components, cs)
 		if st.Installed {

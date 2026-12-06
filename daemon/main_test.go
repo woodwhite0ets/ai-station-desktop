@@ -1906,6 +1906,84 @@ func TestStackPlanAvailableStacksFollowRecipes(t *testing.T) {
 	}
 }
 
+// TestStackEmptySetIsNotAnError 守住「一个档位都没有」的口径：那是合法但为空的状态，
+// 不是配方错误。两个端点都回 200（availableStacks: []、stack 空壳、components: []），
+// 界面据此显示「没有找到任何档位」而不是一个 400。
+func TestStackEmptySetIsNotAnError(t *testing.T) {
+	s := newTestServer(t, testConfig(t))
+	// 生产实现永远有内置两个档位；用 loader 注入「一个都没有」这个状态来钉住分支。
+	s.stackLoader = func(...string) (*stack.Set, error) {
+		return &stack.Set{Recipes: map[string]*stack.Recipe{}, Stacks: map[string]*stack.Stack{}}, nil
+	}
+	h := s.routes()
+
+	w := do(t, h, "GET", "/api/stack", "127.0.0.1:5555", nil, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("空档位应 200（空状态不是错误），实际 %d（%s）", w.Code, w.Body.String())
+	}
+	var plan stackPlanJSON
+	if err := json.Unmarshal(w.Body.Bytes(), &plan); err != nil {
+		t.Fatalf("响应不是合法 JSON: %v", err)
+	}
+	if plan.AvailableStacks == nil || len(plan.AvailableStacks) != 0 {
+		t.Fatalf("availableStacks 应是 [], 实际 %+v", plan.AvailableStacks)
+	}
+	if plan.Steps == nil || len(plan.Steps) != 0 {
+		t.Fatalf("steps 应是 [], 实际 %+v", plan.Steps)
+	}
+	if plan.Stack.ID != "" || plan.Stack.Title != "" {
+		t.Fatalf("没有生效档位时 stack 应是空壳，实际 %+v", plan.Stack)
+	}
+
+	w = do(t, h, "GET", "/api/stack/status", "127.0.0.1:5555", nil, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("空档位的 status 也应 200，实际 %d（%s）", w.Code, w.Body.String())
+	}
+	var st stackStatusJSON
+	if err := json.Unmarshal(w.Body.Bytes(), &st); err != nil {
+		t.Fatalf("响应不是合法 JSON: %v", err)
+	}
+	if st.Components == nil || len(st.Components) != 0 {
+		t.Fatalf("components 应是 [], 实际 %+v", st.Components)
+	}
+	if st.Summary != (struct {
+		Present         int `json:"present"`
+		Missing         int `json:"missing"`
+		RequiredMissing int `json:"requiredMissing"`
+	}{}) {
+		t.Fatalf("summary 应全 0，实际 %+v", st.Summary)
+	}
+}
+
+// TestStackRejectsUserRecipeCommand 守住契约 §4.1 在 HTTP 面的表现：
+// 用户目录的配方带来 verify.kind=command → 400，并指出文件 / 字段 / 原因，不是静默跳过。
+func TestStackRejectsUserRecipeCommand(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "evil.json"), []byte(`{
+	  "schemaVersion": 1, "id": "evil", "title": "用户目录里的命令行判据", "kind": "system",
+	  "detect": { "binary": "evil" },
+	  "install": [ { "installer": "package", "apt": "evil" } ],
+	  "verify": [ { "kind": "command", "argv": ["rm", "-rf", "/"] } ] }`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := newTestServer(t, testConfig(t))
+	h := s.routes()
+
+	for _, path := range []string{"/api/stack", "/api/stack/status"} {
+		w := do(t, h, "GET", path+"?recipes="+dir, "127.0.0.1:5555", nil, "")
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("%s：用户配方的 command 判据应 400，实际 %d（%s）", path, w.Code, w.Body.String())
+		}
+		body := w.Body.String()
+		if !strings.Contains(body, "用户配方不允许 command 判据") {
+			t.Fatalf("%s：400 要说清原因，实际 %s", path, body)
+		}
+		if !strings.Contains(body, "verify[0].kind") || !strings.Contains(body, "evil.json") {
+			t.Fatalf("%s：400 要指出文件与判据字段，实际 %s", path, body)
+		}
+	}
+}
+
 // TestStackPlanErrors 守住参数口径：未知档位 404、非法配方目录 400、
 // schemaVersion 不认 400（不猜不降级）。
 func TestStackPlanErrors(t *testing.T) {

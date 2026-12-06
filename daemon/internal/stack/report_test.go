@@ -212,7 +212,7 @@ func TestVerifyKinds(t *testing.T) {
 		{Kind: "http", URL: "http://127.0.0.1:7777/api/health", ExpectStatus: 204},
 		{Kind: "http", URL: "http://127.0.0.1:7777/api/health", ExpectStatus: 200, BodyContains: "FAR_MARKER"},
 		{Kind: "command", Argv: []string{"restic", "version"}, ExpectExit: 0},
-	})
+	}, true)
 	want := []bool{true, false, true, false, false, true}
 	if len(got) != len(want) {
 		t.Fatalf("判据条数=%d，期望 %d", len(got), len(want))
@@ -228,6 +228,36 @@ func TestVerifyKinds(t *testing.T) {
 	// command 判据跑的就是配方里那份 argv，原样透传，没有 shell 解释。
 	if strings.Join(fake.lastArgv, " ") != "restic version" {
 		t.Fatalf("argv 必须原样执行，实际 %v", fake.lastArgv)
+	}
+}
+
+// TestVerifyRefusesUserCommand 守住第二道闸门：即使配方走到了执行阶段，
+// 只要来源不是内置，command 判据也绝不起子进程，并如实说明为什么。
+func TestVerifyRefusesUserCommand(t *testing.T) {
+	fake := &fakeDetector{}
+	d := fake.detector()
+	got := d.Verify(context.Background(), []Check{
+		{Kind: "command", Argv: []string{"rm", "-rf", "/"}},
+		{Kind: "tcp", Port: 7777},
+	}, false) // allowCommand=false = 用户配方
+	if len(got) != 2 {
+		t.Fatalf("判据条数=%d，期望 2", len(got))
+	}
+	if got[0].OK {
+		t.Fatalf("用户配方的 command 判据不许判成通过：%+v", got[0])
+	}
+	if !strings.Contains(got[0].Detail, "用户配方不允许 command 判据") {
+		t.Fatalf("detail 要说清来源规则，实际 %q", got[0].Detail)
+	}
+	if fake.runCalls != 0 {
+		t.Fatalf("用户配方的 command 判据不许起子进程，实际跑了 %d 次", fake.runCalls)
+	}
+	if len(fake.lastArgv) != 0 {
+		t.Fatalf("不该有任何 argv 被执行，实际 %v", fake.lastArgv)
+	}
+	// 非 command 的判据不受影响
+	if fake.dialCalls == 0 {
+		t.Fatal("tcp 判据应当照常探测")
 	}
 }
 
@@ -248,7 +278,7 @@ func TestVerifyCommandExit(t *testing.T) {
 		{"命令不存在", Check{Kind: "command", Argv: []string{"ai-station-test-no-such-binary"}}, false, "跑不起来"},
 	}
 	for _, c := range cases {
-		got := d.Verify(context.Background(), []Check{c.check})[0]
+		got := d.Verify(context.Background(), []Check{c.check}, true)[0]
 		if got.OK != c.want {
 			t.Fatalf("%s：ok=%v，期望 %v（%+v）", c.name, got.OK, c.want, got)
 		}
