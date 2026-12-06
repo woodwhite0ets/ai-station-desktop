@@ -21,6 +21,7 @@ JSON_FILES = [
     "config/services.example.json",
     "config/stacks/stack-minimal.json",
     "config/stacks/stack-agent.json",
+    "config/stacks/stack-orca.json",
     "config/stacks/stack-team.json",
 ]
 

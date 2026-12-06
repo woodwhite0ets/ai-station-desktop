@@ -1,0 +1,12 @@
+{
+  "_comment": "参考清单 · orca：以 Orca 为工作台的常开站（推荐给个人/小团队）。orca-serve 是 host，持有仓库、worktree、终端与会话；其余客户端只是 UI。用法：servicesPath 指向本文件。",
+  "services": [
+    { "id": "orca-serve", "kind": "user", "unit": "orca-serve.service", "ports": [{ "port": 6768 }], "desc": "Orca host：仓库 / worktree / 终端 / agent 会话都在这里（客户端只是 UI）" },
+    { "id": "ai-stationd", "kind": "system", "unit": "ai-stationd.service", "ports": [{ "port": 7777 }], "desc": "本控制面：探活、日志、自检、入口" },
+    { "id": "caddy", "kind": "system", "unit": "caddy.service", "ports": [{ "port": 443 }], "desc": "反向代理 + 泛域名 HTTPS（只在内网/WireGuard 可达）" },
+    { "id": "litellm", "kind": "docker", "unit": "litellm", "ports": [{ "port": 4000 }], "desc": "可选：多上游模型网关。Orca 的 provider 指向它，换模型不动客户端" },
+    { "id": "ollama", "kind": "system", "unit": "ollama.service", "ports": [{ "port": 11434 }], "desc": "可选：本地小模型 + nomic-embed-text 向量" },
+    { "id": "qdrant", "kind": "docker", "unit": "qdrant", "ports": [{ "port": 6333 }], "desc": "可选：向量库（文档/会议记录检索）" },
+    { "id": "restic-backup", "kind": "system", "unit": "restic.timer", "ports": [], "desc": "加密备份定时器：仓库与知识数据是最贵的资产" }
+  ]
+}

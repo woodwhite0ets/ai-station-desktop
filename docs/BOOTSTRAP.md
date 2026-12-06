@@ -37,6 +37,7 @@ sudo bash scripts/bootstrap.sh \
 | 清单 | 适合 | 组件 |
 |---|---|---|
 | `stack-minimal.json` | 先跑通控制面 | sshd / caddy / ai-stationd |
+| `stack-orca.json` | **以 Orca 为工作台**的常开站（推荐） | orca-serve / ai-stationd / Caddy / 可选网关与向量 |
 | `stack-agent.json` | 个人开发者（8–16 GB） | + LiteLLM / Ollama / Qdrant / Open WebUI |
 | `stack-team.json` | 团队（32 GB+） | + vLLM / wg-easy / restic 定时器 |
 

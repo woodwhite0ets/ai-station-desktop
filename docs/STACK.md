@@ -11,12 +11,15 @@
 4. **不引入第二层代理**：不做"网关的网关"。
 5. **能被本产品观测**：每个组件都落成 systemd unit 或 docker 容器，`ai-stationd` 用 `systemctl is-active` / `docker inspect` + TCP 探测即可判断状态。
 
-## 2. 三个档位（直接可用的清单文件）
+> 先按 [`SCENARIOS.md`](SCENARIOS.md) 判断自己属于哪种情况（单机 / 常开站 / 有 GPU / 团队），再回来选清单。
+
+## 2. 四个档位（直接可用的清单文件）
 
 | 档位 | 文件 | 适合 | 内存 | 服务数 |
 |---|---|---|---|---|
 | **minimal** | `config/stacks/stack-minimal.json` | 先把控制面跑通，之后再长 | < 1 GB | 3 |
 | **agent** | `config/stacks/stack-agent.json` | 个人开发者，本地模型 + 检索 + 聊天 | 8–16 GB | 6 |
+| **orca** | `config/stacks/stack-orca.json` | **以 Orca 为工作台**的常开站（推荐个人/小团队） | 16 GB+ | 7 |
 | **team** | `config/stacks/stack-team.json` | 3–15 人团队，按人计量、私网回连、备份 | 32 GB+ | 9 |
 
 用法：把 `config.json` 的 `servicesPath` 指向其中一份即可，未安装的条目会显示为未运行（按需删行）。
