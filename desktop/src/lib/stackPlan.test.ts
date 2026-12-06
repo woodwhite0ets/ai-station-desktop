@@ -1,7 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  APPLY_HINT,
   agentConfigLine,
+  applyCommands,
   classifyStack404,
   formatMB,
   planAsText,
@@ -151,7 +153,7 @@ test('角色标签覆盖四种角色', () => {
   assert.equal(roleLabel('dependency'), '依赖带入')
 })
 
-test('复制出去的纯文本：有步骤、有验收、且明说尚未安装（这一版没有 apply）', () => {
+test('复制出去的纯文本：有步骤、有验收、且明说尚未安装（应用内不执行，只给命令）', () => {
   const plan: StackPlanResponse = {
     generator: { name: 'ai-stationd', version: '0.6.4', schemaVersion: 1 },
     availableStacks: [
@@ -204,7 +206,11 @@ test('复制出去的纯文本：有步骤、有验收、且明说尚未安装�
   assert.match(text, /env\.ANTHROPIC_AUTH_TOKEN = \*\*\*/)
   assert.doesNotMatch(text, /sk-|Bearer /)
   // 关键一句：不能让人以为复制出去的是「已经装过」的记录
-  assert.match(text, /尚未安装：装配执行是 M6/)
+  assert.match(text, /尚未安装：这份导出是只读的/)
+  // 真装配的那条命令与 06 面板同源：档位必须是这份计划里的 orca
+  assert.match(text, /真装配在这台工作站上跑：ai-stationd stack apply --stack orca\n/)
+  assert.match(text, /想先看会做什么：ai-stationd stack apply --stack orca --dry-run/)
+  assert.doesNotMatch(text, /还没实现/)
 })
 
 test('空计划也给出可读文本，不吐半截清单', () => {
@@ -218,6 +224,39 @@ test('空计划也给出可读文本，不吐半截清单', () => {
   assert.match(text, /共 0 步/)
   assert.match(text, /这个档位没有任何步骤/)
   assert.match(text, /尚未安装/)
+})
+
+test('装配命令：档位跟着这一屏生效的计划走，dry-run 是同一条命令加一个 flag', () => {
+  const cmd = applyCommands('orca')
+  assert.equal(cmd.apply, 'ai-stationd stack apply --stack orca')
+  assert.equal(cmd.dryRun, 'ai-stationd stack apply --stack orca --dry-run')
+  // 换档位就换整条命令（不是拼「默认 orca」）
+  assert.equal(applyCommands('minimal').apply, 'ai-stationd stack apply --stack minimal')
+  // 没有档位 id 时宁可不给命令：`--stack` 后面缺参数的半截命令比空着更坏
+  assert.deepEqual(applyCommands(''), { apply: '', dryRun: '' })
+  assert.deepEqual(applyCommands('   '), { apply: '', dryRun: '' })
+})
+
+test('装配命令只承诺 CLI 会做的事：不带 --yes、不带 sudo、不说已完成', () => {
+  const cmd = applyCommands('orca')
+  // 这一版给的是「你自己在终端里跑」的命令：不加 --yes（tty 下会先打印计划再确认），
+  // 也不教人用 sudo（sudo 会把 HOME 变成 /root，全装给 root 账号）
+  assert.doesNotMatch(cmd.apply, /--yes|sudo/)
+  assert.doesNotMatch(cmd.dryRun, /--yes|sudo/)
+  // 命令就是命令，不夹带任何「已完成」的说法
+  assert.doesNotMatch(cmd.apply, /完成|已装|已装配/)
+})
+
+test('执行区那句说明：说清在哪跑、做什么、不需要 sudo，且不说「已完成」', () => {
+  assert.match(APPLY_HINT, /在这台工作站上执行/)
+  assert.match(APPLY_HINT, /不需要 sudo/)
+  assert.match(APPLY_HINT, /下载 orca 与 magpie/)
+  assert.match(APPLY_HINT, /user 级服务/)
+  assert.match(APPLY_HINT, /接到网关/)
+  // 应用内什么都没执行：这句说明不许出现任何「已经装好」的说法
+  assert.doesNotMatch(APPLY_HINT, /已完成|已装配|已装好|正在装/)
+  // 中文句子不许被 JSX 换行拼出多余空格（这条钉的是文案本身，页面直接整段渲染）
+  assert.doesNotMatch(APPLY_HINT, /\s{2,}/)
 })
 
 test('两种 404 分开认：旧 daemon / 未知档位（空档位是 200，不走这条）', () => {
