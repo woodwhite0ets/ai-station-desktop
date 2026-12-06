@@ -48,7 +48,10 @@ export default function App() {
   const prevBad = useRef<boolean | null>(null)
   useEffect(() => {
     if (station.mode !== 'live') return
-    const downServices = station.services.items.filter((it) => it.active === false).map((it) => it.id)
+    // 没有 systemd 单元的条目（kind=cmd）恒 active=false，不能算「服务未运行」
+    const downServices = station.services.items
+      .filter((it) => it.active === false && it.kind !== 'cmd')
+      .map((it) => it.id)
     const failed = station.selftest.failed
     const bad = downServices.length > 0 || failed > 0
     if (prevBad.current === false && bad) {

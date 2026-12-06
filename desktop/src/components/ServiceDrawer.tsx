@@ -3,6 +3,7 @@ import { Loader2, RotateCcw, X } from 'lucide-react'
 import { StationClient, loadSettings } from '../api/client'
 import type { ServiceItem } from '../api/types'
 import { StatusDot } from './StatusDot'
+import { itemHealth } from '../lib/serviceState'
 
 /* 受控运维入口（契约 §7）：
    只看日志、只重启白名单内的服务。黑名单在前端也标出来，
@@ -22,6 +23,7 @@ export function restartForbidden(item: ServiceItem): string | null {
 }
 
 export function ServiceDrawer({ item, onClose }: { item: ServiceItem; onClose: () => void }) {
+  const health = itemHealth(item)
   const [lines, setLines] = useState<string[]>([])
   const [note, setNote] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
@@ -93,10 +95,9 @@ export function ServiceDrawer({ item, onClose }: { item: ServiceItem; onClose: (
 
         <div className="flex items-center gap-4 border-b border-line px-4 py-2">
           <span className="flex items-center gap-1.5">
-            <StatusDot state={item.active && item.probeOk ? 'ok' : item.active ? 'warn' : 'fail'} />
-            <span className="mono text-[10.5px] text-muted">
-              {item.active ? '单元运行中' : '单元未运行'} · 探活{item.probeOk ? '通过' : '未通过'}
-            </span>
+            {/* cmd 条目没有 systemd 单元：不说「未运行」，只按探针/中性口径描述 */}
+            <StatusDot state={health.state} title={health.title} />
+            <span className="mono text-[10.5px] text-muted">{health.label}</span>
           </span>
           <span className="mono ml-auto text-[10.5px] text-line-3">
             {item.ports.length ? `端口 ${item.ports.join(' / ')}` : '无端口'}

@@ -12,6 +12,7 @@ import { MetricRing, ReadoutBar } from '../components/MetricRing'
 import { PageHead, Panel } from '../components/Panel'
 import { QuickLinks } from '../components/QuickLinks'
 import { StatusDot } from '../components/StatusDot'
+import { hasNoUnit, itemHealth, unitColumnText } from '../lib/serviceState'
 import { formatBytes, formatUptime } from '../lib/format'
 import { stationHost } from '../api/client'
 
@@ -46,7 +47,10 @@ export function OverviewPage({
   const [opened, setOpened] = useState<ServiceItem | null>(null)
   const { cpu, memory, disks, summary } = overview
   const primaryDisk = disks[0]
-  const healthy = services.items.filter((it) => it.active && it.probeOk).length
+  // 「没有单元的东西不参与单元健康判定」：cmd 恒 active=false，不能拿它当故障
+  const unitItems = services.items.filter((it) => !hasNoUnit(it))
+  const healthy = unitItems.filter((it) => it.active && it.probeOk).length
+  const unitlessCount = services.items.length - unitItems.length
 
   return (
     <div className="space-y-4">
@@ -142,8 +146,11 @@ export function OverviewPage({
           title="核心服务矩阵"
           unit="SERVICES"
           actions={
-            <span className="meta">
-              {healthy}/{services.items.length} 健康
+            <span className="meta flex items-center gap-2">
+              <span>
+                {unitItems.length ? `${healthy}/${unitItems.length} 健康` : '— 健康'}
+              </span>
+              {unitlessCount ? <span className="text-line-3">{unitlessCount} 条无单元</span> : null}
             </span>
           }
           bodyClassName="p-0"
@@ -161,13 +168,15 @@ export function OverviewPage({
                   <Th>服务</Th>
                   <Th className="w-20">端口</Th>
                   <Th className="w-24">探针</Th>
-                  <Th className="w-16 text-right">单元</Th>
+                  <Th className="w-24 text-right">单元</Th>
                 </tr>
               </thead>
               <tbody>
                 {services.items.map((it) => {
-                  const state = it.active && it.probeOk ? 'ok' : it.active ? 'warn' : 'fail'
+                  const health = itemHealth(it)
                   const probe = it.probe
+                  const unitless = hasNoUnit(it)
+                  const unitCol = unitColumnText(it)
                   return (
                     <tr
                       key={it.id}
@@ -176,7 +185,7 @@ export function OverviewPage({
                       title="查看日志 / 重启"
                     >
                       <td className="py-2 pl-4">
-                        <StatusDot state={state} pulse={state === 'ok'} />
+                        <StatusDot state={health.state} pulse={health.state === 'ok'} title={health.title} />
                       </td>
                       <td className="py-2">
                         <p className="mono flex items-center gap-1.5 text-[12px] text-ink">
@@ -202,9 +211,11 @@ export function OverviewPage({
                                 : probe.error || `${probe.type} 探针失败`
                             }
                           >
-                            <StatusDot state={probe.ok ? 'ok' : 'fail'} />
+                            <StatusDot state={probe.ok ? 'ok' : unitless ? 'warn' : 'fail'} />
                             <span
-                              className={`mono text-[10.5px] ${probe.ok ? 'text-muted' : 'text-err'}`}
+                              className={`mono text-[10.5px] ${
+                                probe.ok ? 'text-muted' : unitless ? 'text-warn' : 'text-err'
+                              }`}
                             >
                               {probe.ok ? `${probe.ms}ms` : '失败'}
                             </span>
@@ -214,7 +225,14 @@ export function OverviewPage({
                         )}
                       </td>
                       <td className="py-2 pr-4 text-right">
-                        <span className="mono text-[10px] uppercase text-line-3">{it.kind}</span>
+                        <span
+                          className={`mono block max-w-[132px] truncate text-[10px] text-line-3 ${
+                            unitless ? '' : 'uppercase'
+                          }`}
+                          title={unitCol.title}
+                        >
+                          {unitCol.text}
+                        </span>
                       </td>
                     </tr>
                   )
