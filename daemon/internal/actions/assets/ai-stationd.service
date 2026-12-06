@@ -1,0 +1,50 @@
+# ai-stationd — AI Station Desktop 的 Linux 守护进程
+#
+# 安装：
+#   sudo install -m 0755 ai-stationd /usr/local/bin/ai-stationd
+#   sudo -u <你的用户> /usr/local/bin/ai-stationd --init      # 生成 ~/.config/ai-station/config.json
+#   sudoedit /etc/systemd/system/ai-stationd.service         # 改下面的 User/Group/Environment
+#   sudo systemctl enable --now ai-stationd
+#
+# 为什么用「工作站主人的用户身份」而不是 root：
+#   自检脚本是用户环境里的工具（依赖 HOME/PATH、`systemctl --user`、XDG 运行时），
+#   用 root 跑会大面积误报（实测 28 项里 13 项失败，切回用户身份后只剩真实问题）。
+#
+# 默认不含任何额外能力：客户端已没有 WireGuard 设备列表页（那部分路由器的管理后台更合适），
+# /api/wireguard 只留给脚本/第三方用。真要给它权限，取消下面 AmbientCapabilities 的注释。
+[Unit]
+Description=AI Station daemon (workstation control plane)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=REPLACE_WITH_YOUR_USER
+Group=REPLACE_WITH_YOUR_USER
+Environment=HOME=/home/REPLACE_WITH_YOUR_USER
+# systemctl --user 需要它；UID 用 `id -u <你的用户>` 查
+Environment=XDG_RUNTIME_DIR=/run/user/REPLACE_WITH_YOUR_UID
+Environment=PATH=/home/REPLACE_WITH_YOUR_USER/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# 只为 /api/wireguard 才需要（界面不依赖它，默认关闭）：
+# AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+# CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+
+ExecStart=/usr/local/bin/ai-stationd
+Restart=on-failure
+RestartSec=3
+
+NoNewPrivileges=true
+# full 而不是 strict：用户的自检脚本/外部工具会写工作站自己的数据目录，
+# strict 会让整个文件系统只读（实测：自检写锁文件直接失败）
+ProtectSystem=full
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+
+[Install]
+WantedBy=multi-user.target
+
+# 只想省事也可以改成 root 跑，但要接受两点：
+#   · 自检里依赖用户会话的检查会失败（systemctl --user / XDG 运行时）
+#   · 需要显式注入 Environment=HOME=<用户家目录> 和 PATH，否则脚本找到不自己的命令

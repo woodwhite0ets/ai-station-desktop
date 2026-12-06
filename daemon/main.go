@@ -6,17 +6,22 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"regexp"
 	"runtime/debug"
 	"strconv"
@@ -24,6 +29,7 @@ import (
 	"syscall"
 	"time"
 
+	"ai-station-desktop/daemon/internal/actions"
 	"ai-station-desktop/daemon/internal/doctor"
 	"ai-station-desktop/daemon/internal/links"
 	"ai-station-desktop/daemon/internal/manifest"
@@ -113,12 +119,19 @@ func main() {
 	}
 
 	srv := newServer(cfg)
+	logSudoRuleSummary()
+	// 红线 5：每个动作都必须有一条能在体检里查到的依据，否则进程不该起来。
+	if err := srv.acts.SelfCheck(); err != nil {
+		log.Fatalf("动作目录自检失败: %v", err)
+	}
 	httpSrv := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           srv.routes(),
 		ReadHeaderTimeout: 10 * time.Second,
-		WriteTimeout:      60 * time.Second,
-		IdleTimeout:       120 * time.Second,
+		// 动作总预算 300 秒（契约 §11），写超时必须比它宽，否则长动作会被
+		// http.Server 提前掐断，前端只能看到连接被关掉。320 = 300 预算 + 20 秒余量。
+		WriteTimeout: 320 * time.Second,
+		IdleTimeout:  120 * time.Second,
 	}
 
 	log.Printf("ai-stationd %s 监听 %s（token=%s，配置=%s）", buildVersion(), cfg.Addr, maskToken(cfg.Token), displayPath(cfg.Path))
@@ -176,6 +189,8 @@ type server struct {
 	links    *links.Store
 	man      *manifest.Store
 	doctor   *doctor.Checker
+	// acts 是受控执行面（契约 §11）：argv 编译在二进制里，id 只做枚举查表。
+	acts *actions.Service
 }
 
 func newServer(cfg settings.Config) *server {
@@ -191,7 +206,7 @@ func newServer(cfg settings.Config) *server {
 		Discover:     &services.Discoverer{},
 	}
 	tools := &toolchain.Scanner{}
-	return &server{
+	s := &server{
 		cfg:      cfg,
 		sampler:  sampler,
 		svc:      loader,
@@ -203,6 +218,10 @@ func newServer(cfg settings.Config) *server {
 		tools:    tools,
 		doctor:   newDoctorChecker(cfg, tools),
 	}
+	// server 自己就是动作目录的体检来源：目录读缓存结论，执行后用 Recheck 重探。
+	s.acts = actions.New(cfg, s, nil)
+	s.acts.LogPath = filepath.Join(cfg.Dir(), "actions.log")
+	return s
 }
 
 // Close 释放后台采样。
@@ -215,6 +234,8 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("GET /api/services", s.handleServices)
 	mux.HandleFunc("GET /api/tools", s.handleTools)
 	mux.HandleFunc("GET /api/doctor", s.handleDoctor)
+	mux.HandleFunc("GET /api/actions", s.handleActions)
+	mux.HandleFunc("POST /api/actions/{id}/run", s.handleActionRun)
 	mux.HandleFunc("GET /api/wireguard", s.handleWireguard)
 	mux.HandleFunc("GET /api/selftest", s.handleSelftestGet)
 	mux.HandleFunc("POST /api/selftest/run", s.handleSelftestRun)
@@ -224,10 +245,138 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("PUT /api/links", s.handleLinksPut)
 	mux.HandleFunc("GET /api/manifest", s.handleManifestGet)
 	mux.HandleFunc("PUT /api/manifest", s.handleManifestPut)
-	return s.cors(s.auth(mux))
+	// 顺序：CORS（处理预检）→ 跨站守卫（所有非 GET/HEAD）→ 鉴权 → 路由。
+	// 守卫放在鉴权之前：跨站请求无论带不带 token 都先被拒，也不会泄露「token 对不对」。
+	return s.cors(s.sameOriginGuard(s.auth(mux)))
 }
 
 // ---------- 中间件 ----------
+
+// sameOriginGuard 是契约 §12 的跨站守卫：**所有非 GET/HEAD 请求**都要过。
+//
+// 判据按顺序（重点是别误伤正常客户端）：
+//  1. **有 body** 才要求 Content-Type: application/json（否则 415）。桌面端的
+//     runSelftest / restartService 都是无 body 的 POST，不能因为没带类型就被挡；
+//  2. Sec-Fetch-Site 存在时只允许 same-origin / none，cross-site / same-site → 403；
+//  3. Origin 存在时：null → 403；与请求自身 scheme://host 相同 → 放行（同源，不需要配置）；
+//     在 allowedOrigins 里 → 放行；其余 → 403。Origin 缺失（curl / 桌面端）→ 放行。
+//
+// GET/HEAD 不动：读接口没有副作用，预检与探活也依赖它们。
+func (s *server) sameOriginGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			next.ServeHTTP(w, r)
+			return
+		}
+		// 1) 只有真的带 body 才要求 JSON：跨站页面的「简单请求」一定带 body 且类型不是 JSON。
+		if hasRequestBody(r) {
+			if err := requireJSONContentType(r); err != nil {
+				writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{
+					"error":  err.Error(),
+					"detail": "带请求体的改状态接口只接受 Content-Type: application/json；跨站表单/简单请求一律 415。",
+				})
+				return
+			}
+		}
+		// 2) 浏览器新版本一定会带 Sec-Fetch-Site。
+		if site := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); site != "" {
+			switch site {
+			case "same-origin", "none":
+			default:
+				writeJSON(w, http.StatusForbidden, map[string]string{
+					"error":  "Sec-Fetch-Site 是 " + truncateHeader(site) + "：跨站页面不能触发改状态的请求",
+					"detail": "只接受同源页面（same-origin）或原生客户端（none / 无此头）的请求。",
+				})
+				return
+			}
+		}
+		// 3) Origin：同源放行（反代 / Web 预览不需要额外配置），其余看白名单。
+		for _, origin := range r.Header.Values("Origin") {
+			origin = strings.TrimSpace(origin)
+			if origin == "" {
+				continue
+			}
+			if err := s.checkOrigin(r, origin); err != nil {
+				writeJSON(w, http.StatusForbidden, map[string]string{
+					"error":  err.Error(),
+					"detail": "同源页面、allowedOrigins 里的来源，以及不带 Origin 的原生客户端（curl / 桌面端）才允许改状态。",
+				})
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// hasRequestBody 判断这次请求有没有请求体。
+// ContentLength > 0 或未知（chunked 的 -1）都算有；nil / http.NoBody / 0 算没有。
+func hasRequestBody(r *http.Request) bool {
+	if r.Body == nil || r.Body == http.NoBody {
+		return false
+	}
+	return r.ContentLength != 0
+}
+
+// checkOrigin 判一个 Origin 值能不能过。
+func (s *server) checkOrigin(r *http.Request, origin string) error {
+	if strings.EqualFold(origin, "null") {
+		return errors.New("Origin 是 null（沙箱 iframe）：不允许")
+	}
+	for _, allowed := range s.cfg.AllowedOrigins {
+		if sameOriginValue(allowed, origin) {
+			return nil
+		}
+	}
+	if sameOriginAsRequest(r, origin) {
+		return nil
+	}
+	return errors.New("Origin 不被允许：" + truncateHeader(origin))
+}
+
+// sameOriginValue 比较两个 Origin 字符串（忽略大小写与尾部斜杠）。
+func sameOriginValue(a, b string) bool {
+	norm := func(v string) string {
+		return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(v), "/"))
+	}
+	a, b = norm(a), norm(b)
+	return a != "" && a == b
+}
+
+// sameOriginAsRequest 判断 Origin 是否就是请求自身的 scheme://host（含端口）。
+//
+// 这样「同源网页 + 反代 / Web 预览」不需要把域名抄进 allowedOrigins 也能改状态；
+// 跨站页面拿不到这个 Origin（浏览器不允许 JS 伪造 Origin）。
+func sameOriginAsRequest(r *http.Request, origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if u.Path != "" && u.Path != "/" {
+		return false // Origin 不该带路径
+	}
+	if !strings.EqualFold(u.Host, strings.TrimSpace(r.Host)) {
+		return false
+	}
+	// scheme 能确定时必须一致：直连看 TLS，反代看 X-Forwarded-Proto。
+	if scheme, known := requestScheme(r); known {
+		return strings.EqualFold(u.Scheme, scheme)
+	}
+	return true
+}
+
+// requestScheme 判断浏览器看到的 scheme；判断不了时 known=false（例如普通 HTTP 直连又没转发头）。
+func requestScheme(r *http.Request) (string, bool) {
+	if r.TLS != nil {
+		return "https", true
+	}
+	if v := r.Header.Get("X-Forwarded-Proto"); v != "" {
+		first := strings.ToLower(strings.TrimSpace(strings.Split(v, ",")[0]))
+		if first == "http" || first == "https" {
+			return first, true
+		}
+	}
+	return "", false
+}
 
 // auth：设置 Token 时只认 Bearer；未设置时只允许回环地址访问（契约要求）。
 func (s *server) auth(next http.Handler) http.Handler {
@@ -391,13 +540,208 @@ func (s *server) handleTools(w http.ResponseWriter, r *http.Request) {
 // newDoctorChecker 装配体检器：只把工具扫描的**缓存读口**交给它，
 // doctor 因此不会产生子进程（契约 §10）。
 func newDoctorChecker(cfg settings.Config, tools *toolchain.Scanner) *doctor.Checker {
-	return &doctor.Checker{Cfg: cfg, Probes: doctor.Probes{CachedTools: tools.Cached}}
+	probes := doctor.Probes{
+		// 提权规则：应该长什么样由 internal/actions 渲染，能不能用由 `sudo -n -l` 自证。
+		// 这是 doctor 里唯一会跑子进程的一条（只读列举，参数固定）。
+		SudoRule: sudoRuleProbe,
+		SudoList: doctor.DefaultSudoList,
+	}
+	if tools != nil {
+		probes.CachedTools = tools.Cached
+	}
+	return &doctor.Checker{Cfg: cfg, Probes: probes}
+}
+
+// sudoRuleProbe 把 actions 的渲染结果翻成 doctor 要核对的快照。
+func sudoRuleProbe() (doctor.SudoRule, bool) {
+	rule, err := actions.RenderSudoRule(actions.Env{})
+	if err != nil {
+		return doctor.SudoRule{}, false
+	}
+	return doctor.SudoRule{
+		Path:     rule.Path,
+		Content:  rule.Content,
+		SHA256:   rule.SHA256,
+		Commands: rule.Commands,
+		Alias:    actions.SudoAlias,
+	}, true
+}
+
+// logSudoRuleSummary 把「我们期望的 sha256」打进启动日志：事后 sudo sha256sum 一比，
+// 就知道 /etc/sudoers.d/ai-stationd 有没有被人改过。能读到文件时顺带打实际值。
+func logSudoRuleSummary() {
+	rule, err := actions.RenderSudoRule(actions.Env{})
+	if err != nil {
+		log.Printf("提权规则：生成不出来（%v）", err)
+		return
+	}
+	log.Printf("提权规则 %s（%s）期望 sha256=%s，允许 %d 条固定命令", rule.Path, rule.Mode, rule.SHA256, len(rule.Commands))
+	b, readErr := os.ReadFile(rule.Path)
+	if readErr != nil {
+		log.Printf("提权规则：文件当前不可读（%v）——以工作站用户运行时它是 0440 root:root，属正常", readErr)
+		return
+	}
+	actual := sha256.Sum256(b)
+	if hex.EncodeToString(actual[:]) == rule.SHA256 {
+		log.Printf("提权规则：文件实际 sha256 与期望一致")
+		return
+	}
+	log.Printf("提权规则：文件实际 sha256=%x，与期望不一致（被改过，或二进制路径/主机名变了）", actual)
 }
 
 // handleDoctor 返回只读体检结果：只读文件 / /proc / PATH 与工具扫描缓存，
 // 不执行任何命令，也不触发扫描（契约 §10）。
 func (s *server) handleDoctor(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.doctor.Get())
+}
+
+// ---------- 受控执行面（契约 §11） ----------
+
+// handleActions 返回动作目录。只读：不产生子进程，也不重新探测体检。
+func (s *server) handleActions(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.acts.Catalog())
+}
+
+// handleActionRun 执行一个动作。判定顺序：中间件先做 415（Content-Type）/403（跨站守卫），
+// 进到 handler 之后是 404（查不到）→ 400（缺 confirm）→ 403（来源不是本机，在 actions.Run 里判）
+// → 409（有动作在跑 / 现在不能执行）→ 200（执行事实）。
+func (s *server) handleActionRun(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !actions.Known(id) {
+		writeJSON(w, http.StatusNotFound, map[string]string{
+			"error":  "没有这个动作：" + actions.TruncateForMessage(id),
+			"detail": "动作 id 只认契约 §11 表格里的七个常量，不接受任何其它取值。",
+		})
+		return
+	}
+	// 跨站三层守卫与 JSON 请求体校验已经在 sameOriginGuard 中间件里做完（契约 §12）。
+	body, err := readLimited(r, 4<<10)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var req struct {
+		Confirm bool `json:"confirm"`
+	}
+	if json.Unmarshal(body, &req) != nil || !req.Confirm {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error":  "缺少 confirm: true",
+			"detail": `改系统的动作要先在界面上二次确认；请求体只能是 {"confirm": true}。`,
+		})
+		return
+	}
+	// 动作不绑在请求 ctx 上：客户端断开（刷新、关标签）不许中断正在跑的 apt-get，
+	// 装到一半被杀比慢更危险。预算由 actions 自己的总/单步超时负责。
+	res, err := s.acts.Run(context.WithoutCancel(r.Context()), id, sourceOf(r))
+	if err != nil {
+		var f *actions.Failure
+		if errors.As(err, &f) {
+			writeJSON(w, f.Status, map[string]string{"error": f.Message, "detail": f.Detail})
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// sourceOf 把「这次请求到底是不是本机」拼出来：回环地址 + 没有代理头才算本机。
+//
+// 判据只看「有没有这个头」，不看值：Header.Get 只取第一个值，于是
+// 「首值为空 + 后续有值」和「纯空白值」都会穿过旧实现（实测能跑到 apt-get）。
+// 这里用 Values() 判存在性，多值、空值、空白值一律算代理转发。
+// 头名大小写不敏感（http.Header 已规范化）。
+func sourceOf(r *http.Request) actions.Source {
+	proxied := ""
+	for _, h := range []string{"X-Forwarded-For", "X-Real-IP", "Forwarded", "X-Client-IP", "True-Client-IP"} {
+		values := r.Header.Values(h)
+		if len(values) == 0 {
+			continue
+		}
+		proxied = h + " 存在（" + strconv.Itoa(len(values)) + " 个值）"
+		break
+	}
+	return actions.Source{Addr: r.RemoteAddr, Proxied: proxied}
+}
+
+// requireJSONContentType 是跨站防护的第一层：只认 application/json。
+func requireJSONContentType(r *http.Request) error {
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if ct == "" {
+		return errors.New("缺少 Content-Type")
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil || mediaType != "application/json" {
+		return errors.New("Content-Type 必须是 application/json（收到 " + truncateHeader(ct) + "）")
+	}
+	return nil
+}
+
+// truncateHeader 把调用方能控制的头值截短再回显（不放大响应体）。
+func truncateHeader(v string) string {
+	v = strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == '\t' {
+			return ' '
+		}
+		return r
+	}, v)
+	if len(v) > 64 {
+		return v[:64] + "…（已截断）"
+	}
+	if v == "" {
+		return "空值"
+	}
+	return v
+}
+
+// ---------- 动作目录的体检来源（actions.Verifier） ----------
+
+func snapshotOf(c doctor.Check) actions.CheckSnapshot {
+	return actions.CheckSnapshot{
+		ID: c.ID, Title: c.Title, Status: string(c.Status), Detail: c.Detail, Code: c.Code,
+	}
+}
+
+// Snapshots 返回缓存的体检结论：目录接口不为它重新探测。
+func (s *server) Snapshots() map[string]actions.CheckSnapshot {
+	out := map[string]actions.CheckSnapshot{}
+	if s.doctor == nil {
+		return out
+	}
+	for _, c := range s.doctor.Get().Checks {
+		out[c.ID] = snapshotOf(c)
+	}
+	return out
+}
+
+// CheckIDs 返回体检的全部 check id（启动断言：每个动作都要有一条体检依据）。
+func (s *server) CheckIDs() []string {
+	if s.doctor == nil {
+		return nil
+	}
+	res := s.doctor.Get()
+	ids := make([]string, 0, len(res.Checks))
+	for _, c := range res.Checks {
+		ids = append(ids, c.ID)
+	}
+	return ids
+}
+
+// Recheck 强制重探一条检查。cfg 非 nil 时按这份配置跑（刚写盘、daemon 还没重启），
+// 用一次性 checker，不改动正在服务的体检器。
+func (s *server) Recheck(id string, cfg *settings.Config) (actions.CheckSnapshot, bool) {
+	var res doctor.Result
+	if cfg != nil {
+		res = newDoctorChecker(*cfg, s.tools).Run()
+	} else if s.doctor != nil {
+		res = s.doctor.Run()
+	}
+	for _, c := range res.Checks {
+		if c.ID == id {
+			return snapshotOf(c), true
+		}
+	}
+	return actions.CheckSnapshot{}, false
 }
 
 func (s *server) handleWireguard(w http.ResponseWriter, r *http.Request) {
