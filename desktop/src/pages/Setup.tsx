@@ -3,6 +3,7 @@ import { Check, ChevronRight, Copy, Loader2, PlugZap, Server, X } from 'lucide-r
 import { PixelMark } from '../boot/PixelMark'
 import { StationClient, loadSettings, saveSettings, type Settings } from '../api/client'
 import { isTauri } from '../lib/tauri'
+import { explainFailure, type Guidance } from '../api/failures'
 import type { Health, LinksFile, ServiceItem } from '../api/types'
 
 /* ============================================================
@@ -70,7 +71,7 @@ export function SetupWizard({ onFinish }: { onFinish: () => void }) {
   const [testing, setTesting] = useState(false)
   const [health, setHealth] = useState<Health | null>(null)
   const [services, setServices] = useState<ServiceItem[]>([])
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<Guidance | null>(null)
 
   const [showNewMachine, setShowNewMachine] = useState(false)
   const [copied, setCopied] = useState(false)
@@ -128,7 +129,12 @@ export function SetupWizard({ onFinish }: { onFinish: () => void }) {
       setPicked({})
       setExisting(l ? l.groups.reduce((n, g) => n + g.items.length, 0) : 0)
     } catch (err) {
-      setError(err instanceof Error ? err.message : '连接失败')
+      setError(
+        explainFailure(err, {
+          baseUrl: mode === 'same-origin' ? '' : customUrl.trim(),
+          pageProtocol: typeof window !== 'undefined' ? window.location.protocol : undefined,
+        }),
+      )
     } finally {
       setTesting(false)
     }
@@ -181,7 +187,12 @@ export function SetupWizard({ onFinish }: { onFinish: () => void }) {
       setSaved(items.length)
       setStep('done')
     } catch (err) {
-      setError(err instanceof Error ? err.message : '写入失败')
+      setError(
+        explainFailure(err, {
+          baseUrl: mode === 'same-origin' ? '' : customUrl.trim(),
+          pageProtocol: typeof window !== 'undefined' ? window.location.protocol : undefined,
+        }),
+      )
     } finally {
       setSaving(false)
     }
@@ -321,10 +332,37 @@ export function SetupWizard({ onFinish }: { onFinish: () => void }) {
               {error ? (
                 <span className="flex items-center gap-1.5">
                   <X size={12} className="text-err" />
-                  <span className="mono text-[11px] text-err">{error}</span>
+                  <span className="text-[12px] text-err">{error.title}</span>
                 </span>
               ) : null}
             </div>
+
+            {error ? (
+              <div className="mt-3 border border-err/40 bg-err-dim px-3 py-2.5">
+                <p className="text-[12.5px] text-err">{error.title}</p>
+                <ul className="mt-1.5 space-y-1">
+                  {error.hints.map((h) => (
+                    <li key={h} className="mono text-[10.5px] leading-relaxed text-muted">
+                      · {h}
+                    </li>
+                  ))}
+                </ul>
+                {error.command ? (
+                  <div className="mt-2 flex items-center gap-2">
+                    <code className="mono min-w-0 flex-1 overflow-x-auto border border-line bg-ground px-2 py-1 text-[10px] text-accent">
+                      {error.command}
+                    </code>
+                    <button
+                      className="cut border border-line-2 px-2 py-0.5 text-muted hover:border-line-3 hover:text-ink"
+                      title="复制命令"
+                      onClick={() => void navigator.clipboard?.writeText(error.command ?? '')}
+                    >
+                      <Copy size={10} />
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
 
             {/* 新机器引导：这台机器还没有工作站时，一条命令把它变成工作站 */}
             <div className="mt-4 border border-line bg-panel-2/40">
@@ -460,7 +498,7 @@ just release-daemon`}
               )}
             </div>
 
-            {error ? <p className="mono mt-3 text-[11px] text-err">{error}</p> : null}
+            {error ? <p className="mono mt-3 text-[11px] text-err">{error.title}</p> : null}
 
             <div className="mt-4 flex items-center justify-between border-t border-line pt-3">
               <button onClick={() => setStep('done')} className="meta underline-offset-4 hover:text-muted hover:underline">

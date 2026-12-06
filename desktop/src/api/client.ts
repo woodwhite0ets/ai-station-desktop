@@ -52,6 +52,24 @@ export function saveSettings(s: Settings) {
   localStorage.setItem(SETTINGS_KEY, JSON.stringify(s))
 }
 
+/* 可达性探测：跨域 404/401 没有 CORS 头时，fetch 只会报 "Failed to fetch"，
+   和真正的「连不上」混在一起。用 no-cors 再试一次：能拿到响应（哪怕不透明）
+   就说明主机可达，问题在接口/CORS，而不是网络。 */
+async function reachableNoCors(url: string): Promise<boolean> {
+  try {
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => controller.abort(), 3000)
+    try {
+      await fetch(url, { mode: 'no-cors', cache: 'no-store', signal: controller.signal })
+      return true
+    } finally {
+      window.clearTimeout(timer)
+    }
+  } catch {
+    return false
+  }
+}
+
 export class ApiError extends Error {
   constructor(
     message: string,
@@ -78,8 +96,19 @@ export class StationClient {
       if (!base && isTauri) {
         throw new ApiError('安装版还没填工作站地址：设置里填 https://你的域名 或 http://内网IP:端口', 0)
       }
+      // https 页面调 http 接口会被浏览器当混合内容拦掉，提前说清楚
+      if (
+        !isTauri &&
+        typeof window !== 'undefined' &&
+        window.location.protocol === 'https:' &&
+        base.startsWith('http://')
+      ) {
+        throw new ApiError(`混合内容被拦：当前页面是 https，接口是 http（${base}）`, 0)
+      }
       // Tauri 外壳里用 Rust 侧请求（http 插件）：daemon 不需要为桌面端开放任何 Origin。
-      const res = isTauri
+      let res: Response
+      try {
+        res = isTauri
         ? await Promise.race([
             nativeFetch(`${base}${path}`, { ...init, headers }),
             new Promise<never>((_, reject) =>
@@ -91,6 +120,18 @@ export class StationClient {
             headers,
             signal: controller.signal,
           })
+      } catch (err) {
+        const msg = err instanceof Error ? err.message.toLowerCase() : ''
+        const aborted = err instanceof Error && (err.name === 'AbortError' || msg.includes('超时'))
+        // 浏览器里跨域探测一下：可达但读不到 → 不是 daemon / 缺 CORS
+        if (!isTauri && !aborted) {
+          const target = `${base}${path}`
+          if (await reachableNoCors(target)) {
+            throw new ApiError('目标可达，但没有返回可读的 API 响应（可能不是 daemon，或缺少 CORS 头）', 0)
+          }
+        }
+        throw err
+      }
       if (!res.ok) {
         let message = `HTTP ${res.status}`
         try {

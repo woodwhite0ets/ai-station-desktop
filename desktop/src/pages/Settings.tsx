@@ -3,6 +3,7 @@ import { Plus, Trash2 } from 'lucide-react'
 import { PageHead, Panel } from '../components/Panel'
 import { StatusDot, type DotState } from '../components/StatusDot'
 import { loadSettings, saveSettings, StationClient, type Settings } from '../api/client'
+import { explainFailure, type Guidance } from '../api/failures'
 import { getAutostart, isTauri, setAutostart } from '../lib/tauri'
 import {
   activeStationId,
@@ -21,7 +22,7 @@ export function SettingsPage({
   onRerunSetup: () => void
 }) {
   const [form, setForm] = useState<Settings>(loadSettings())
-  const [test, setTest] = useState<{ state: DotState; message: string } | null>(null)
+  const [test, setTest] = useState<{ state: DotState; guidance?: Guidance; message: string } | null>(null)
   const [testing, setTesting] = useState(false)
   const [autostart, setAutostartState] = useState(false)
   const [stations, setStations] = useState<Station[]>([])
@@ -78,7 +79,11 @@ export function SettingsPage({
       const health = await new StationClient({ ...form, forceMock: false }).health()
       setTest({ state: 'ok', message: `连通 · ${health.hostname} · v${health.version}` })
     } catch (err) {
-      setTest({ state: 'fail', message: err instanceof Error ? err.message : '连接失败' })
+      const g = explainFailure(err, {
+        baseUrl: form.baseUrl.trim(),
+        pageProtocol: typeof window !== 'undefined' ? window.location.protocol : undefined,
+      })
+      setTest({ state: 'fail', message: g.title, guidance: g })
     } finally {
       setTesting(false)
     }
@@ -170,6 +175,23 @@ export function SettingsPage({
                 </span>
               ) : null}
             </div>
+
+            {test?.guidance ? (
+              <div className="border border-err/40 bg-err-dim px-3 py-2.5">
+                <ul className="space-y-1">
+                  {test.guidance.hints.map((h) => (
+                    <li key={h} className="mono text-[10.5px] leading-relaxed text-muted">
+                      · {h}
+                    </li>
+                  ))}
+                </ul>
+                {test.guidance.command ? (
+                  <code className="mono mt-2 block overflow-x-auto border border-line bg-ground px-2 py-1 text-[10px] text-accent">
+                    {test.guidance.command}
+                  </code>
+                ) : null}
+              </div>
+            ) : null}
           </div>
         </Panel>
 
