@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "open-webui",
+  "title": "网页对话界面（Open WebUI）",
+  "kind": "docker",
+  "desc": "浏览器打开就能聊，不装桌面端也能用；适配「先跑通再装工作台」的人，也是 orca 档之外最常见的搭配。",
+  "requiresRoot": true,
+  "sizeMB": 800,
+  "ports": [8080],
+  "dependsOn": ["litellm"],
+  "detect": { "container": "open-webui", "port": 8080 },
+  "install": [
+    { "installer": "docker-image", "image": "ghcr.io/open-webui/open-webui:main", "container": "open-webui", "ports": ["8080:8080"], "volumes": ["open-webui-data:/app/backend/data"], "restart": "unless-stopped", "notes": "OPENAI_API_BASE_URL 指向 litellm:4000/v1，M6 生成。" }
+  ],
+  "verify": [ { "kind": "tcp", "port": 8080 } ],
+  "notes": "可选组件：用 Orca 当工作台的人不需要它，前端里默认不勾。",
+  "uninstall": { "installer": "docker-image", "container": "open-webui", "volumes": ["open-webui-data"] }
+}

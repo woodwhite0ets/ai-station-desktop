@@ -6,6 +6,11 @@
 
 **一个 Windows 11 原生的「工作站控制中心」，加一个约 7 MB 的 Linux 守护进程。** 桌面端是 Tauri 2 + React + Tailwind，守护进程 `ai-stationd` 是单文件静态二进制，零运行时依赖。
 
+**装配这一层（M5 只读版）**：`ai-stationd stack plan` 把「一台干净 Linux 该装哪些组件」摊开成有序计划——
+默认档 `orca`（Orca host + Ollama + Qdrant，可选 LiteLLM / Caddy / restic），`ai-stationd stack status`
+如实报每个组件现在装没装。配方是数据不是脚本（installer 只有五种枚举），怎么搭配见
+[`docs/STACK-CONTRACT.md`](docs/STACK-CONTRACT.md)；真的按计划装（`apply`）是下一步 M6。
+
 **它解决一件很具体的事**：家里或办公室那台常开的 Linux 上跑着一堆东西（SSH、容器、模型网关、知识库、反向代理……），你想知道「谁在线、还剩多少磁盘、昨天那次自检过没过、nginx 最近报什么错」时，得挨个 `ssh` 上去敲 `systemctl` / `docker ps` / `journalctl`。这个项目把它们收进一个窗口。
 
 **跑起来长这样**：装完客户端，向导里填地址和令牌，总览页显示多站条（连了几台、谁在线）、CPU/内存/磁盘水位、服务矩阵、AI 工具就绪面板；点任意服务看最近日志，按白名单重启。

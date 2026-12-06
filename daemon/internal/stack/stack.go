@@ -1,0 +1,501 @@
+// Package stack 读「装配配方」并算出装配计划。
+//
+// 这一版只做两件事：把配方档位渲染成逐步计划（plan），以及如实探测每个组件的
+// 安装状态（status）。**不执行任何安装动作** —— 执行面属于下一个里程碑，
+// 由受控执行器逐条走白名单 installer，不接受任何 shell 字符串。
+//
+// 配方是数据，不是脚本：installer 是枚举（package / release-binary /
+// docker-image / paths / manual），参数是结构化的。用户可以在自己的目录放
+// 配方来「搭配其他项目」，daemon 只校验与渲染，不因为读到新文件就获得新能力。
+package stack
+
+import (
+	"embed"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+//go:embed assets/recipes/*.json assets/recipes/stacks/*.json
+var builtin embed.FS
+
+// schemaVersion 是配方文件格式版本。不认识的版本直接拒绝，不猜。
+const schemaVersion = 1
+
+// 合法的组件形态。
+const (
+	KindSystem = "system"
+	KindUser   = "user"
+	KindDocker = "docker"
+	KindBinary = "binary"
+)
+
+// 合法的安装器枚举。新增一种就等于新增一段要审的代码，所以这张表要短。
+const (
+	InstallerPackage       = "package"
+	InstallerReleaseBinary = "release-binary"
+	InstallerDockerImage   = "docker-image"
+	InstallerPaths         = "paths"
+	InstallerManual        = "manual"
+)
+
+// Recipe 是一个组件的装配配方。
+type Recipe struct {
+	SchemaVersion int      `json:"schemaVersion"`
+	ID            string   `json:"id"`
+	Title         string   `json:"title"`
+	Kind          string   `json:"kind"`
+	Desc          string   `json:"desc"`
+	RequiresRoot  bool     `json:"requiresRoot"`
+	SizeMB        int      `json:"sizeMB"`
+	Ports         []int    `json:"ports"`
+	DependsOn     []string `json:"dependsOn"`
+	Detect        Detect   `json:"detect"`
+	Install       []Step   `json:"install"`
+	Verify        []Check  `json:"verify"`
+	Notes         string   `json:"notes"`
+	Uninstall     *Step    `json:"uninstall"`
+}
+
+// Detect 说清「怎么判断它已经在本机上了」。四条依据可以任意组合，至少给一条。
+type Detect struct {
+	Binary      string   `json:"binary"`
+	VersionArgs []string `json:"versionArgs"`
+	Unit        string   `json:"unit"`
+	UnitScope   string   `json:"unitScope"` // system（默认）| user
+	Container   string   `json:"container"`
+	Port        int      `json:"port"`
+}
+
+// Step 是一条安装（或卸载）动作。字段按 installer 种类取用，不做自由文本。
+type Step struct {
+	Installer string `json:"installer"`
+
+	// package
+	Apt    string `json:"apt"`
+	Dnf    string `json:"dnf"`
+	Pacman string `json:"pacman"`
+
+	// release-binary
+	Repo        string            `json:"repo"`
+	Asset       string            `json:"asset"`
+	ArchMap     map[string]string `json:"archMap"`
+	SHA256Asset string            `json:"sha256Asset"`
+	Format      string            `json:"format"`
+	ExtractTo   string            `json:"extractTo"`
+	Link        string            `json:"link"`
+
+	// docker-image
+	Image     string   `json:"image"`
+	Container string   `json:"container"`
+	Ports     []string `json:"ports"`
+	Volumes   []string `json:"volumes"`
+	Restart   string   `json:"restart"`
+
+	// paths
+	Paths []string `json:"paths"`
+
+	// manual / 通用说明
+	Doc   string `json:"doc"`
+	Why   string `json:"why"`
+	Notes string `json:"notes"`
+}
+
+// Check 是验收判据。装配完成的定义是「验收过了」，不是「命令返回 0」。
+type Check struct {
+	Kind         string   `json:"kind"` // tcp | http | command
+	Port         int      `json:"port"`
+	URL          string   `json:"url"`
+	ExpectStatus int      `json:"expectStatus"`
+	BodyContains string   `json:"bodyContains"`
+	Argv         []string `json:"argv"`
+	ExpectExit   int      `json:"expectExit"`
+}
+
+// Component 是档位里的一行：组件 + 角色（必须装 / 建议装 / 可选）。
+type Component struct {
+	ID   string `json:"id"`
+	Role string `json:"role"`
+}
+
+// Stack 是一个档位的组件清单。顺序即偏好顺序，依赖关系由 dependsOn 决定。
+type Stack struct {
+	SchemaVersion int         `json:"schemaVersion"`
+	ID            string      `json:"id"`
+	Title         string      `json:"title"`
+	Desc          string      `json:"desc"`
+	Components    []Component `json:"components"`
+}
+
+// Set 是一次加载的结果：可以同时包含内置配方与用户目录里的配方。
+type Set struct {
+	Recipes map[string]*Recipe
+	Stacks  map[string]*Stack
+	Sources []string
+}
+
+// ValidationError 逐条指出第一个不合规的地方，便于用户对照修。
+type ValidationError struct {
+	File  string
+	Field string
+	Msg   string
+}
+
+func (e *ValidationError) Error() string {
+	return fmt.Sprintf("%s: %s %s", e.File, e.Field, e.Msg)
+}
+
+var (
+	idPattern    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
+	repoPattern  = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`)
+	portMapRegex = regexp.MustCompile(`^\d{1,5}:\d{1,5}$`)
+)
+
+// Load 先读内置配方，再按顺序读用户目录（同 id 覆盖内置），最后统一校验。
+// 用户目录不存在不算错误——「没装额外的配方」是常态。
+func Load(userDirs ...string) (*Set, error) {
+	set := &Set{Recipes: map[string]*Recipe{}, Stacks: map[string]*Stack{}}
+	if err := set.loadFS(builtin, "assets/recipes", "内置"); err != nil {
+		return nil, err
+	}
+	for _, dir := range userDirs {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			continue
+		}
+		if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+			return nil, fmt.Errorf("配方目录不可用：%s", dir)
+		}
+		if err := set.loadDir(dir); err != nil {
+			return nil, err
+		}
+	}
+	if err := set.validate(); err != nil {
+		return nil, err
+	}
+	return set, nil
+}
+
+func (s *Set) loadFS(fsys fs.FS, dir, label string) error {
+	return fs.WalkDir(fsys, dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".json") {
+			return err
+		}
+		b, err := fs.ReadFile(fsys, path)
+		if err != nil {
+			return err
+		}
+		name := filepath.Base(path)
+		isStack := strings.Contains(filepath.ToSlash(path), "/stacks/")
+		if err := s.addBytes(label+":"+name, b, isStack); err != nil {
+			return err
+		}
+		return nil
+	})
+}
+
+func (s *Set) loadDir(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			return err
+		}
+		if err := s.addBytes(filepath.Join(dir, e.Name()), b, false); err != nil {
+			return err
+		}
+	}
+	// 档位固定放在 <dir>/stacks/ 下，和内置配方同构
+	stacksDir := filepath.Join(dir, "stacks")
+	sentries, err := os.ReadDir(stacksDir)
+	if err != nil {
+		return nil // 没有 stacks 目录是正常的：用户只加了组件配方
+	}
+	for _, se := range sentries {
+		if se.IsDir() || !strings.HasSuffix(se.Name(), ".json") {
+			continue
+		}
+		sb, err := os.ReadFile(filepath.Join(stacksDir, se.Name()))
+		if err != nil {
+			return err
+		}
+		if err := s.addBytes(filepath.Join(stacksDir, se.Name()), sb, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Set) addBytes(file string, b []byte, isStack bool) error {
+	if isStack {
+		var st Stack
+		if err := json.Unmarshal(b, &st); err != nil {
+			return &ValidationError{File: file, Field: "json", Msg: err.Error()}
+		}
+		if st.SchemaVersion != schemaVersion {
+			return &ValidationError{File: file, Field: "schemaVersion", Msg: fmt.Sprintf("只认 %d，实际 %d", schemaVersion, st.SchemaVersion)}
+		}
+		s.Stacks[st.ID] = &st
+		return nil
+	}
+	var r Recipe
+	if err := json.Unmarshal(b, &r); err != nil {
+		return &ValidationError{File: file, Field: "json", Msg: err.Error()}
+	}
+	if r.SchemaVersion != schemaVersion {
+		return &ValidationError{File: file, Field: "schemaVersion", Msg: fmt.Sprintf("只认 %d，实际 %d", schemaVersion, r.SchemaVersion)}
+	}
+	s.Recipes[r.ID] = &r
+	return nil
+}
+
+func (s *Set) validate() error {
+	ids := make([]string, 0, len(s.Recipes))
+	for id := range s.Recipes {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if err := s.Recipes[id].validate(); err != nil {
+			return err
+		}
+	}
+	for _, id := range ids {
+		for _, dep := range s.Recipes[id].DependsOn {
+			if _, ok := s.Recipes[dep]; !ok {
+				return &ValidationError{File: id, Field: "dependsOn", Msg: "引用了不存在的组件 " + dep}
+			}
+		}
+	}
+	if err := s.checkCycles(); err != nil {
+		return err
+	}
+
+	stackIDs := make([]string, 0, len(s.Stacks))
+	for id := range s.Stacks {
+		stackIDs = append(stackIDs, id)
+	}
+	sort.Strings(stackIDs)
+	for _, id := range stackIDs {
+		st := s.Stacks[id]
+		if !idPattern.MatchString(st.ID) {
+			return &ValidationError{File: id, Field: "id", Msg: "只允许小写字母、数字和连字符"}
+		}
+		if strings.TrimSpace(st.Title) == "" {
+			return &ValidationError{File: id, Field: "title", Msg: "不能为空"}
+		}
+		if len(st.Components) == 0 {
+			return &ValidationError{File: id, Field: "components", Msg: "至少要有一个组件"}
+		}
+		seen := map[string]bool{}
+		for _, c := range st.Components {
+			if _, ok := s.Recipes[c.ID]; !ok {
+				return &ValidationError{File: id, Field: "components", Msg: "引用了不存在的组件 " + c.ID}
+			}
+			if seen[c.ID] {
+				return &ValidationError{File: id, Field: "components", Msg: "组件重复 " + c.ID}
+			}
+			seen[c.ID] = true
+			switch c.Role {
+			case "required", "recommended", "optional":
+			default:
+				return &ValidationError{File: id, Field: "components." + c.ID + ".role", Msg: "只能是 required / recommended / optional"}
+			}
+		}
+	}
+	if len(s.Stacks) == 0 {
+		return &ValidationError{File: "内置", Field: "stacks", Msg: "一个档位都没有"}
+	}
+	return nil
+}
+
+func (r *Recipe) validate() error {
+	file := r.ID
+	if !idPattern.MatchString(r.ID) {
+		return &ValidationError{File: file, Field: "id", Msg: "只允许小写字母、数字和连字符（1–40 字符）"}
+	}
+	if strings.TrimSpace(r.Title) == "" {
+		return &ValidationError{File: file, Field: "title", Msg: "不能为空"}
+	}
+	switch r.Kind {
+	case KindSystem, KindUser, KindDocker, KindBinary:
+	default:
+		return &ValidationError{File: file, Field: "kind", Msg: "只能是 system / user / docker / binary"}
+	}
+	seenPort := map[int]bool{}
+	for _, p := range r.Ports {
+		if p < 1 || p > 65535 || seenPort[p] {
+			return &ValidationError{File: file, Field: "ports", Msg: fmt.Sprintf("端口非法或重复：%d", p)}
+		}
+		seenPort[p] = true
+	}
+	for _, dep := range r.DependsOn {
+		if dep == r.ID {
+			return &ValidationError{File: file, Field: "dependsOn", Msg: "不能依赖自己"}
+		}
+	}
+	if !r.Detect.any() {
+		return &ValidationError{File: file, Field: "detect", Msg: "至少给一条判据（binary / unit / container / port）"}
+	}
+	if r.Detect.Unit != "" {
+		switch r.Detect.UnitScope {
+		case "", "system", "user":
+		default:
+			return &ValidationError{File: file, Field: "detect.unitScope", Msg: "只能是 system 或 user"}
+		}
+	}
+	if len(r.Install) == 0 {
+		return &ValidationError{File: file, Field: "install", Msg: "至少要有一条安装步骤（没有无人值守方式时写 manual）"}
+	}
+	for i := range r.Install {
+		if err := r.Install[i].validate(fmt.Sprintf("install[%d]", i), true); err != nil {
+			return &ValidationError{File: file, Field: err.Field, Msg: err.Msg}
+		}
+	}
+	if len(r.Verify) == 0 {
+		return &ValidationError{File: file, Field: "verify", Msg: "至少要有一条验收判据"}
+	}
+	for i, c := range r.Verify {
+		if err := c.validate(); err != nil {
+			return &ValidationError{File: file, Field: fmt.Sprintf("verify[%d]", i), Msg: err.Msg}
+		}
+	}
+	if r.Uninstall != nil {
+		if err := r.Uninstall.validate("uninstall", false); err != nil {
+			return &ValidationError{File: file, Field: err.Field, Msg: err.Msg}
+		}
+	}
+	return nil
+}
+
+func (d Detect) any() bool {
+	return d.Binary != "" || d.Unit != "" || d.Container != "" || d.Port != 0
+}
+
+func (c Check) validate() *ValidationError {
+	switch c.Kind {
+	case "tcp":
+		if c.Port < 1 || c.Port > 65535 {
+			return &ValidationError{Field: "kind", Msg: "tcp 判据要带合法端口"}
+		}
+	case "http":
+		if !strings.HasPrefix(c.URL, "http://") && !strings.HasPrefix(c.URL, "https://") {
+			return &ValidationError{Field: "kind", Msg: "http 判据的 url 必须以 http:// 或 https:// 开头"}
+		}
+		if c.ExpectStatus < 100 || c.ExpectStatus > 599 {
+			return &ValidationError{Field: "kind", Msg: "http 判据要带合法 expectStatus"}
+		}
+	case "command":
+		if len(c.Argv) == 0 {
+			return &ValidationError{Field: "kind", Msg: "command 判据要带 argv"}
+		}
+	default:
+		return &ValidationError{Field: "kind", Msg: "只能是 tcp / http / command"}
+	}
+	return nil
+}
+
+func (s Step) validate(field string, needImage bool) *ValidationError {
+	switch s.Installer {
+	case InstallerPackage:
+		if s.Apt == "" && s.Dnf == "" && s.Pacman == "" {
+			return &ValidationError{Field: field, Msg: "package 至少要给 apt / dnf / pacman 之一的包名"}
+		}
+	case InstallerReleaseBinary:
+		if !repoPattern.MatchString(s.Repo) {
+			return &ValidationError{Field: field, Msg: "repo 必须形如 owner/name"}
+		}
+		if !strings.Contains(s.Asset, "{arch}") {
+			return &ValidationError{Field: field, Msg: "asset 必须含 {arch} 占位符，按架构取资产"}
+		}
+		if s.ArchMap["amd64"] == "" || s.ArchMap["arm64"] == "" {
+			return &ValidationError{Field: field, Msg: "archMap 必须覆盖 amd64 与 arm64"}
+		}
+		switch s.Format {
+		case "bin", "tar.gz", "tar.zst", "tar.xz":
+		default:
+			return &ValidationError{Field: field, Msg: "format 只能是 bin / tar.gz / tar.zst / tar.xz"}
+		}
+	case InstallerDockerImage:
+		if s.Container == "" || (needImage && s.Image == "") {
+			return &ValidationError{Field: field, Msg: "docker-image 要带 container（-p 与 inspect 用的名字）；安装时还要 image"}
+		}
+		for _, p := range s.Ports {
+			if !portMapRegex.MatchString(p) {
+				return &ValidationError{Field: field, Msg: "docker 端口映射要写成 host:container，实际 " + p}
+			}
+		}
+	case InstallerPaths:
+		if len(s.Paths) == 0 {
+			return &ValidationError{Field: field, Msg: "paths 要给出要删的路径"}
+		}
+	case InstallerManual:
+		if s.Doc == "" && s.Why == "" {
+			return &ValidationError{Field: field, Msg: "manual 要给出处（doc）或原因（why），不能空着"}
+		}
+	default:
+		return &ValidationError{Field: field, Msg: "installer 只能是 package / release-binary / docker-image / paths / manual"}
+	}
+	return nil
+}
+
+func (s *Set) checkCycles() error {
+	const (
+		white = 0
+		gray  = 1
+		black = 2
+	)
+	color := map[string]int{}
+	var walk func(id string) error
+	walk = func(id string) error {
+		switch color[id] {
+		case gray:
+			return &ValidationError{File: id, Field: "dependsOn", Msg: "依赖成环"}
+		case black:
+			return nil
+		}
+		color[id] = gray
+		for _, dep := range s.Recipes[id].DependsOn {
+			if err := walk(dep); err != nil {
+				return err
+			}
+		}
+		color[id] = black
+		return nil
+	}
+	ids := make([]string, 0, len(s.Recipes))
+	for id := range s.Recipes {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if err := walk(id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// StackIDs 返回所有档位 id（排序后），供 CLI 列举。
+func (s *Set) StackIDs() []string {
+	ids := make([]string, 0, len(s.Stacks))
+	for id := range s.Stacks {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// DefaultStackID 是产品默认档：orca。
+const DefaultStackID = "orca"
