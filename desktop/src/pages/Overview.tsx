@@ -2,6 +2,9 @@ import { useState } from 'react'
 import { Activity, ArrowUpRight } from 'lucide-react'
 import type { ServiceItem } from '../api/types'
 import { ServiceDrawer } from '../components/ServiceDrawer'
+import { FleetStrip } from '../components/FleetStrip'
+import type { Station } from '../lib/stations'
+import type { FleetRow } from '../lib/useFleet'
 import type { LinksFile, Overview as OverviewData, ServicesResponse } from '../api/types'
 import type { LinkProbe } from '../lib/useLinkHealth'
 import { MetricRing, ReadoutBar } from '../components/MetricRing'
@@ -18,6 +21,7 @@ export function OverviewPage({
   mode,
   probes,
   onSaveLinks,
+  fleet,
 }: {
   overview: OverviewData
   services: ServicesResponse
@@ -25,6 +29,15 @@ export function OverviewPage({
   mode: 'live' | 'mock' | 'local'
   probes: Record<string, LinkProbe>
   onSaveLinks: (next: LinksFile) => void
+  fleet: {
+    rows: FleetRow[]
+    online: number
+    refreshing: boolean
+    activeId: string | null
+    onRefresh: () => void
+    onSwitch: (station: Station) => void
+    onSelftestAll: () => void
+  }
 }) {
   const [opened, setOpened] = useState<ServiceItem | null>(null)
   const { cpu, memory, disks, summary } = overview
@@ -58,6 +71,16 @@ export function OverviewPage({
           </p>
         </div>
       ) : null}
+
+      <FleetStrip
+        rows={fleet.rows}
+        online={fleet.online}
+        refreshing={fleet.refreshing}
+        activeId={fleet.activeId}
+        onRefresh={fleet.onRefresh}
+        onSwitch={fleet.onSwitch}
+        onSelftestAll={fleet.onSelftestAll}
+      />
 
       <QuickLinks
         links={links}

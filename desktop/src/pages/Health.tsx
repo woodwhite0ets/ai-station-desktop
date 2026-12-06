@@ -88,18 +88,12 @@ export function HealthPage({
           </div>
         </Panel>
 
-        <Panel index="02" title="备份与恢复" unit="BACKUP" bodyClassName="py-3">
+        <div className="crop relative border border-line bg-panel px-4 py-4">
+          <p className="meta mb-2">备份与恢复</p>
           {backupCases.length === 0 ? (
-            <div className="flex flex-col items-center gap-2 py-8 text-center">
-              <CircleDashed size={18} className="text-line-3" strokeWidth={1.4} />
-              <p className="text-[12px] text-faint">
-                本次自检没有备份相关用例
-                <br />
-                <span className="mono text-[10.5px] text-line-3">
-                  在自检脚本里加一条「备份产物新鲜 / 恢复演练」即可自动出现在这里
-                </span>
-              </p>
-            </div>
+            <p className="text-[12px] leading-relaxed text-faint">
+              本次自检没有备份相关用例。在自检脚本里加一条「备份产物新鲜 / 恢复演练」即可自动出现在这里。
+            </p>
           ) : (
             <ul className="space-y-2">
               {backupCases.map((c) => (
@@ -115,10 +109,10 @@ export function HealthPage({
               ))}
             </ul>
           )}
-          <p className="meta mt-4 border-t border-line pt-3 leading-relaxed">
-            3-2-1 口径：每日增备 + 每周归档 + 异地加密副本，每周做一次恢复演练，演练失败等同备份失败。
+          <p className="meta mt-3 border-t border-line pt-2 leading-relaxed">
+            3-2-1 口径：每日增备 + 每周归档 + 异地加密副本；每周做一次恢复演练，演练失败等同备份失败。
           </p>
-        </Panel>
+        </div>
       </div>
     </div>
   )

@@ -6,9 +6,7 @@ import { useLinkHealth } from './lib/useLinkHealth'
 import { loadStations, activeStationId, switchStation } from './lib/stations'
 import { useFleet } from './lib/useFleet'
 import { OverviewPage } from './pages/Overview'
-import { FleetPage } from './pages/Fleet'
 import { NetworkPage } from './pages/Network'
-import { ProjectsPage } from './pages/Projects'
 import { HealthPage } from './pages/Health'
 import { SettingsPage } from './pages/Settings'
 import { SetupWizard, clearSetupDone, isSetupNeeded } from './pages/Setup'
@@ -140,27 +138,22 @@ export default function App() {
               mode={station.mode}
               probes={probes}
               onSaveLinks={(next) => void station.saveLinks(next)}
-            />
-          ) : null}
-          {page === 'fleet' ? (
-            <FleetPage
-              rows={fleet.rows}
-              online={fleet.online}
-              refreshing={fleet.refreshing}
-              activeId={activeStation}
-              onRefresh={() => void fleet.refresh()}
-              onSwitch={(st) => {
-                switchStation(st)
-                setActiveStation(st.id)
-                void station.refresh()
-                setPage('overview')
+              fleet={{
+                rows: fleet.rows,
+                online: fleet.online,
+                refreshing: fleet.refreshing,
+                activeId: activeStation,
+                onRefresh: () => void fleet.refresh(),
+                onSwitch: (st) => {
+                  switchStation(st)
+                  setActiveStation(st.id)
+                  void station.refresh()
+                },
+                onSelftestAll: () => void fleet.runSelftest(),
               }}
-              onSelftest={(id) => void fleet.runSelftest(id)}
-              onSelftestAll={() => void fleet.runSelftest()}
             />
           ) : null}
           {page === 'network' ? <NetworkPage wireguard={station.wireguard} /> : null}
-          {page === 'projects' ? <ProjectsPage /> : null}
           {page === 'health' ? (
             <HealthPage selftest={station.selftest} onRun={() => void runSelftest()} running={runningSelftest} />
           ) : null}

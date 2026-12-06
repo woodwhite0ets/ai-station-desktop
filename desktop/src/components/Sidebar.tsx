@@ -1,19 +1,15 @@
-import {
-  FolderGit2, Layers, LayoutDashboard, Network, RefreshCw, Settings2, ShieldCheck,
-} from 'lucide-react'
+import { LayoutDashboard, Network, RefreshCw, Settings2, ShieldCheck } from 'lucide-react'
 import { PixelMark } from '../boot/PixelMark'
 import { StatusDot } from './StatusDot'
 import { formatUptime } from '../lib/format'
 
-export type PageKey = 'overview' | 'fleet' | 'network' | 'projects' | 'health' | 'settings'
+export type PageKey = 'overview' | 'health' | 'network' | 'settings'
 
 const NAV: { key: PageKey; index: string; label: string; en: string; icon: typeof LayoutDashboard }[] = [
-  { key: 'overview', index: '01', label: '驾驶舱', en: 'OVERVIEW', icon: LayoutDashboard },
-  { key: 'fleet', index: '02', label: '多站', en: 'FLEET', icon: Layers },
+  { key: 'overview', index: '01', label: '总览', en: 'OVERVIEW', icon: LayoutDashboard },
+  { key: 'health', index: '02', label: '自检', en: 'SELFTEST', icon: ShieldCheck },
   { key: 'network', index: '03', label: '网络', en: 'NETWORK', icon: Network },
-  { key: 'projects', index: '04', label: '项目', en: 'PROJECTS', icon: FolderGit2 },
-  { key: 'health', index: '05', label: '自检与备份', en: 'SELFTEST', icon: ShieldCheck },
-  { key: 'settings', index: '06', label: '设置', en: 'SETTINGS', icon: Settings2 },
+  { key: 'settings', index: '04', label: '设置', en: 'SETTINGS', icon: Settings2 },
 ]
 
 export function Sidebar({
