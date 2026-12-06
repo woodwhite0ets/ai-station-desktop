@@ -7,6 +7,7 @@ import { loadStations, activeStationId, switchStation } from './lib/stations'
 import { useFleet } from './lib/useFleet'
 import { OverviewPage } from './pages/Overview'
 import { HealthPage } from './pages/Health'
+import { DoctorPage } from './pages/Doctor'
 import { SettingsPage } from './pages/Settings'
 import { SetupWizard, clearSetupDone, isSetupNeeded } from './pages/Setup'
 import { TitleBar } from './components/TitleBar'
@@ -155,7 +156,7 @@ export default function App() {
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-warn/30 bg-warn-dim px-6 py-2">
             <span className="mono text-[10px] tracking-[0.14em] text-warn">离线预览</span>
             <span className="text-[12px] text-muted">
-              没连上 daemon（{station.error}）—— 界面用样例数据照常可用
+              {station.failure?.title ?? '没连上 daemon'}（{station.error}）—— 界面用样例数据照常可用
             </span>
             <button
               className="mono ml-auto text-[11px] text-accent underline-offset-4 hover:underline"
@@ -174,8 +175,10 @@ export default function App() {
               links={station.links}
               mode={station.mode}
               probes={probes}
+              doctor={station.doctor.data?.summary ?? null}
               onSaveLinks={(next) => void station.saveLinks(next)}
               onOpenSettings={() => navigate('settings')}
+              onOpenDoctor={() => navigate('doctor')}
               fleet={{
                 rows: fleet.rows,
                 online: fleet.online,
@@ -193,6 +196,16 @@ export default function App() {
           ) : null}
           {page === 'health' ? (
             <HealthPage selftest={station.selftest} onRun={() => void runSelftest()} running={runningSelftest} />
+          ) : null}
+          {page === 'doctor' ? (
+            <DoctorPage
+              mode={station.mode}
+              stationError={station.error}
+              stationFailure={station.failure}
+              doctor={station.doctor}
+              onLoad={station.reloadDoctor}
+              onRecheck={station.checkDoctor}
+            />
           ) : null}
           {page === 'settings' ? (
             <SettingsPage

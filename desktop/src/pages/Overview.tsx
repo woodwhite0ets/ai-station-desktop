@@ -6,7 +6,7 @@ import { FleetStrip } from '../components/FleetStrip'
 import { ToolPanel } from '../components/ToolPanel'
 import type { Station } from '../lib/stations'
 import type { FleetRow } from '../lib/useFleet'
-import type { LinksFile, Overview as OverviewData, ServicesResponse } from '../api/types'
+import type { DoctorSummary, LinksFile, Overview as OverviewData, ServicesResponse } from '../api/types'
 import type { LinkProbe } from '../lib/useLinkHealth'
 import { MetricRing, ReadoutBar } from '../components/MetricRing'
 import { PageHead, Panel } from '../components/Panel'
@@ -24,6 +24,8 @@ export function OverviewPage({
   probes,
   onSaveLinks,
   onOpenSettings,
+  onOpenDoctor,
+  doctor,
   fleet,
 }: {
   overview: OverviewData
@@ -34,6 +36,10 @@ export function OverviewPage({
   onSaveLinks: (next: LinksFile) => void
   /** 空态里「去设置 → 服务清单」的跳转 */
   onOpenSettings: () => void
+  /** 体检横幅里「去体检」的跳转 */
+  onOpenDoctor: () => void
+  /** 体检摘要：只有真拿到结果才给（不就绪时才在顶部露一条横幅） */
+  doctor: DoctorSummary | null
   fleet: {
     rows: FleetRow[]
     online: number
@@ -68,6 +74,20 @@ export function OverviewPage({
           </div>
         }
       />
+
+      {/* 体检不就绪时才出现：就绪、没结果、或复查失败（结论已作废）都不占地方 */}
+      {mode === 'live' && doctor && !doctor.ready ? (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border border-warn/30 bg-warn-dim px-3.5 py-2">
+          <StatusDot state={doctor.fail > 0 ? 'fail' : 'warn'} title={doctor.fail > 0 ? '必须处理' : '建议改进'} />
+          <span className="text-[12px] text-ink">这台工作站还有 {doctor.fail + doctor.warn} 项要处理</span>
+          <button
+            className="mono ml-auto text-[11px] text-accent underline-offset-4 hover:underline"
+            onClick={onOpenDoctor}
+          >
+            去体检 ›
+          </button>
+        </div>
+      ) : null}
 
       {mode === 'local' ? (
         <div className="crop relative border border-line bg-panel px-4 py-6 text-center">
