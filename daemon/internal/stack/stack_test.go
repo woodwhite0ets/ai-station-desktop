@@ -753,6 +753,21 @@ func TestBuiltinStacksMatchDirection(t *testing.T) {
 		t.Fatalf("models 档的 desc 必须写清这不是默认路径：%q", set.Stacks["models"].Desc)
 	}
 
+	// 默认档四件都必须有绝对路径候选：daemon 的 PATH 可能不含 ~/.local/bin
+	// （bootstrap 生成的 unit 就是 User=root 且不带 Environment=PATH）。
+	for _, id := range []string{"ai-stationd", "orca", "magpie", "openviking"} {
+		cands := set.Recipes[id].Detect.Binaries
+		hasPath := false
+		for _, c := range cands {
+			if strings.Contains(c, "/") {
+				hasPath = true
+			}
+		}
+		if !hasPath {
+			t.Fatalf("%s 缺少绝对路径候选（只能靠 PATH，unit 环境一换就假阴性）：%+v", id, cands)
+		}
+	}
+
 	// 安装方式：orca / magpie 只能人工，openviking 唯一能自动装
 	for _, id := range []string{"orca", "magpie"} {
 		if !allManual(set.Recipes[id].Install) {

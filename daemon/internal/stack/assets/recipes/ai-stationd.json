@@ -6,16 +6,51 @@
   "desc": "AI Station 自己的守护进程：探活、日志、体检、入口。装配链的第一个组件，其它组件的状态都靠它显示。",
   "requiresRoot": true,
   "sizeMB": 7,
-  "ports": [7777],
+  "ports": [
+    7777
+  ],
   "dependsOn": [],
-  "detect": { "binary": "ai-stationd", "unit": "ai-stationd.service", "unitScope": "system", "port": 7777 },
+  "detect": {
+    "binary": "ai-stationd",
+    "binaries": [
+      "/usr/local/bin/ai-stationd"
+    ],
+    "unit": "ai-stationd.service",
+    "unitScope": "system",
+    "port": 7777
+  },
   "install": [
-    { "installer": "release-binary", "repo": "woodwhite0ets/ai-station-desktop", "asset": "ai-stationd-linux-{arch}", "archMap": { "amd64": "amd64", "arm64": "arm64" }, "sha256Asset": "SHA256SUMS.txt", "format": "bin", "extractTo": "/usr/local/bin", "link": "/usr/local/bin/ai-stationd" }
+    {
+      "installer": "release-binary",
+      "repo": "woodwhite0ets/ai-station-desktop",
+      "asset": "ai-stationd-linux-{arch}",
+      "archMap": {
+        "amd64": "amd64",
+        "arm64": "arm64"
+      },
+      "sha256Asset": "SHA256SUMS.txt",
+      "format": "bin",
+      "extractTo": "/usr/local/bin",
+      "link": "/usr/local/bin/ai-stationd"
+    }
   ],
   "verify": [
-    { "kind": "tcp", "port": 7777 },
-    { "kind": "http", "url": "http://127.0.0.1:7777/api/health", "expectStatus": 200, "bodyContains": "\"ok\":true" }
+    {
+      "kind": "tcp",
+      "port": 7777
+    },
+    {
+      "kind": "http",
+      "url": "http://127.0.0.1:7777/api/health",
+      "expectStatus": 200,
+      "bodyContains": "\"ok\":true"
+    }
   ],
   "notes": "bootstrap.sh 已经能做这一步；recipe 里的写法与它保持同一口径，供 M6 的执行器复用。",
-  "uninstall": { "installer": "paths", "paths": ["/usr/local/bin/ai-stationd"] }
+  "uninstall": {
+    "installer": "paths",
+    "paths": [
+      "/usr/local/bin/ai-stationd"
+    ]
+  }
 }
