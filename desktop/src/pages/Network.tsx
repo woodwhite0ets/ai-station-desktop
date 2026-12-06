@@ -23,13 +23,29 @@ export function NetworkPage({ wireguard }: { wireguard: WireguardStatus }) {
       />
 
       {wireguard.available === false && wireguard.reason ? (
-        <p className="border border-warn/40 bg-warn-dim px-3.5 py-2.5 text-[12px] text-warn">
-          <span className="mono mr-2 text-[10.5px] tracking-[0.12em]">降级</span>
-          {wireguard.reason}
-          <span className="ml-2 text-faint">
-            （daemon 需要 root 或 CAP_NET_ADMIN 才能读 wg 状态；其余接口不受影响）
-          </span>
-        </p>
+        <div className="crop relative border border-warn/40 bg-warn-dim px-3.5 py-3">
+          <p className="flex items-baseline gap-2 text-[12.5px] text-warn">
+            <span className="mono text-[10px] tracking-[0.14em]">降级</span>
+            读不到 WireGuard 设备列表：{wireguard.reason}
+          </p>
+          <p className="mt-1.5 text-[11.5px] leading-relaxed text-muted">
+            `wg show` 需要 NET_ADMIN 权限。三种做法，按你的运维习惯选一个：
+          </p>
+          <ol className="mt-1.5 space-y-1">
+            {[
+              '用 systemd 以 root 运行（packaging/ai-stationd.service 默认就是 User=root）——推荐',
+              '不想给 root：在 unit 里加 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW，仍用非特权用户',
+              '只是临时确认：sudo ai-stationd --addr 127.0.0.1:7778，另开一个端口看一眼',
+            ].map((t) => (
+              <li key={t} className="mono text-[10.5px] leading-relaxed text-faint">
+                · {t}
+              </li>
+            ))}
+          </ol>
+          <p className="meta mt-2 text-[10px] text-line-3">
+            其余接口不受影响：硬件水位、服务矩阵、自检都正常。
+          </p>
+        </div>
       ) : null}
 
       <Panel
@@ -80,7 +96,7 @@ export function NetworkPage({ wireguard }: { wireguard: WireguardStatus }) {
             {wireguard.peers.length === 0 ? (
               <tr>
                 <td colSpan={6} className="hatch px-4 py-10 text-center text-[12px] text-faint">
-                  {wireguard.available === false && wireguard.reason ? '读不到设备列表（见上方降级提示）' : '还没有已配对的设备'}
+                  {wireguard.available === false ? '需要 NET_ADMIN 权限才能读取设备列表（见上方说明）' : '还没有已配对的设备'}
                 </td>
               </tr>
             ) : null}

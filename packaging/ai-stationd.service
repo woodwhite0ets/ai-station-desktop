@@ -14,7 +14,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# 读 `wg show` 需要 root：要么这里用 root，要么给二进制 CAP_NET_ADMIN 并改用非特权用户
+# 读 `wg show` 需要 NET_ADMIN。默认用 root（最省事）；
+# 想跑非特权用户就把 User= 改成目标用户，并取消下面两行的注释（环境能力会传给 wg 子进程）：
+# User=ai-station
+# AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
 User=root
 ExecStart=/usr/local/bin/ai-stationd --config /etc/ai-station/config.json
 Restart=on-failure

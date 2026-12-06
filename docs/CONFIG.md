@@ -87,13 +87,26 @@ location /     { proxy_pass http://127.0.0.1:4190; proxy_set_header Host $host; 
 
 运维动作需要权限：system 单元要 root，user 单元要同一用户的会话总线；权限不足时按 `available: false` + `reason` 返回，不报 5xx。
 
+## 5.3 WireGuard 状态为什么需要权限
+
+`/api/wireguard` 靠 `wg show <if> dump` 读实时握手与流量，这需要 **NET_ADMIN**。三种跑法：
+
+| 做法 | 命令 | 说明 |
+|---|---|---|
+| root（推荐） | systemd unit 里 `User=root`（`packaging/ai-stationd.service` 默认） | 最省事；守护进程本来就只读 |
+| 非特权 + 环境能力 | unit 里加 `AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW` | 不给完整 root；注意环境能力会传给子进程（`wg`），这正是我们要的 |
+| 临时确认 | `sudo ai-stationd --addr 127.0.0.1:7778` | 不改配置，另开端口看一次 |
+
+没有权限时接口仍然 `200`，返回 `available:false` + `reason`，界面把设备表换成一段说明——
+**不会**把「读不到」显示成「0 台设备在线」。
+
 ## 6. 常见问题
 
 | 现象 | 原因 / 处理 |
 |---|---|
 | `/api/services` 返回空列表 | `servicesPath` 没配或文件读不到——启动日志会打印提示 |
 | `/api/selftest` 返回「未配置自检命令」 | `selftestBin` 为空，或服务里 PATH 找不到它（用绝对路径） |
-| `/api/wireguard` 带 `error` | 非 root 读不到 wg 状态；给 `CAP_NET_ADMIN` 或用 root 跑 |
+| `/api/wireguard` 带 `available:false` | 非 root 读不到 wg 状态；给 `CAP_NET_ADMIN` 或用 root 跑 |
 | 界面显示 MOCK | 前端没连上 daemon：同源部署检查反代，直连检查地址与 Token |
 | 重启按钮是灰的 | 该服务在黑名单里（SSH / WireGuard / 网络栈），到本机终端处理 |
 | 服务状态全是「未运行」 | 本机没有 systemd：`/api/services` 会带 `available:false` 说明原因 |
