@@ -4,19 +4,33 @@
 
 ## 一条命令
 
-在**那台 Linux** 上（先把仓库拷过去，或只拷 `scripts/` 与 `dist-bin/`）：
+在**那台 Linux** 上（需 `curl` 或 `wget`、`git`）：
 
 ```bash
-sudo bash scripts/bootstrap.sh \
-  --addr 0.0.0.0:7777 \
-  --token "$(head -c16 /dev/urandom | base64)"
+bash scripts/bootstrap.sh --from-github <owner>/<repo>
 ```
 
-仓库已发布二进制时，可以不拷仓库、直接让它下载（arm64 就换成 `-arm64`）：
+它就做完了：从公开 Release 下载 `ai-stationd` → 装到 `/usr/local/bin` → 生成配置 → 注册 systemd → 探活。
+
+- **不需要 GitHub token**：公开仓的 Release 资产匿名可下。
+- **不需要自己造令牌**：省略 `--token` 时脚本生成 32 字节随机串（hex）写进配置，**只打印这一次**。
+- **默认只监听 `127.0.0.1:7777`**：只有本机（或同机反代）能连，这是安全默认。
+
+### 要让别的机器连上
+
+第一次装就把监听地址开出来（令牌照样自动生成，务必只放行自己的网段）：
 
 ```bash
-export AI_STATION_BINARY_URL=https://github.com/<owner>/<repo>/releases/latest/download/ai-stationd-linux-amd64
-sudo -E bash scripts/bootstrap.sh --stack orca --token "$(head -c16 /dev/urandom | base64)"
+bash scripts/bootstrap.sh --from-github <owner>/<repo> --addr 0.0.0.0:7777
+```
+
+配置已存在时脚本**不覆盖**它；后来想改监听地址，编辑 `~/.config/ai-station/config.json` 的 `addr` 后 `sudo systemctl restart ai-stationd`。
+
+### 已经有仓库时
+
+```bash
+sudo bash scripts/bootstrap.sh                    # 用 dist-bin/ 里的本地二进制
+sudo bash scripts/bootstrap.sh --stack orca       # 同上，并套用参考清单
 ```
 
 脚本做的事（幂等，重复执行安全）：
@@ -24,23 +38,26 @@ sudo -E bash scripts/bootstrap.sh --stack orca --token "$(head -c16 /dev/urandom
 | 步骤 | 内容 | 失败时 |
 |---|---|---|
 | 1 环境检查 | 架构、用户、监听地址、令牌、systemd 是否可用 | 缺 root 会直接告诉你用 sudo |
-| 2 装二进制 | 复制到 `/usr/local/bin/ai-stationd`（本地 `dist-bin/` 优先，其次 `AI_STATION_BINARY_URL`） | 没有二进制会提示先 `just release-daemon` |
-| 3 生成配置 | `~/.config/ai-station/{config.json,links.json}`，权限 0600，**已存在不覆盖** | 无 python3 时按同一 schema 直接写 |
+| 2 装二进制 | 复制到 `/usr/local/bin/ai-stationd`（本地 `dist-bin/` 优先，其次 `--from-github` / `AI_STATION_BINARY_URL`） | 没有二进制会提示先 `just release-daemon`；下到 404 页面会被 ELF 校验拦住 |
+| 3 生成配置 | `~/.config/ai-station/{config.json,links.json}`，权限 0600，**已存在不覆盖**；令牌缺失时自动生成并打印一次 | 无 python3 时按同一 schema 直接写 |
 | 4 注册服务 | `/etc/systemd/system/ai-stationd.service` + `enable --now` | `--no-service` 或无 systemd 时只打印手动启动命令 |
 | 5 探活 | `curl` 或 `wget` 请求 `/api/health` | 两种工具都没有时提示用浏览器确认 |
 
-常用开关：`--dry-run`（只打印）、`--no-service`（容器/无 systemd）、`--user`、`--addr`、`--token`、
+常用开关：`--dry-run`（只打印，不需要任何二进制源也能走完）、`--no-service`（容器/无 systemd）、
+`--user`、`--addr`、`--token`（不传就自动生成）、`--from-github <owner/repo>`、`--github-tag`、
 `--stack <minimal|agent|orca|team|none>`（把参考清单装到 `/etc/ai-station/stacks/` 并写进 `servicesPath`）。
+完整帮助：`bash scripts/bootstrap.sh -h`。
 
 ## 三种拿到二进制的方式
 
 | 方式 | 命令 | 适用 |
 |---|---|---|
 | 本地文件（最快） | 把 `dist-bin/ai-stationd-linux-amd64` 拷到机器上，脚本会自动发现 | 能 scp 的同内网机器 |
-| GitHub Release | `--from-github owner/repo [--github-tag v0.3.5]` | 仓库**私有**也行（走已登录的 `gh`） |
-| 直链下载 | `AI_STATION_BINARY_URL=https://...\/ai-stationd-linux-amd64` | 公开仓库 / 内网文件服务 |
+| GitHub Release（默认） | `--from-github <owner>/<repo> [--github-tag vX.Y.Z]` | 公开仓，**不需要 token、不需要 gh CLI** |
+| 直链下载 | `AI_STATION_BINARY_URL=https://.../ai-stationd-linux-amd64` | 内网文件服务 / 自建镜像 |
 
-> 私有仓库的 `releases/latest/download/...` **匿名和带 token 都会 404** —— GitHub 私有资产只能用 API 或 `gh`，所以脚本提供了 `--from-github`。
+> **自己的私有 fork** 才需要 `AI_STATION_GITHUB_TOKEN`（会放进 `Authorization` 头）：私有 release 资产不支持匿名 URL。
+> 公开仓不要设它 —— 设了反而多一个泄露面。
 
 ## 首次体验实测（在一个干净 `debian:12` 里走完整流程后发现的卡点，已全部修掉）
 
@@ -48,10 +65,11 @@ sudo -E bash scripts/bootstrap.sh --stack orca --token "$(head -c16 /dev/urandom
 |---|---|---|---|
 | 1 | 用 `sh` 跑脚本 | `set: Illegal option -o pipefail`，第 10 行就退出 | 检测到非 bash 自动 `exec bash` 续跑 |
 | 2 | 机器没有 `curl`/`wget` | 下载失败，提示含糊 | 直接给出 apt / dnf / pacman / apk 四条安装命令 |
-| 3 | 私有仓 Release 资产 | 匿名与带 token 都 `404` | 新增 `--from-github`（走已登录 `gh`） |
+| 3 | 从 Release 取二进制 | 早期只能走 `gh` CLI，没装 `gh` 就卡住 | 改成匿名 https 直链，公开仓不需要 `gh` 也不需要 token |
 | 4 | 目标目录不存在 | `install: 无法创建普通文件` | 先 `install -d` 建目录 |
 | 5 | 装完却以 **64** 退出 | Arch 的 `hostname` 不支持 `-I`，`set -e` 把成功当失败，且打印空 IP | 三级兜底取 IP，赋值不再致命 |
 | 6 | 下载到 404 页面 | 327 字节 HTML 被当成二进制装进去 | 校验 ELF 魔数，失败即中止（且不留产物） |
+| 7 | 要用户自己造令牌 | 命令里挂 `--token "$(head -c16 /dev/urandom \| base64)"`，照看不懂也照不对 | 省略 `--token` 就自动生成 32 字节 hex，写进配置并只打印一次 |
 
 顺带确认两条「没有也能跑」的路径：**没有 python3** → 按固定 schema 写配置；**没有 systemd** → 跳过服务注册并打印手动启动命令。
 
@@ -68,9 +86,10 @@ sudo firewall-cmd --permanent --add-port=7777/tcp && sudo firewall-cmd --reload
 
 ## 装完之后
 
-1. **桌面端填地址**：`http://<那台机器IP>:7777`（需要 `--addr 0.0.0.0:7777` 且防火墙放行），或反代后的 https 域名（推荐，同源 `/api`，不需要 CORS）。
-2. **不填任何清单也能用**：daemon 会自动发现 systemd / docker 服务，并跑内置四项自检（磁盘 / 内存 / SSH / 容器运行时）。
-3. 想让结果更贴合自己的机器：编辑 `config.json` 的 `servicesPath`（服务清单）和 `selftestBin`（外部自检命令）。
+1. **桌面端填地址**：默认监听 `127.0.0.1:7777` 时只有本机能连；跨机要 `--addr 0.0.0.0:7777` 且放行防火墙。更推荐反代成 https 域名（同源 `/api`，不需要 CORS）。
+2. **令牌**：脚本打印的那串（配置里 `token` 字段，文件 0600）。只打印一次，丢了就清空后重跑脚本。
+3. **不填任何清单也能用**：daemon 会自动发现 systemd / docker 服务，并跑内置四项自检（磁盘 / 内存 / SSH / 容器运行时）。
+4. 想让结果更贴合自己的机器：编辑 `config.json` 的 `servicesPath`（服务清单）和 `selftestBin`（外部自检命令）。
 
 ## 装什么服务：直接用参考清单
 
@@ -89,11 +108,11 @@ sudo firewall-cmd --permanent --add-port=7777/tcp && sudo firewall-cmd --reload
 
 | 能力 | 做法 | 现状 |
 |---|---|---|
-| 私有网络回连 | WireGuard 单 UDP 端口 + 设备二维码 | 模板脚本在 ai-station 仓库的 `scripts/setup-wireguard.sh` |
+| 私有网络回连 | WireGuard 单 UDP 端口 + 设备二维码 | 用 `wg-quick` 手写一份，或上 wg-easy；本仓库不含自动化 |
 | 可信 HTTPS | DNS-01 泛域名证书 + 反向代理 | 用你现有 nginx + acme.sh / Caddy；本仓库只要求反代 `/api` |
 | 模型网关 / 知识库 | 单独部署的模块 | daemon 只**探活**，不负责部署 |
-| 加密备份 | restic + 异地副本 + 恢复演练 | 模板脚本在 `scripts/restic-offsite` |
-| 项目基线 | `AGENTS.md` + `justfile` + 独立 worktree | 模板在 `templates/` |
+| 加密备份 | restic + 异地副本 + 恢复演练 | 用 restic 官方文档 + 自己的 systemd timer |
+| 项目基线 | `AGENTS.md` + `justfile` + 独立 worktree | 本仓库自己就是模板，直接拿去改 |
 
 ## 验证清单（30 秒）
 
