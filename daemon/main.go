@@ -393,7 +393,14 @@ func (s *server) auth(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		got := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+		// 先分两种 401，排查时才分得清是「没带」还是「带错了」：
+		// 请求头里压根没有 Bearer → 告诉他怎么带；带了但内容不对 → 只说无效。
+		authz := r.Header.Get("Authorization")
+		if !strings.HasPrefix(authz, "Bearer ") {
+			writeErr(w, http.StatusUnauthorized, "这个接口需要 Bearer Token（请求头 `Authorization: Bearer <token>`）")
+			return
+		}
+		got := strings.TrimSpace(strings.TrimPrefix(authz, "Bearer "))
 		if subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.Token)) != 1 {
 			writeErr(w, http.StatusUnauthorized, "Bearer Token 无效")
 			return

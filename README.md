@@ -45,7 +45,9 @@ curl -s 127.0.0.1:7777/api/health      # {"ok":true,...}
 - **端口被占用**：bootstrap 会当场报出占用者并以非零码退出；先停掉占着 7777 的服务，或换端口（首次安装加 `--addr 127.0.0.1:<另一个端口>`；已装过就改 `~/.config/ai-station/config.json` 的 `addr` 再重启）。
 
 **2. Windows 客户端** —— 打开 [Releases](../../releases) 页面，下载最新的
-`AI Station_<version>_x64-setup.exe`（NSIS 安装包，< 10 MB，注意产品名里的空格）装上。
+`AI.Station_<version>_x64-setup.exe`（NSIS 安装包，< 10 MB）装上。
+
+> **文件名里的点是正常的**：产物名来自 `tauri.conf.json` 的 `productName`（`AI Station`，带空格），本地 `target/` 里叫 `AI Station_<version>_x64-setup.exe`；GitHub 上传资产时会把空格显示成点，所以 Release 页上是 **`AI.Station_...`**。两个名字指的是同一个文件，在 Release 页搜索/复制请用点号那个。
 
 Windows 安装包目前**没有代码签名**。首次运行时 Windows SmartScreen 会提示「已保护你的电脑」，点「更多信息」→「仍要运行」即可。介意的话可以用 Release 页的 `SHA256SUMS.txt` 校验下载是否完整（下载到同一目录后跑，全部通过才算完整）：
 
@@ -144,7 +146,7 @@ git tag vX.Y.Z && git push origin vX.Y.Z    # 触发 .github/workflows/release.y
 ```
 
 产出（挂在 GitHub Release 上）：`ai-stationd-linux-{amd64,arm64}`（静态二进制，版本号由 tag 注入）
-+ `AI Station_<version>_x64-setup.exe`（Windows 原生编译的 NSIS 安装包，产品名带空格，与 `tauri.conf.json` 的 `productName` 一致）
++ `AI.Station_<version>_x64-setup.exe`（Windows 原生编译的 NSIS 安装包；`tauri.conf.json` 的 `productName` 是带空格的 `AI Station`，本地产物叫 `AI Station_...`，GitHub 上传时把空格显示成点，Release 上是 `AI.Station_...`）
 + `SHA256SUMS.txt`（上面全部资产的校验和，`sha256sum -c SHA256SUMS.txt` 可直接验）。
 也可以 Actions → release → Run workflow 手动演练流水线。本地等价命令：`just release-daemon`（双架构二进制）+ `just check`（发版前守门）。
 
