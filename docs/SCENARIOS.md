@@ -74,7 +74,7 @@ Q4 需要在外面（咖啡馆 / 4G / 异地）用？
 | 项 | 内容 |
 |---|---|
 | 拓扑 | Linux 站（host）↔ Windows（Orca 桌面 + 本产品客户端） |
-| 装什么 | 站上：`stack-orca.json`；客户端：Orca 安装包 + `AI Station_<version>_x64-setup.exe` |
+| 装什么 | 站上：`stack-orca.json`；客户端：Orca 安装包 + `AI.Station_<version>_x64-setup.exe`（Release 上的点号名；本地产物是带空格的 `AI Station_...`） |
 | 配对 | 站上 `orca serve --pairing-address <ip> --mobile-pairing` 出码 → 客户端 `orca-ide environment add --name <名> --pairing-code <码>` |
 | 分屏 | 客户端看驾驶舱（服务/硬件/自检）+ 入口；真正的活都在站上跑 |
 | 断线语义 | 客户端合盖不影响 host 上的 agent 继续跑；host 必须醒着且在可达网络里 |

@@ -32,7 +32,7 @@
 | **Windows 客户端外壳** | **Tauri 2 (Rust)** + `tauri-plugin-opener` + `tauri-plugin-notification` + 系统托盘 | 安装包 6–10MB，内存 ~40MB，原生 Win11 Mica/托盘/通知 |
 | **前端 UI** | **React 19 + TypeScript + Vite + Tailwind CSS v4 + Lucide Icons** | 生态最稳，DeepSeek 生成质量最高，Tailwind 精准控暗黑细节 |
 | **Linux 守护进程** | **Go 1.22+**（标准库 `net/http` + 少量轻量依赖） | 单二进制零运行时依赖，常驻内存 < 25MB，交叉编译极简 |
-| **打包发布** | **GitHub Actions (`windows-latest`)** | 自动产出 `AI Station_<version>_x64-setup.exe` / `.msi` 与 Linux `ai-stationd` |
+| **打包发布** | **GitHub Actions (`windows-latest`)** | 自动产出 `AI.Station_<version>_x64-setup.exe` / `.msi` 与 Linux `ai-stationd`（Release 上是点号名；本地产物来自 `productName`，是带空格的 `AI Station_...`） |
 
 ---
 
@@ -157,5 +157,5 @@ ai-station-desktop/
 ### 7.3 编译与发版（二选一，均用原生 Windows 编译）
 - **方式 A（推荐，正式发版）**：GitHub Actions `.github/workflows/release.yml`：
   - `ubuntu-latest` 编译 `ai-stationd-linux-{amd64,arm64}`；
-  - `windows-latest` 使用官方 `tauri-apps/tauri-action` 自动打包 `AI Station_<version>_x64-setup.exe` / `.msi`（内置 WebView2 引导）并发布到 GitHub Releases。
+  - `windows-latest` 使用官方 `tauri-apps/tauri-action` 自动打包 `AI.Station_<version>_x64-setup.exe` / `.msi`（内置 WebView2 引导）并发布到 GitHub Releases。注意两个名字都对：`tauri.conf.json` 的 `productName` 是带空格的 `AI Station`，本地 `target/` 产物叫 `AI Station_...`，GitHub 上传资产时把空格显示成点，用户看到的资产名是 `AI.Station_...`。
 - **方式 B（内网快速自测）**：在局域网 Windows 机器拉最新代码直接跑 `cd desktop && npm ci && npm run tauri build`，1 分钟在本地产出 `.exe` 安装包。

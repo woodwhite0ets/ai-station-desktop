@@ -241,11 +241,20 @@ func TestTokenAuth(t *testing.T) {
 	s := newTestServer(t, cfg)
 	h := s.routes()
 
-	if w := do(t, h, "GET", "/api/overview", "127.0.0.1:5000", nil, ""); w.Code != http.StatusUnauthorized {
+	// 401 分两句：没带 Bearer 告诉怎么带，带了不匹配只说无效。
+	w := do(t, h, "GET", "/api/overview", "127.0.0.1:5000", nil, "")
+	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("无 Token 应 401，实际 %d", w.Code)
 	}
-	if w := do(t, h, "GET", "/api/overview", "127.0.0.1:5000", map[string]string{"Authorization": "Bearer wrong"}, ""); w.Code != http.StatusUnauthorized {
+	if !strings.Contains(w.Body.String(), "需要 Bearer Token") || strings.Contains(w.Body.String(), "Bearer Token 无效") {
+		t.Fatalf("没带 Bearer 应提示怎么带（而不是「无效」），实际 %s", w.Body.String())
+	}
+	w = do(t, h, "GET", "/api/overview", "127.0.0.1:5000", map[string]string{"Authorization": "Bearer wrong"}, "")
+	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("错误 Token 应 401，实际 %d", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), "Bearer Token 无效") {
+		t.Fatalf("带了但不匹配应报「Bearer Token 无效」，实际 %s", w.Body.String())
 	}
 	if w := do(t, h, "GET", "/api/overview", "127.0.0.1:5000", map[string]string{"Authorization": "Bearer s3cr3t"}, ""); w.Code != http.StatusOK {
 		t.Fatalf("正确 Token 应 200，实际 %d: %s", w.Code, w.Body.String())
