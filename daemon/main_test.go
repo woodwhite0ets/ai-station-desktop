@@ -1007,18 +1007,26 @@ func TestActionRunHTTPPolicy(t *testing.T) {
 	// 两条路都不可能走到执行面；handler 层的 404 由 actions 包的恶意 id 表覆盖。
 	hostile := []struct {
 		path string
-		want int
+		// cleaned：带 .. 的路径由 mux 先做路径清洗并重定向（Go 1.22 用 301、
+		// 更新版本用 307/308），根本进不到 handler，更进不到执行面。
+		cleaned bool
 	}{
-		{"/api/actions/install.node;rm+-rf+etc/run", http.StatusNotFound},
-		{"/api/actions/%24(whoami)/run", http.StatusNotFound},
-		{"/api/actions/install.node%3Brm%20-rf%20/run", http.StatusNotFound},
-		{"/api/actions/nope/run", http.StatusNotFound},
-		{"/api/actions/../../etc/passwd/run", http.StatusTemporaryRedirect},
+		{path: "/api/actions/install.node;rm+-rf+etc/run"},
+		{path: "/api/actions/%24(whoami)/run"},
+		{path: "/api/actions/install.node%3Brm%20-rf%20/run"},
+		{path: "/api/actions/nope/run"},
+		{path: "/api/actions/../../etc/passwd/run", cleaned: true},
 	}
 	for _, c := range hostile {
 		w := do(t, h, "POST", c.path, "127.0.0.1:5555", auth, `{"confirm":true}`)
-		if w.Code != c.want {
-			t.Fatalf("path=%s 返回 %d，期望 %d（%s）", c.path, w.Code, c.want, w.Body.String())
+		if c.cleaned {
+			if w.Code/100 != 3 {
+				t.Fatalf("path=%s 返回 %d，期望 mux 的清洗重定向（3xx）", c.path, w.Code)
+			}
+			continue
+		}
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("path=%s 返回 %d，期望 404（%s）", c.path, w.Code, w.Body.String())
 		}
 	}
 
