@@ -670,7 +670,7 @@ func (e environment) checkToken(cfg settings.Config) Check {
 	switch {
 	case hasToken && e.loopback:
 		c.Status = StatusOK
-		c.Detail = "已设置 token：除 /api/health 外都要 Authorization: Bearer；监听回环，对外请走本机反向代理"
+		c.Detail = "已设置 token：除 /api/health 外都要 Authorization: Bearer；监听回环，对外请走本机反向代理——反代时来源 IP 也是回环，token 才是第二道门"
 	case hasToken:
 		c.Status = StatusOK
 		c.Detail = "已设置 token：跨机请求需要 Authorization: Bearer；注意前置反代时来源 IP 也是回环，鉴权别只靠来源 IP 判断"

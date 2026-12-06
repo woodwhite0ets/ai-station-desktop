@@ -226,7 +226,7 @@ func TestChecksTable(t *testing.T) {
 		}, id: "agent-cli", want: StatusWarn, wantNoFixCmd: true},
 
 		// config
-		{name: "回环 + 有 token 达标", id: "token", want: StatusOK, wantDetail: "Bearer"},
+		{name: "回环 + 有 token 达标（同样提醒别只靠来源 IP）", id: "token", want: StatusOK, wantDetail: "第二道门"},
 		{name: "回环 + 无 token 只是 warn（反代后 token 是唯一一道门）", mutate: func(f *fixture) { f.cfg.Token = "" },
 			id: "token", want: StatusWarn, wantDetail: "反向代理", wantFixCmd: "head -c16 /dev/urandom | base64"},
 		{name: "空 host :7777 等同于所有网卡 + 无 token → fail", mutate: func(f *fixture) {

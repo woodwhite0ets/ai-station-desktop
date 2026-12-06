@@ -243,10 +243,10 @@
 ```
 
 ### 字段口径
-- `status` ∈ `ok` | `warn` | `fail` | `skip`，判据只有一条：
-  - `skip` = **本机不存在这个前提**（不是 Linux、没有 systemd、没装 docker、没配 `selftestBin`、工具扫描还没跑过）：**必须有 `detail` 解释**，不算就绪度缺口；
-  - `warn` = **前提存在但跑得不合建议**（在容器里、在 WSL 里、以 root 跑、监听所有网卡…）：能用，建议改；
-  - `fail` = **装不成、跑不对或数据不安全**；
+- `status` ∈ `ok` | `warn` | `fail` | `skip`；判定只有这三条，互斥且合起来覆盖下面 14 条的全部情形：
+  - `skip` = **本机不存在这个前提**（非 Linux 系统、没有 systemd、没装 docker、没配 `selftestBin`、工具扫描还没跑过）：**必须有 `detail` 解释**，不算就绪度缺口；
+  - `warn` = **系统能用，但不符合建议**——前提存在却跑得不理想（在容器里、在 WSL 里、以 root 跑、监听所有网卡），**或**可选 / 有兜底的依赖与配置缺失（node / git 没装、一个 AI agent 都没装、`servicesPath` 未配但能自动发现、清单解析成功但 0 条）；
+  - `fail` = **必需前提缺失或配置指向的东西坏了**（curl 与 wget 都没有、清单读不出或不是合法 JSON、`selftestBin` 指向的命令不存在或不可执行），**或会造成数据不安全**（监听非回环且无 token）；
   - `ok` = 已达要求。
 - `group` ∈ `platform` | `deps` | `config`，前端按这三组显示，组内按下面的固定顺序。
 - `fix` 可缺省（`ok` / `skip` 通常没有）。给了 `fix` 就一定有 `summary`；`command` 可缺省，表示「没有一条命令能代劳，只能人工改配置」，前端不要渲染空代码框。
@@ -266,13 +266,15 @@
 | 4 | platform | `wsl` | 不是 WSL | `/proc/version` 含 `microsoft` → `warn`：WSL 里 systemd 要额外开启 |
 | 5 | platform | `runtime-user` | 非 root | root → `warn`（按 `packaging/ai-stationd.service` 用工作站用户 + 两个 ambient caps） |
 | 6 | deps | `curl` | `PATH` 里有 `curl`（或 `wget` 兜底） | 两者都没有 → `fail` |
-| 7 | deps | `docker` | `PATH` 里有 `docker` | 没有 → `skip`（不是所有人用容器） |
-| 8 | deps | `node` | `PATH` 里有 `node` | 没有 → `warn`（大多数 AI agent CLI 靠 npm） |
-| 9 | deps | `git` | `PATH` 里有 `git` | 没有 → `warn` |
+| 7 | deps | `docker` | `PATH` 里有 `docker` | 没有 → `skip`：不用容器就没有这个前提（不是所有人用 docker） |
+| 8 | deps | `node` | `PATH` 里有 `node` | 没有 → `warn`：可选依赖缺失（大多数 AI agent CLI 靠 npm 装） |
+| 9 | deps | `git` | `PATH` 里有 `git` | 没有 → `warn`：可选依赖缺失（agent 拉仓库、看 diff 要用） |
 | 10 | deps | `agent-cli` | 至少装了一个 AI agent CLI | 一个都没装 → `warn`，`fix` 给最常用那条的安装命令（只有真像命令的 hint 才进 `command`）；`detail` 只给计数与一句话，**不重复** §8 的完整列表；只读 `/api/tools` 的扫描缓存，没有缓存 → `skip`「还没有工具扫描结果，稍后重试」，绝不自己跑 `--version` |
 | 11 | config | `token` | 有 token（无论监听地址）→ `ok` | 回环 + 无 token → **`warn`**：直连安全，但挂了反向代理 / Docker 网桥 / 内网穿透后来源 IP 都是回环，token 是唯一一道门；非回环 + 无 token → **`fail`**：直连会被挡成 403，但只要本机反代一转就是对外零鉴权 |
 | 12 | config | `listen-addr` | 回环地址（默认 `127.0.0.1:7777`） | `0.0.0.0` / `::`（或其它非回环地址）→ `warn`：只应在前置了反代或内网防火墙时这样开 |
-| 13 | config | `services` | 配置了 `servicesPath` 且能解析出 > 0 条 | 未配置 / 文件不存在 → `warn`（会自动发现兜底，但用户可能以为配了）；文件读不出或不是合法 JSON → `fail`；能解析但 0 条 → `warn` |
+| 13 | config | `services` | 配置了 `servicesPath` 且能解析出 > 0 条 | 未配置 / 文件不存在 → `warn`：可选配置缺失，会自动发现兜底（但用户可能以为配了）；文件读不出或不是合法 JSON → `fail`：配置坏了，退回自动发现、配的条目等于没生效；能解析但 0 条 → `warn`：清单是空的，等于没配 |
 | 14 | config | `selftest` | 配置了 `selftestBin` 且文件存在、可执行 | 未配置 → `skip`（走内置四项：磁盘水位、内存水位、SSH 存活、容器运行时）；配置了但文件不存在/不可执行 → `fail` |
+
+这张表就是三条判据的完整实例化（没有第四种语义）：每一条的「不满足」列都能归到 `skip`（本机无此前提）、`warn`（能用但不合建议 / 可选依赖缺失）或 `fail`（必需前提缺失 / 配置坏了 / 数据不安全）之一。
 
 不确定就不编：探测不到的字段留空；判定不了的项按上面的 `skip` / `warn` 口径写明原因，不猜、不假装通过。
