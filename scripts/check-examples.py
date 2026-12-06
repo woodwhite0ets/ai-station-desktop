@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 import sys
 
 PAIRS = [
@@ -20,15 +21,24 @@ RECIPE_FILES = [
     "recipes/ai-stationd.json",
     "recipes/caddy.json",
     "recipes/litellm.json",
+    "recipes/magpie.json",
     "recipes/ollama.json",
     "recipes/open-webui.json",
+    "recipes/openviking.json",
     "recipes/orca.json",
     "recipes/qdrant.json",
     "recipes/restic.json",
+    "recipes/stacks/backup.json",
+    "recipes/stacks/expose.json",
     "recipes/stacks/minimal.json",
+    "recipes/stacks/models.json",
     "recipes/stacks/orca.json",
 ]
-INSTALLERS = ("package", "release-binary", "docker-image", "paths", "manual")
+INSTALLERS = ("package", "release-binary", "docker-image", "uv-tool", "npm-global", "paths", "manual")
+# 包名白名单（与 daemon 的 packagePattern 同一口径）：可带一个前导 @，其余只允许字母、
+# 数字与 . _ @ / -；长度上限 128。
+PACKAGE_RE = re.compile(r"^@?[A-Za-z0-9][A-Za-z0-9._@/-]*$")
+MAX_PACKAGE_LEN = 128
 
 JSON_FILES = [
     "config/config.example.json",
@@ -116,6 +126,23 @@ def main() -> int:
         for i, step in enumerate(data.get("install", []) or []):
             if step.get("installer") not in INSTALLERS:
                 print(f"❌ {rel}: install[{i}].installer 非法 {step.get('installer')!r}（只能是 {'/'.join(INSTALLERS)}）")
+                failed = True
+            if step.get("installer") in ("uv-tool", "npm-global"):
+                pkg = str(step.get("package") or "")
+                if not pkg.strip():
+                    print(f"❌ {rel}: install[{i}].{step['installer']} 要给出包名（package）")
+                    failed = True
+                elif len(pkg) > MAX_PACKAGE_LEN or not PACKAGE_RE.match(pkg):
+                    print(f"❌ {rel}: install[{i}].package 非法 {pkg!r}（只允许字母/数字/. _ @ / -，上限 {MAX_PACKAGE_LEN} 字符）")
+                    failed = True
+        uninstall = data.get("uninstall") or {}
+        if uninstall.get("installer") in ("uv-tool", "npm-global"):
+            pkg = str(uninstall.get("package") or "")
+            if not pkg.strip():
+                print(f"❌ {rel}: uninstall.{uninstall['installer']} 要给出包名（package）")
+                failed = True
+            elif len(pkg) > MAX_PACKAGE_LEN or not PACKAGE_RE.match(pkg):
+                print(f"❌ {rel}: uninstall.package 非法 {pkg!r}（只允许字母/数字/. _ @ / -，上限 {MAX_PACKAGE_LEN} 字符）")
                 failed = True
         if not data.get("verify"):
             print(f"❌ {rel}: 没有验收判据（verify）")

@@ -2,14 +2,11 @@
   "schemaVersion": 1,
   "id": "orca",
   "title": "以 Orca 为工作台（默认档）",
-  "desc": "常开 Linux 上跑 Orca host + 本地模型 + 向量库，Windows 上开 AI Station 和 Orca 客户端。这是产品主张的完整形态。",
+  "desc": "一台常开 Linux 上跑控制面 + 工作台 + 模型网关 + 知识库，Windows 上开 AI Station 和 Orca 客户端。默认不要求在本机跑模型——想跑再加 models 档。",
   "components": [
     { "id": "ai-stationd", "role": "required" },
     { "id": "orca", "role": "required" },
-    { "id": "ollama", "role": "recommended" },
-    { "id": "qdrant", "role": "recommended" },
-    { "id": "litellm", "role": "optional" },
-    { "id": "caddy", "role": "optional" },
-    { "id": "restic", "role": "optional" }
+    { "id": "magpie", "role": "required" },
+    { "id": "openviking", "role": "required" }
   ]
 }

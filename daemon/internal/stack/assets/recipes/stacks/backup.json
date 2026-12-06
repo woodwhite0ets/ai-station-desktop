@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "backup",
+  "title": "数据安全（加项档）",
+  "desc": "要定期加密备份才选：restic 把仓库与知识库数据写到本地或远端仓库。数据比机器贵的人才需要它。",
+  "components": [
+    { "id": "restic", "role": "required" }
+  ]
+}

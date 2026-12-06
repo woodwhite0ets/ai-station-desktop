@@ -151,17 +151,17 @@ func TestStatusReportRequiredMissing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("探测失败：%v", err)
 	}
-	if len(rep.Components) != 7 {
-		t.Fatalf("orca 档应有 7 个组件，实际 %d", len(rep.Components))
+	if len(rep.Components) != 4 {
+		t.Fatalf("orca 档应有 4 个组件，实际 %d", len(rep.Components))
 	}
 	if rep.Stack.ID != "orca" || rep.Stack.Title == "" {
 		t.Fatalf("stack 字段不对：%+v", rep.Stack)
 	}
-	if rep.Summary.Present != 0 || rep.Summary.Missing != 7 {
+	if rep.Summary.Present != 0 || rep.Summary.Missing != 4 {
 		t.Fatalf("替身里什么都没装：%+v", rep.Summary)
 	}
-	if rep.Summary.RequiredMissing != 2 {
-		t.Fatalf("orca 档有 2 个必需组件（ai-stationd / orca），实际 requiredMissing=%d", rep.Summary.RequiredMissing)
+	if rep.Summary.RequiredMissing != 4 {
+		t.Fatalf("orca 档四个组件都是必需（ai-stationd / orca / magpie / openviking），实际 requiredMissing=%d", rep.Summary.RequiredMissing)
 	}
 	for _, c := range rep.Components {
 		if c.ID == "" || c.Title == "" || c.Kind == "" || c.Role == "" {

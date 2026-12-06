@@ -3,51 +3,45 @@
   "id": "orca",
   "title": "Orca 工作台（host）",
   "kind": "user",
-  "desc": "常开站的工作台：仓库、worktree、终端和 agent 会话都在 host 上，Windows 客户端只是 UI。orca 档的主轴组件。",
+  "desc": "常开站的工作台：仓库、worktree、终端和 agent 会话都在 host 上，Windows 客户端只是 UI。orca 档的主轴组件，装的是 stablyai/orca 发布的 server-only tarball。",
   "requiresRoot": false,
-  "sizeMB": 90,
-  "ports": [
-    6768
-  ],
-  "dependsOn": [
-    "ai-stationd"
-  ],
+  "sizeMB": 178,
+  "ports": [6768],
+  "dependsOn": ["ai-stationd"],
   "detect": {
-    "binary": "orca",
-    "unit": "orca-serve.service",
-    "unitScope": "user",
+    "binary": "orca-ide",
+    "binaries": ["~/.local/bin/orca-ide", "/opt/Orca/resources/bin/orca-ide", "/usr/bin/orca-ide"],
     "port": 6768,
-    "versionArgs": [
-      "--version"
-    ]
+    "versionArgs": ["--version"]
   },
   "install": [
     {
       "installer": "release-binary",
       "repo": "stablyai/orca",
       "asset": "orca-server-linux-{arch}.tar.gz",
-      "archMap": {
-        "amd64": "x64",
-        "arm64": "arm64"
-      },
+      "archMap": { "amd64": "x64", "arm64": "arm64" },
       "sha256Asset": "orca-server-sha256sums.txt",
       "format": "tar.gz",
-      "extractTo": "/opt/orca",
-      "link": "/usr/local/bin/orca"
+      "extractTo": "~/.local/opt/orca",
+      "link": "~/.local/bin/orca-ide",
+      "notes": "实测 v1.4.292（ubuntu:24.04 容器）：tarball 里只有唯一顶层目录 orca-server-1.4.292-linux-x64/，可执行文件是它下面的 bin/orca-ide（524 B 启动器，按自身位置定位同级的 runtimes/node 与 orcad/），所以解包要剥掉那层顶层目录（--strip-components=1），落到 ~/.local/opt/orca/{bin,orcad,out,runtimes}；解完 178 MB（含自带 node 24 运行时）。link 指向包内 bin/orca-ide：启动器会 readlink -f 自己，经符号链接也能找到正确的根。"
     }
   ],
   "verify": [
     {
       "kind": "tcp",
       "port": 6768
+    },
+    {
+      "kind": "http",
+      "url": "http://127.0.0.1:6768/",
+      "expectStatus": 200,
+      "bodyContains": "Orca Web"
     }
   ],
-  "notes": "上游资产是 headless server（orca-server-*），桌面客户端另算。注册成 user 级 unit 属于 M6；本机现成的 orca-serve.service 是参照物，具体参数按上游文档填，不写死在这里。",
+  "notes": "两个来源都认：tarball 装到 ~/.local/opt/orca（本配方的路径），Orca 桌面客户端自带的那份在 /opt/Orca/resources/bin/orca-ide，detect 里都列。安装只要用户权限（不碰 /opt 与 /usr/local），所以 requiresRoot=false；host 端口 6768。",
   "uninstall": {
     "installer": "paths",
-    "paths": [
-      "/opt/orca",
-      "/usr/local/bin/orca"
-    ]
+    "paths": ["~/.local/opt/orca", "~/.local/bin/orca-ide"]
   }
 }

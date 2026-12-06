@@ -1777,10 +1777,9 @@ func TestStackPlanEndpoint(t *testing.T) {
 	if got.Stack.ID != "orca" || got.Stack.Title == "" || got.Stack.Desc == "" {
 		t.Fatalf("stack 不对：%+v", got.Stack)
 	}
-
 	// availableStacks：装配页的档位选择器就吃这一段（不再有独立的 list 端点）
-	if len(got.AvailableStacks) != 2 {
-		t.Fatalf("内置应有 2 个档位，实际 %d（%+v）", len(got.AvailableStacks), got.AvailableStacks)
+	if len(got.AvailableStacks) != 5 {
+		t.Fatalf("内置应有 5 个档位，实际 %d（%+v）", len(got.AvailableStacks), got.AvailableStacks)
 	}
 	defaults := 0
 	byID := map[string]bool{}
@@ -1802,15 +1801,18 @@ func TestStackPlanEndpoint(t *testing.T) {
 	if defaults != 1 {
 		t.Fatalf("默认档必须正好一个，实际 %d", defaults)
 	}
-	if !byID["minimal"] || !byID["orca"] {
-		t.Fatalf("availableStacks 应含 minimal 与 orca：%+v", got.AvailableStacks)
+	for _, id := range []string{"backup", "expose", "minimal", "models", "orca"} {
+		if !byID[id] {
+			t.Fatalf("availableStacks 应含 %s：%+v", id, got.AvailableStacks)
+		}
 	}
 
-	if len(got.Stack.Components) != 7 {
-		t.Fatalf("orca 档应有 7 个组件，实际 %d", len(got.Stack.Components))
+	// 默认档收成四件（PR #18 的方向），模型栈拆去 models 档
+	if len(got.Stack.Components) != 4 {
+		t.Fatalf("orca 档应有 4 个组件，实际 %d", len(got.Stack.Components))
 	}
-	if len(got.Steps) != 7 {
-		t.Fatalf("orca 档应有 7 步，实际 %d", len(got.Steps))
+	if len(got.Steps) != 4 {
+		t.Fatalf("orca 档应有 4 步，实际 %d", len(got.Steps))
 	}
 	pos := map[string]int{}
 	for i, st := range got.Steps {
@@ -1828,11 +1830,14 @@ func TestStackPlanEndpoint(t *testing.T) {
 			t.Fatalf("%s 的空数组应是 [] 而不是 null：%+v", st.ComponentID, st)
 		}
 	}
+	wantOrder := []string{"ai-stationd", "orca", "magpie", "openviking"}
+	for i, id := range wantOrder {
+		if got.Steps[i].ComponentID != id {
+			t.Fatalf("第 %d 步应是 %s，实际 %s", i+1, id, got.Steps[i].ComponentID)
+		}
+	}
 	if pos["ai-stationd"] > pos["orca"] {
 		t.Fatalf("依赖必须排在依赖者之前：%v", pos)
-	}
-	if pos["ollama"] > pos["litellm"] {
-		t.Fatalf("ollama 应排在 litellm 之前：%v", pos)
 	}
 
 	// minimal 档只有一步，换档位走同一份查询参数。
@@ -1897,8 +1902,8 @@ func TestStackPlanAvailableStacksFollowRecipes(t *testing.T) {
 	if !found {
 		t.Fatalf("--recipes 追加的档位没进 availableStacks：%+v", got.AvailableStacks)
 	}
-	if len(got.AvailableStacks) != 3 {
-		t.Fatalf("应有 3 个档位（minimal/orca/mine），实际 %d", len(got.AvailableStacks))
+	if len(got.AvailableStacks) != 6 {
+		t.Fatalf("应有 6 个档位（内置 5 个 + mine），实际 %d", len(got.AvailableStacks))
 	}
 	// 计划本身也按这个档位出（同一个响应喂「档位清单 + 计划」）
 	if got.Stack.ID != "mine" || len(got.Steps) != 1 || got.Steps[0].ComponentID != "ai-stationd" {
@@ -1911,7 +1916,7 @@ func TestStackPlanAvailableStacksFollowRecipes(t *testing.T) {
 // 界面据此显示「没有找到任何档位」而不是一个 400。
 func TestStackEmptySetIsNotAnError(t *testing.T) {
 	s := newTestServer(t, testConfig(t))
-	// 生产实现永远有内置两个档位；用 loader 注入「一个都没有」这个状态来钉住分支。
+	// 生产实现永远有内置档位（现在五个）；用 loader 注入「一个都没有」这个状态来钉住分支。
 	s.stackLoader = func(...string) (*stack.Set, error) {
 		return &stack.Set{Recipes: map[string]*stack.Recipe{}, Stacks: map[string]*stack.Stack{}}, nil
 	}
@@ -2071,10 +2076,10 @@ func TestStackStatusEndpoint(t *testing.T) {
 	if first.Stack.ID != "orca" || first.Stack.Title == "" {
 		t.Fatalf("stack 不对：%+v", first.Stack)
 	}
-	if len(first.Components) != 7 {
-		t.Fatalf("orca 档应有 7 个组件，实际 %d", len(first.Components))
+	if len(first.Components) != 4 {
+		t.Fatalf("orca 档应有 4 个组件，实际 %d", len(first.Components))
 	}
-	if first.Summary.Present != 0 || first.Summary.Missing != 7 || first.Summary.RequiredMissing != 2 {
+	if first.Summary.Present != 0 || first.Summary.Missing != 4 || first.Summary.RequiredMissing != 4 {
 		t.Fatalf("替身里什么都没装：%+v", first.Summary)
 	}
 	for _, c := range first.Components {

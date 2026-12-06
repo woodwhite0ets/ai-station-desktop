@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "id": "magpie",
+  "title": "模型网关（magpie）",
+  "kind": "user",
+  "desc": "本机的模型网关：客户端只认一个地址，上游 provider、模型档位和 key 都由它管。orca 档里的模型入口；知识库的 embedding 也走它。",
+  "requiresRoot": false,
+  "sizeMB": 101,
+  "ports": [
+    3430
+  ],
+  "dependsOn": [
+    "ai-stationd"
+  ],
+  "detect": {
+    "binary": "magpie",
+    "binaries": [
+      "~/.local/bin/magpie",
+      "~/.local/libexec/magpie"
+    ],
+    "port": 3430,
+    "versionArgs": [
+      "--version"
+    ]
+  },
+  "install": [
+    {
+      "installer": "release-binary",
+      "repo": "yetone/magpie",
+      "asset": "magpie-cli-linux-{arch}",
+      "archMap": {
+        "amd64": "amd64",
+        "arm64": "arm64"
+      },
+      "sha256Asset": "SHA256SUMS",
+      "format": "bin",
+      "link": "~/.local/bin/magpie",
+      "notes": "裸 ELF、静态链接的 Go 二进制（实测 file: ELF 64-bit LSB executable, x86-64, statically linked, stripped，101 MB），没有压缩包，所以只给 link、不写 extractTo。**用 cli 资产而不是 magpie-linux-{arch}**：后者是 GUI 版，实测在干净的 ubuntu:24.04 里连 --version 都起不来（缺 libwayland-client.so.0 / libglib-2.0.so.0），而这台工作站本来就没有桌面；cli 版在同样的空环境里直接 `magpie 0.1.5847`，`magpie web --addr … --gateway` 就是无桌面的网关形态。上游 v0.1.5847 提供 SHA256SUMS（含 magpie-cli-linux-amd64 / arm64 两行，实测校验通过）与 SHA256SUMS.sig；签名公钥未随包给出，配方只校验 sha256。"
+    }
+  ],
+  "verify": [
+    {
+      "kind": "tcp",
+      "port": 3430
+    }
+  ],
+  "notes": "key 与上游路由只进 magpie 自己的配置文件，不进配方、不进 plan/status 输出。验收只用 tcp：magpie 的 HTTP 面都要 key——无 key 时 /health 与 /v1/models 返 401 属于**正常**（要它启动时打印的那条带 key 的链接），拿 401/200 当判据会随认证模式假阴/假阳；「是不是它」由 detect 的二进制判据保证。起服务用 `magpie web --addr 0.0.0.0:3430 --gateway`（无桌面、可 SSH/WSL），这一条属于 M6 的 service 块，见契约 §6。",
+  "uninstall": {
+    "installer": "paths",
+    "paths": [
+      "~/.local/bin/magpie"
+    ]
+  }
+}
