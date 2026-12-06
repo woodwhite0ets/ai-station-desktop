@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"os"
@@ -123,9 +124,9 @@ func main() {
 		Addr:              cfg.Addr,
 		Handler:           srv.routes(),
 		ReadHeaderTimeout: 10 * time.Second,
-		// 动作最长 120 秒（契约 §11），写超时必须比它宽一点，否则长动作会被
-		// http.Server 提前掐断，前端只能看到连接被关掉。
-		WriteTimeout: 150 * time.Second,
+		// 动作总预算 300 秒（契约 §11），写超时必须比它宽，否则长动作会被
+		// http.Server 提前掐断，前端只能看到连接被关掉。320 = 300 预算 + 20 秒余量。
+		WriteTimeout: 320 * time.Second,
 		IdleTimeout:  120 * time.Second,
 	}
 
@@ -427,14 +428,32 @@ func (s *server) handleActions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.acts.Catalog())
 }
 
-// handleActionRun 执行一个动作。顺序固定：404（查不到）→ 400（缺 confirm）
-// → 403（远程触发 needsRoot）→ 409（有动作在跑 / 现在不能执行）→ 200（执行事实）。
+// handleActionRun 执行一个动作。顺序固定：404（查不到）→ 415（Content-Type 不对）
+// → 403（跨站守卫）→ 400（缺 confirm）→ 403（来源不是本机，在 actions.Run 里判）
+// → 409（有动作在跑 / 现在不能执行）→ 200（执行事实）。
 func (s *server) handleActionRun(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if !actions.Known(id) {
 		writeJSON(w, http.StatusNotFound, map[string]string{
-			"error":  "没有这个动作：" + id,
+			"error":  "没有这个动作：" + actions.TruncateForMessage(id),
 			"detail": "动作 id 只认契约 §11 表格里的六个常量，不接受任何其它取值。",
+		})
+		return
+	}
+	// 跨站防护的第一层：只接受 JSON 请求体。跨站页面发不出这个 Content-Type
+	// （会触发预检，预检被 cors 中间件拒），所以简单请求（text/plain）到不了执行面。
+	if err := requireJSONContentType(r); err != nil {
+		writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{
+			"error":  err.Error(),
+			"detail": "改系统的接口只接受 Content-Type: application/json；跨站表单/简单请求一律 415。",
+		})
+		return
+	}
+	// 第二、三层：Origin 白名单 + Sec-Fetch-Site。
+	if err := s.guardCrossSite(r); err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error":  err.Error(),
+			"detail": "只接受同源页面或原生客户端（curl / 桌面端）的请求；网页跨站调用一律拒绝。",
 		})
 		return
 	}
@@ -453,7 +472,9 @@ func (s *server) handleActionRun(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	res, err := s.acts.Run(r.Context(), id, sourceOf(r))
+	// 动作不绑在请求 ctx 上：客户端断开（刷新、关标签）不许中断正在跑的 apt-get，
+	// 装到一半被杀比慢更危险。预算由 actions 自己的总/单步超时负责。
+	res, err := s.acts.Run(context.WithoutCancel(r.Context()), id, sourceOf(r))
 	if err != nil {
 		var f *actions.Failure
 		if errors.As(err, &f) {
@@ -467,16 +488,82 @@ func (s *server) handleActionRun(w http.ResponseWriter, r *http.Request) {
 }
 
 // sourceOf 把「这次请求到底是不是本机」拼出来：回环地址 + 没有代理头才算本机。
-// 反代会把远程请求伪装成回环，所以任一代理头出现就按远程处理（契约 §11）。
+//
+// 判据只看「有没有这个头」，不看值：Header.Get 只取第一个值，于是
+// 「首值为空 + 后续有值」和「纯空白值」都会穿过旧实现（实测能跑到 apt-get）。
+// 这里用 Values() 判存在性，多值、空值、空白值一律算代理转发。
+// 头名大小写不敏感（http.Header 已规范化）。
 func sourceOf(r *http.Request) actions.Source {
 	proxied := ""
-	for _, h := range []string{"X-Forwarded-For", "X-Real-IP", "Forwarded"} {
-		if v := strings.TrimSpace(r.Header.Get(h)); v != "" {
-			proxied = h + ": " + v
-			break
+	for _, h := range []string{"X-Forwarded-For", "X-Real-IP", "Forwarded", "X-Client-IP", "True-Client-IP"} {
+		values := r.Header.Values(h)
+		if len(values) == 0 {
+			continue
 		}
+		proxied = h + " 存在（" + strconv.Itoa(len(values)) + " 个值）"
+		break
 	}
 	return actions.Source{Addr: r.RemoteAddr, Proxied: proxied}
+}
+
+// requireJSONContentType 是跨站防护的第一层：只认 application/json。
+func requireJSONContentType(r *http.Request) error {
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if ct == "" {
+		return errors.New("缺少 Content-Type")
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil || mediaType != "application/json" {
+		return errors.New("Content-Type 必须是 application/json（收到 " + truncateHeader(ct) + "）")
+	}
+	return nil
+}
+
+// guardCrossSite 是第二、三层：Origin 白名单 + Sec-Fetch-Site。
+//
+// Origin 缺失（curl / 桌面端原生请求）才放行；存在就必须在白名单里，
+// 且不允许是 null（沙箱 iframe 会给 null）。反代/web 预览部署要把网页 Origin
+// 写进 allowedOrigins，否则动作接口会被 403。
+func (s *server) guardCrossSite(r *http.Request) error {
+	if values := r.Header.Values("Origin"); len(values) > 0 {
+		allowed := map[string]bool{}
+		for _, o := range s.cfg.AllowedOrigins {
+			if o = strings.TrimSpace(o); o != "" {
+				allowed[o] = true
+			}
+		}
+		for _, origin := range values {
+			origin = strings.TrimSpace(origin)
+			if origin == "" || strings.EqualFold(origin, "null") || !allowed[origin] {
+				return errors.New("Origin 不被允许：" + truncateHeader(origin))
+			}
+		}
+	}
+	if site := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); site != "" {
+		switch site {
+		case "same-origin", "none":
+		default:
+			return errors.New("Sec-Fetch-Site 是 " + truncateHeader(site) + "：跨站页面不能触发动作")
+		}
+	}
+	return nil
+}
+
+// truncateHeader 把调用方能控制的头值截短再回显（不放大响应体）。
+func truncateHeader(v string) string {
+	v = strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == '\t' {
+			return ' '
+		}
+		return r
+	}, v)
+	if len(v) > 64 {
+		return v[:64] + "…（已截断）"
+	}
+	if v == "" {
+		return "空值"
+	}
+	return v
 }
 
 // ---------- 动作目录的体检来源（actions.Verifier） ----------

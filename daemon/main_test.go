@@ -92,15 +92,24 @@ func newTestServer(t *testing.T, cfg settings.Config) *server {
 	}
 	s.acts.LogPath = filepath.Join(actionsDir, "actions.log")
 	s.acts.Env = actions.Env{
-		LookPath:   func(string) (string, error) { return "", exec.ErrNotFound },
-		ReadFile:   func(string) ([]byte, error) { return nil, os.ErrNotExist },
-		Stat:       func(string) (os.FileInfo, error) { return nil, os.ErrNotExist },
-		Geteuid:    func() int { return 1000 },
-		Getenv:     func(string) string { return "" },
-		LookupUser: func() (string, string, string, error) { return "tester", "1000", "/home/tester", nil },
+		LookPath: func(string) (string, error) { return "", exec.ErrNotFound },
+		ReadFile: func(string) ([]byte, error) { return nil, os.ErrNotExist },
+		Stat:     func(string) (os.FileInfo, error) { return nil, os.ErrNotExist },
+		Geteuid:  func() int { return 1000 },
+		Getenv:   func(string) string { return "" },
+		LookupUser: func() (string, string, string, string, error) {
+			return "tester", "1000", "/home/tester", "tester", nil
+		},
+		Executable: func() (string, error) { return "/opt/ai-stationd/ai-stationd", nil },
 		Rand:       bytes.NewReader(bytes.Repeat([]byte{0x2a}, 64)),
 		Now:        func() time.Time { return time.Date(2026, 12, 6, 21, 4, 11, 0, time.UTC) },
 		UnitPath:   filepath.Join(actionsDir, "ai-stationd.service"),
+	}
+	// 装配测试（契约 §11 红线 5）：用真实的 doctor 检查集跑一遍启动断言。
+	// 这里就是生产路径——有人把 doctor 的 check id 改错，这一行会让 CI 红，
+	// 而不是等 daemon 在用户机器上 crash-loop 才发现。
+	if err := s.acts.SelfCheck(); err != nil {
+		t.Fatalf("动作目录与真实体检装配不上：%v", err)
 	}
 	return s
 }
@@ -989,21 +998,13 @@ func TestActionRunHTTPPolicy(t *testing.T) {
 	s := newTestServer(t, cfg)
 	h := s.routes()
 	auth := map[string]string{"Authorization": "Bearer secret-token"}
-
-	execCalls := 0
-	s.acts.Runner = func(context.Context, []string) (int, []byte, error) {
-		execCalls++
-		return 0, []byte("oops"), nil
-	}
-	s.acts.Env.ReadFile = func(p string) ([]byte, error) {
-		if p == "/etc/os-release" {
-			return []byte("ID=ubuntu\nID_LIKE=debian\n"), nil
-		}
-		return nil, os.ErrNotExist
+	jsonPost := map[string]string{"Authorization": "Bearer secret-token", "Content-Type": "application/json"}
+	post := func(path, remote string, headers map[string]string, body string) *httptest.ResponseRecorder {
+		return do(t, h, "POST", path, remote, headers, body)
 	}
 
 	// 404：查不到的 id（枚举查表，不解释调用方给的字符串）。
-	// 含 / 的 id 连路由都匹配不上（mux 只匹配单段），带 .. 的会被 mux 先清洗成 307。
+	// 含 / 的 id 连路由都匹配不上（mux 只匹配单段），带 .. 的会被 mux 先清洗成 3xx。
 	// 两条路都不可能走到执行面；handler 层的 404 由 actions 包的恶意 id 表覆盖。
 	hostile := []struct {
 		path string
@@ -1018,7 +1019,7 @@ func TestActionRunHTTPPolicy(t *testing.T) {
 		{path: "/api/actions/../../etc/passwd/run", cleaned: true},
 	}
 	for _, c := range hostile {
-		w := do(t, h, "POST", c.path, "127.0.0.1:5555", auth, `{"confirm":true}`)
+		w := post(c.path, "127.0.0.1:5555", jsonPost, `{"confirm":true}`)
 		if c.cleaned {
 			if w.Code/100 != 3 {
 				t.Fatalf("path=%s 返回 %d，期望 mux 的清洗重定向（3xx）", c.path, w.Code)
@@ -1030,21 +1031,62 @@ func TestActionRunHTTPPolicy(t *testing.T) {
 		}
 	}
 
-	// 400：没有 confirm。
-	w := do(t, h, "POST", "/api/actions/install.curl/run", "127.0.0.1:5555", auth, `{}`)
-	if w.Code != http.StatusBadRequest {
+	execCalls := 0
+	s.acts.Runner = func(context.Context, []string) (int, []byte, error) {
+		execCalls++
+		return 0, []byte("oops"), nil
+	}
+	s.acts.Env.ReadFile = func(p string) ([]byte, error) {
+		if p == "/etc/os-release" {
+			return []byte("ID=ubuntu\nID_LIKE=debian\n"), nil
+		}
+		return nil, os.ErrNotExist
+	}
+
+	// 415：Content-Type 不是 application/json（跨站页面的「简单请求」就是这个形状）。
+	simple := map[string]string{
+		"Authorization":  "Bearer secret-token",
+		"Content-Type":   "text/plain;charset=UTF-8",
+		"Origin":         "https://evil.example",
+		"Sec-Fetch-Site": "cross-site",
+	}
+	if w := post("/api/actions/install.node/run", "127.0.0.1:5555", simple, `{"confirm":true}`); w.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("简单请求返回 %d，期望 415（%s）", w.Code, w.Body.String())
+	}
+	// 415：压根没有 Content-Type。
+	if w := post("/api/actions/install.node/run", "127.0.0.1:5555", auth, `{"confirm":true}`); w.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("缺 Content-Type 返回 %d，期望 415", w.Code)
+	}
+
+	// 403：Content-Type 对了，但 Origin 不在白名单（能过 415 的攻击者仍然被挡）。
+	evilOrigin := map[string]string{"Authorization": "Bearer secret-token", "Content-Type": "application/json", "Origin": "https://evil.example"}
+	if w := post("/api/actions/install.node/run", "127.0.0.1:5555", evilOrigin, `{"confirm":true}`); w.Code != http.StatusForbidden {
+		t.Fatalf("跨站 Origin 返回 %d，期望 403（%s）", w.Code, w.Body.String())
+	}
+	// 403：Origin 是 null（沙箱 iframe）。
+	nullOrigin := map[string]string{"Authorization": "Bearer secret-token", "Content-Type": "application/json", "Origin": "null"}
+	if w := post("/api/actions/install.node/run", "127.0.0.1:5555", nullOrigin, `{"confirm":true}`); w.Code != http.StatusForbidden {
+		t.Fatalf("Origin: null 返回 %d，期望 403", w.Code)
+	}
+	// 403：Sec-Fetch-Site 是 cross-site（即使没有 Origin 也不放行）。
+	crossSite := map[string]string{"Authorization": "Bearer secret-token", "Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"}
+	if w := post("/api/actions/install.node/run", "127.0.0.1:5555", crossSite, `{"confirm":true}`); w.Code != http.StatusForbidden {
+		t.Fatalf("Sec-Fetch-Site: cross-site 返回 %d，期望 403", w.Code)
+	}
+	if execCalls != 0 {
+		t.Fatalf("被跨站守卫挡住的请求执行了 %d 次", execCalls)
+	}
+
+	// 400：没有 confirm（Origin 缺失 = 原生客户端）。
+	if w := post("/api/actions/install.curl/run", "127.0.0.1:5555", jsonPost, `{}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("缺 confirm 返回 %d，期望 400（%s）", w.Code, w.Body.String())
 	}
-	if !strings.Contains(w.Body.String(), "confirm") {
-		t.Fatalf("400 的说明应提到 confirm：%s", w.Body.String())
-	}
-	// 400：请求体不是 JSON。
-	if w := do(t, h, "POST", "/api/actions/install.curl/run", "127.0.0.1:5555", auth, `not-json`); w.Code != http.StatusBadRequest {
+	if w := post("/api/actions/install.curl/run", "127.0.0.1:5555", jsonPost, `not-json`); w.Code != http.StatusBadRequest {
 		t.Fatalf("非 JSON 请求体返回 %d，期望 400", w.Code)
 	}
 
 	// 403：远程来源（设备不在本机）+ needsRoot，且 detail 说明原因。
-	w = do(t, h, "POST", "/api/actions/install.curl/run", "192.168.1.50:41234", auth, `{"confirm":true}`)
+	w := post("/api/actions/install.curl/run", "192.168.1.50:41234", jsonPost, `{"confirm":true}`)
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("远程触发返回 %d，期望 403（%s）", w.Code, w.Body.String())
 	}
@@ -1059,20 +1101,45 @@ func TestActionRunHTTPPolicy(t *testing.T) {
 		t.Fatalf("403 响应=%+v", forbidden)
 	}
 
-	// 403：经过反向代理（来源是回环，但有 X-Forwarded-For）同样不放行。
-	w = do(t, h, "POST", "/api/actions/install.curl/run", "127.0.0.1:5555",
-		map[string]string{"Authorization": "Bearer secret-token", "X-Forwarded-For": "203.0.113.9"}, `{"confirm":true}`)
-	if w.Code != http.StatusForbidden {
-		t.Fatalf("代理转发返回 %d，期望 403（%s）", w.Code, w.Body.String())
+	// 403：代理头的各种变体（多值首值为空 / 纯空白）也必须算远程：
+	// 旧实现用 Header.Get 只看第一个值，这两种写法实测能跑到 apt-get。
+	for name, headers := range map[string]map[string]string{
+		"单值":             {"X-Forwarded-For": "203.0.113.9"},
+		"多值首值空":          {"X-Forwarded-For": ""},
+		"纯空白":            {"X-Forwarded-For": "   "},
+		"X-Real-IP":      {"X-Real-IP": "203.0.113.9"},
+		"X-Client-IP":    {"X-Client-IP": "203.0.113.9"},
+		"True-Client-IP": {"True-Client-IP": "203.0.113.9"},
+		"Forwarded":      {"Forwarded": "for=203.0.113.9"},
+	} {
+		hdr := map[string]string{"Authorization": "Bearer secret-token", "Content-Type": "application/json"}
+		for k, v := range headers {
+			hdr[k] = v
+		}
+		req := httptest.NewRequest("POST", "/api/actions/install.curl/run", strings.NewReader(`{"confirm":true}`))
+		req.RemoteAddr = "127.0.0.1:5555"
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		// 多值首值为空：模拟反代把攻击者的空首值原样转发。
+		for _, vs := range headers {
+			if vs == "" {
+				req.Header.Add("X-Forwarded-For", "203.0.113.9")
+			}
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("代理头 %s 返回 %d，期望 403（%s）", name, rec.Code, rec.Body.String())
+		}
 	}
-
 	if execCalls != 0 {
-		t.Fatalf("被挡住的请求执行了 %d 次", execCalls)
+		t.Fatalf("被来源门挡住的请求执行了 %d 次", execCalls)
 	}
 
-	// 200：本机 + root + 确认 → 真的走两步 apt。
+	// 200：本机 + root + 确认 → 真的走两步 apt（Origin 缺失 = 原生客户端）。
 	s.acts.Env.Geteuid = func() int { return 0 }
-	w = do(t, h, "POST", "/api/actions/install.curl/run", "127.0.0.1:5555", auth, `{"confirm":true}`)
+	w = post("/api/actions/install.curl/run", "127.0.0.1:5555", jsonPost, `{"confirm":true}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("本机触发返回 %d，期望 200（%s）", w.Code, w.Body.String())
 	}
@@ -1122,5 +1189,128 @@ func TestActionRunHTTPPolicy(t *testing.T) {
 	}
 	if strings.Contains(line, "oops") {
 		t.Fatalf("审计日志里出现了命令输出：%q", line)
+	}
+}
+
+// 装配测试：白名单命中的 Origin 与 same-origin 的 Sec-Fetch-Site 都必须放行。
+func TestActionRunAllowsWhitelistedOrigin(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.AllowedOrigins = []string{"https://station.example.com"}
+	s := newTestServer(t, cfg)
+	h := s.routes()
+	s.acts.Env.Geteuid = func() int { return 0 }
+	s.acts.Env.ReadFile = func(p string) ([]byte, error) {
+		if p == "/etc/os-release" {
+			return []byte("ID=ubuntu\nID_LIKE=debian\n"), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	s.acts.Runner = func(context.Context, []string) (int, []byte, error) { return 0, nil, nil }
+
+	headers := map[string]string{
+		"Content-Type":   "application/json",
+		"Origin":         "https://station.example.com",
+		"Sec-Fetch-Site": "same-origin",
+	}
+	w := do(t, h, "POST", "/api/actions/install.curl/run", "127.0.0.1:5555", headers, `{"confirm":true}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("白名单 Origin 返回 %d，期望 200（%s）", w.Code, w.Body.String())
+	}
+	// Sec-Fetch-Site: none（地址栏直接打开/原生壳）也要通。
+	headers["Sec-Fetch-Site"] = "none"
+	if w := do(t, h, "POST", "/api/actions/install.curl/run", "127.0.0.1:5555", headers, `{"confirm":true}`); w.Code != http.StatusOK {
+		t.Fatalf("Sec-Fetch-Site: none 返回 %d，期望 200", w.Code)
+	}
+}
+
+// 客户端断开不许中断已经开始的动作（装到一半被杀比慢更危险）。
+func TestActionRunSurvivesClientDisconnect(t *testing.T) {
+	cfg := testConfig(t)
+	s := newTestServer(t, cfg)
+	h := s.routes()
+	s.acts.Env.Geteuid = func() int { return 0 }
+	s.acts.Env.ReadFile = func(p string) ([]byte, error) {
+		if p == "/etc/os-release" {
+			return []byte("ID=ubuntu\nID_LIKE=debian\n"), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	started := make(chan struct{})
+	gate := make(chan struct{})
+	calls := make(chan int, 8)
+	n := 0
+	s.acts.Runner = func(context.Context, []string) (int, []byte, error) {
+		n++
+		calls <- n
+		if n == 1 {
+			close(started)
+		}
+		<-gate
+		return 0, nil, nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest("POST", "/api/actions/install.curl/run", strings.NewReader(`{"confirm":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "127.0.0.1:5555"
+	req = req.WithContext(ctx)
+	w := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		h.ServeHTTP(w, req)
+		close(done)
+	}()
+	<-started
+	cancel() // 客户端断开
+	close(gate)
+	<-done
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("断连后返回 %d，期望 200（%s）", w.Code, w.Body.String())
+	}
+	close(calls)
+	got := 0
+	for range calls {
+		got++
+	}
+	if got != 2 {
+		t.Fatalf("断连后只跑了 %d 步，期望 2 步都跑完", got)
+	}
+}
+
+// ---------- 启动断言的真装配测试（红线 5） ----------
+
+// partialVerifier 用一个「缺一条检查」的 id 集合，验证断言真的会失败。
+type partialVerifier struct {
+	ids    []string
+	checks map[string]actions.CheckSnapshot
+}
+
+func (v partialVerifier) Snapshots() map[string]actions.CheckSnapshot { return v.checks }
+func (v partialVerifier) CheckIDs() []string                          { return v.ids }
+func (v partialVerifier) Recheck(string, *settings.Config) (actions.CheckSnapshot, bool) {
+	return actions.CheckSnapshot{}, false
+}
+
+func TestSelfCheckFailsWhenVerifyIDMissing(t *testing.T) {
+	cfg := testConfig(t)
+	s := newTestServer(t, cfg) // 真实 doctor 装配，14 条全在，SelfCheck 已通过
+	all := s.CheckIDs()
+	if len(all) != 14 {
+		t.Fatalf("真实体检返回 %d 条，期望 14", len(all))
+	}
+	ids := make([]string, 0, len(all))
+	for _, id := range all {
+		if id != "node" { // 模拟「有人把 doctor 的 node 改名/删掉」
+			ids = append(ids, id)
+		}
+	}
+	svc := actions.New(cfg, partialVerifier{ids: ids}, nil)
+	err := svc.SelfCheck()
+	if err == nil {
+		t.Fatal("体检缺少 node 时启动断言必须失败（生产里就是 log.Fatalf）")
+	}
+	if !strings.Contains(err.Error(), "install.node") {
+		t.Fatalf("错误信息应点名是哪条动作：%v", err)
 	}
 }

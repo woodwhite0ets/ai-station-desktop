@@ -286,10 +286,29 @@
 
 - **`argv` 全部编译进二进制**。调用方唯一能影响的输入是 URL 里的动作 id，且只做**枚举查表**；查不到就 `404`。不拼接、不接受参数、不读调用方给的环境变量。
 - **不走 shell**：只用 `exec.CommandContext(name, args...)`，没有 `sh -c`，没有字符串拼接再执行。
-- **需要 root 的动作只接受本机来源**：`r.RemoteAddr` 解析后必须是回环地址，**且**不带任何反向代理头（`X-Forwarded-For` / `X-Real-IP` / `Forwarded`）——反代转发进来时来源永远是回环，只看 IP 等于没看。远程一律 `403`，`detail` 说明原因。界面必须二次确认后才发这个请求。
-- **同一时刻只有一个动作在跑**，第二个请求 `409`；总时长上限 **120 秒**，单步独立超时 **90 秒**；每步输出只保留**尾部 8 KiB**。
-- **每个动作都必须有一条 `verifyCheckId`，且该 id 必须存在于 §10 的 14 条检查里**；daemon 启动时断言，对不上直接起不来（`log.Fatalf`），不靠人记得。
+- **只接受 JSON 请求体 + 同源来源**：三层一起生效（见下面「跨站防护」），任意网页的简单请求到此为止。
+- **需要 root 的动作只接受本机来源**：`r.RemoteAddr` 解析后必须是回环地址，**且**没有任何反向代理头（`X-Forwarded-For` / `X-Real-IP` / `Forwarded` / `X-Client-IP` / `True-Client-IP`）。判据只看**有没有这个头**，不看值：多值、空值、纯空白都算「经代理转发」。远程一律 `403`，`detail` 说明原因。界面必须二次确认后才发这个请求。
+- **同一时刻只有一个动作在跑**，第二个请求 `409`。
+- **时间预算**：总预算 **300 秒**（`MaxTotalDuration`），单步 **120 秒**（`MaxStepDuration`），宽限期 **5 秒**（`KillGrace`）。总预算必须大于各步之和：`install.*` 是两步（`apt-get update` + `apt-get install`），两步各 120 秒最坏 240 秒。反过来的配比（总 120 秒、单步 90 秒）会让慢镜像下第二步必然被总时长掐断。
+- **超时杀整个进程组**：`Setpgid` 后 `kill(-pgid, SIGTERM)`，宽限期后 `kill(-pgid, SIGKILL)`。只杀父进程会留下持有 `/var/lib/dpkg/lock-frontend` 的孤儿 `dpkg`，之后每次装包都失败在「Could not get lock」。
+- **动作不绑在请求的 ctx 上**：`context.WithoutCancel(r.Context())` + 自己的预算。客户端断开（刷新、关标签）不会中断正在跑的 `apt-get`——装到一半被杀比慢更危险。
+- **每步输出只保留尾部 8 KiB**（`MaxOutputBytes`）。
+- **每个动作都必须有一条 `verifyCheckId`，且该 id 必须存在于 §10 的 14 条检查里**；daemon 启动时断言，对不上直接起不来（`log.Fatalf`）。**这是有意的取舍**：一项纯代码一致性错误（例如有人把 doctor 的 `node` 改名）会让 daemon 在启动时崩（crash-loop），而不是带着一条没有依据的「能改系统」的动作继续跑；自己的 bug 要早暴露。`main_test.go` 里的装配测试用真实 doctor 检查集跑这条断言，所以 CI 会先红。
 - **零第三方依赖**：只用标准库。
+
+### 跨站防护（`POST /api/actions/{id}/run` 专有）
+`Origin` 白名单在旧版本里只是**响应头**，不是访问控制：任意网页用 `Content-Type: text/plain` 的简单请求（不触发预检）就能让本机 daemon 跑 `apt-get`。现在三层一起生效，缺一不可：
+
+| 层 | 规则 | 失败码 |
+| --- | --- | --- |
+| 1 | `Content-Type` 必须是 `application/json`（允许带 charset 等参数）；缺失或其它类型一律拒绝 | `415` |
+| 2 | `Origin` 存在时必须是 `allowedOrigins` 里的值，且**不允许**是 `null`（沙箱 iframe 会给 null） | `403` |
+| 3 | `Sec-Fetch-Site` 存在时必须是 `same-origin` 或 `none` | `403` |
+
+- 第 1 层是主防线：跨站页面发不出 `application/json`（会触发预检，预检被 CORS 中间件拒），所以简单请求根本到不了执行面。
+- 第 2、3 层覆盖「预检被绕过」「浏览器不发预检」的残余情况。
+- **`Origin` 缺失才放行**：curl、桌面端原生请求（无浏览器上下文）不带 `Origin`。
+- **反代 / web 预览部署必须把网页的 Origin 写进 `allowedOrigins`**，否则动作接口会对浏览器一律 `403`（这是有意的：daemon 无法区分「同源页面」和「反代转进来的跨站页面」）。
 
 ### `GET /api/actions`
 ```json
@@ -312,16 +331,16 @@
   ]
 }
 ```
-- `running` 非 `null` 时是 `{ "id": "install.node", "startedAt": "2026-12-06T21:04:11+08:00" }`，前端据此禁用所有按钮。
+- `running` 非 `null` 时是 `{ "id": "install.node", "startedAt": "…" }`，前端据此禁用所有按钮。
 - `group` ∈ `deps` | `config`；`dependsOn` 在 v1 恒为 `[]`（字段保留给后续版本，前端不要依赖它非空）。
-- **这个接口不产生子进程**：`available` 的推导只读 `PATH`、配置文件与 `last doctor 缓存`。
+- **这个接口不产生子进程**：`available` 的推导只读 `PATH`、`config.json`、`/etc/os-release`、`/run/systemd/system`（以及目标 systemd 单元文件）与最近一次体检的缓存。
 
 ### 可用性推导（`available` / `blockedReason`）
 判定顺序固定，第一个命中的就是 `blockedReason`：
 
 | # | 条件 | `available` | `blockedReason`（人话） |
 | --- | --- | --- | --- |
-| 1 | 计划判定「本机不该跑」 | `false` | 认不出发行版 → `不认识的发行版，请手动安装`；进程不是 root → 说明权限并给出可手工执行的命令；没有 systemd → 说明缺前提 |
+| 1 | 计划判定「本机不该跑」 | `false` | 认不出发行版 → `不认识的发行版，请手动安装`；进程不是 root → 说明这是刻意降级并给出可手工执行的命令；没有 systemd → 说明缺前提；既有 systemd 单元内容不同 → 说明没有覆盖并给出差异摘要 |
 | 2 | 计划判定「已经做好了」 | `false` | 已装好 / 已有 token / 已是回环地址 / 单元已注册 |
 | 3 | 体检结论 | 见下 | 已经是 ok、体检里这项不适用… |
 | 4 | 其余 | `true` | `""` |
@@ -331,8 +350,10 @@
 - `check-missing`（`install.*` / `set.*`）：**该检查是 `warn` 或 `fail` 才 `true`**——已经 `ok` 的动作不必再跑；检查是 `skip` 则此路不通。
 - `check-present`（`enable.autostart`）：**该检查是 `ok` 才 `true`**——它消费的是「有没有 systemd」这个前提，而不是「已经注册好了」。是否已经 enabled/active 在 `POST` 时判定（见「幂等」）。
 
+**非 root 部署是刻意降级，不是 bug**：`packaging/ai-stationd.service` 推荐的部署是工作站用户身份，而 `install.*` 与 `enable.autostart` 要 root。这时它们恒为 `available:false`，`blockedReason` 给出「以 root 启动 daemon，或手工执行 `<命令>`」。daemon **从不自己提权**（不做 `sudo`、不做 setuid）：一个能自己提权的守护进程等于把「执行面收成有限集合」这件事作废。想一键装包，就用 root 起 daemon（代价是自检里依赖用户会话的项会失败）；不想用 root，就把这四条当「给你命令」用。
+
 ### `POST /api/actions/{id}/run`
-请求体只有 `{"confirm": true}`：没有 `confirm: true` → `400`（原样只认这一个字段，其它字段一律忽略）。
+请求体只有 `{"confirm": true}`：没有 `confirm: true` → `400`（原样只认这一个字段，其它字段一律忽略）。请求还必须满足上面「跨站防护」的三条。
 
 成功或执行过（`200`）：
 ```json
@@ -354,37 +375,44 @@
 - **失败也是 `200`**：`ok: false`，`error` 一句人话，`steps` 如实给出哪一步失败、`exitCode`、`output` 尾部；失败之后不再跑后面的步骤，也不回填 `verify`。
 - **`argv` 为空数组**表示这一步不是子进程，而是 daemon 自己做的文件操作（写 `config.json`、写 systemd 单元）；此时 `output` 里说明它做了什么。它们同样计入 `steps`，不假装是命令。
 - `truncated: true` 表示这一步的输出超过 8 KiB，`output` 只保留尾部。
-- 成功后**自动重跑对应体检并回填 `verify`**，用户不用再点一次体检。`verify.status` 取值同 §10（`ok` / `warn` / `fail` / `skip`），`detail` 是那条检查的解释；改了配置的动作会追加「配置文件已写盘，daemon 重启后生效」。
+- 成功后**自动重跑对应体检并回填 `verify`**，用户不用再点一次体检。`verify.status` 取值同 §10，`detail` 是那条检查的解释；改了配置的动作会追加「配置文件已写盘，daemon 重启后生效」。
+- **`secret`（只在 `set.token` 成功时出现一次）**：明文 token 放在响应顶层的 `secret` 字段，界面应一次性展示 + 提供复制，并明写「只显示这一次」。`steps[].output`、`verify`、审计日志、`GET /api/actions` 与任何后续接口都**不会**再出现它。
 
-状态码（判定顺序就是这个顺序）：
+状态码（判定顺序就是这个顺序：`404` → `415` → `403`（跨站守卫）→ `400`（缺 confirm）→ `403`（来源不是本机）→ `409` → `200`）：
 
 | 码 | 含义 | 说明 |
 | --- | --- | --- |
-| `404` | 没有这个 id | 枚举查表；`../../etc/passwd`、`install.node;rm -rf /`、`$(whoami)`、空串等一律到此为止，不产生任何执行 |
+| `404` | 没有这个 id | 枚举查表；`../../etc/passwd`、`install.node;rm -rf /`、`$(whoami)` 等一律到此为止，不产生任何执行。空串与含 `/` 的串由 mux 的路径清洗先处理（`3xx` 或路由不匹配），响应体不是本节的 `{error,detail}` 形状 |
+| `415` | `Content-Type` 不是 `application/json` | 跨站页面的简单请求在这里被挡住（见「跨站防护」第 1 层） |
+| `403` | `Origin` / `Sec-Fetch-Site` 不合法，或远程触发 `needsRoot` / `localOnly` 动作 | 带代理头也算远程；`detail` 说明来源与原因 |
 | `400` | 缺 `confirm: true` | 请求体不合法 |
-| `403` | 远程触发 `needsRoot` 动作 | 带代理头也算远程；`detail` 说明来源与原因 |
-| `409` | 已有动作在跑 / 动作现在不能执行 | 并发只允许一个；发行版不认识、进程不是 root、缺前提也归到这里，`detail` 给人话 |
+| `409` | 已有动作在跑 / 动作现在不能执行 | 并发只允许一个；发行版不认识、进程不是 root、缺前提、既有单元内容冲突也归到这里，`detail` 给人话 |
 | `200` | 执行过（含 `ok: false`） | 执行过的事实要如实返回 |
 
 错误体统一是 `{"error": "一句话", "detail": "为什么，怎么办"}`。
 
 ### 六个动作（v1 就这六个，id 固定）
 
-| id | 干什么 | `needsRoot` | 幂等判定（已做好就不执行） | `verifyCheckId` | `requiresRestart` |
-|---|---|---|---|---|---|
-| `install.curl` | 装 curl | 是 | `LookPath("curl")` 已有 → 跳过 | `curl` | 否 |
-| `install.node` | 装 Node.js + npm | 是 | `LookPath("node")` 已有 → 跳过 | `node` | 否 |
-| `install.git` | 装 git | 是 | `LookPath("git")` 已有 → 跳过 | `git` | 否 |
-| `set.token` | 生成 32 字节随机 token 写进 `config.json` | 否 | 已有非空 token → 跳过 | `token` | **是** |
-| `set.listen-loopback` | 把 `addr` 改回 `127.0.0.1:<原端口>` | 否 | 已是回环 → 跳过 | `listen-addr` | **是** |
-| `enable.autostart` | 注册 systemd 单元并 `enable --now` | 是 | 已 enabled 且 active → 跳过 | `systemd` | 否 |
+| id | 干什么 | `needsRoot` | 只允许本机 | 幂等判定（已做好就不执行） | `verifyCheckId` | `requiresRestart` |
+|---|---|---|---|---|---|---|
+| `install.curl` | 装 curl | 是 | 是 | `LookPath("curl")` 已有 → 跳过 | `curl` | 否 |
+| `install.node` | 装 Node.js + npm | 是 | 是 | `LookPath("node")` 已有 → 跳过 | `node` | 否 |
+| `install.git` | 装 git | 是 | 是 | `LookPath("git")` 已有 → 跳过 | `git` | 否 |
+| `set.token` | 生成 32 字节随机 token 写进 `config.json` | 否 | 否* | 已有非空 token → 跳过 | `token` | **是** |
+| `set.listen-loopback` | 把 `addr` 改回 `127.0.0.1:<原端口>` | 否 | 是 | 已是回环 → 跳过 | `listen-addr` | **是** |
+| `enable.autostart` | 注册 systemd 单元并 `enable --now` | 是 | 是 | 已 enabled 且 active → 跳过 | `systemd` | 否 |
+
+\* `set.token` 没有单独的来源门：没有 token 时鉴权中间件本来就只允许回环（见文首鉴权说明），有 token 时它又会被幂等判定跳过。
 
 - 幂等命中时返回 `200` + `ok: true` + `"skipped": true` + `skipReason`，`steps` 为空数组：**跳过就是跳过，不假装执行过**，也不写审计日志。
 - `install.*` 的判定顺序是「已装好 → 认得出发行版 → 有权限」，所以真机上已经装好的依赖会显示「已是 ok，不用再跑」，而不是「进程没有权限」。
-- `set.token`：读现有 `config.json` 的全部字段 → 只改 `token` → 原子写（同目录临时文件 → `fsync` → `rename`）→ **保留权限位**（新建文件 `0600`）。token 是 32 字节随机数的十六进制（64 位），**响应、步骤输出、审计日志里都不出现它**。`AI_STATION_TOKEN` 环境变量存在时该动作 `available: false`（改文件不会生效）。
-- `set.listen-loopback`：保留原端口，只把主机部分换成 `127.0.0.1`；原 `addr` 解析不出端口时用 `7777`。`AI_STATION_ADDR` 环境变量存在时同理不可用。
-- `enable.autostart`：单元内容来自 `packaging/ai-stationd.service`（`daemon/internal/actions/assets/` 里是同一内容的副本，`go test` 会比对两边），按**运行 daemon 的那个用户**填好 `User` / `Group` / `UID` / `HOME` / `PATH` 后写入 `/etc/systemd/system/ai-stationd.service`，再 `systemctl daemon-reload`、`systemctl enable --now ai-stationd.service`。没有 systemd（`/run/systemd/system` 不存在或没有 `systemctl`）时 `available: false`，不猜。
-- **daemon 从不自己提权**：`needsRoot` 的动作要求 daemon 本身以 root 运行，否则 `available: false` + 「当前进程不是 root」并给出可以手工粘贴的命令。不做 `sudo`，不做 setuid。
+- **`set.token`**：读现有 `config.json` 的全部字段 → 只改 `token` → 原子写（同目录临时文件 → `fsync` → `rename`）→ **权限强制 `0600`**（不沿用旧权限位：旧文件是 0644 时新 token 会被同机其它用户读到）。token 是 32 字节随机数的十六进制（64 位），**明文只在那一次响应的 `secret` 字段里出现**，步骤输出只说路径与长度。`AI_STATION_TOKEN` 环境变量存在时该动作 `available: false`（改文件不会生效）。
+- **`set.listen-loopback`**：保留原端口（解析不出或越界时用 `7777`），只把主机部分换成 `127.0.0.1`。它**只接受本机来源**：远程触发等于把远程客户端自己锁在门外。`AI_STATION_ADDR` 环境变量存在时同理不可用。
+- **`enable.autostart`**：单元内容来自 `packaging/ai-stationd.service`（`daemon/internal/actions/assets/` 里是同一内容的副本，`go test` 会比对两边），按**运行 daemon 的那个用户**填好 `User`（用户名）、`Group`（**主组名**，不是用户名）、`UID`、`HOME`、`PATH`，`ExecStart` 用 `os.Executable()` 解析出的**真实路径**（不硬编码 `/usr/local/bin/ai-stationd`），再 `systemctl daemon-reload`、`systemctl enable --now ai-stationd.service`。
+  - **绝不静默覆盖**：目标单元已存在且内容与本次生成的不同 → 不写、不覆盖，`available:false` + `blockedReason` 给出「已存在 …，内容与本次模板不同，没有覆盖」与**差异摘要**；`POST` 返回 `409`，`detail` 同样是这段文字。已有的 `User=` / `ExecStart=` 一行都不会被动。
+  - 内容一致时只补齐 enable（保留既有权限位）。
+  - 没有 systemd（`/run/systemd/system` 不存在或没有 `systemctl`）时 `available: false`，不猜。
+  - 填充前校验每个字段只含 `[A-Za-z0-9._@/-]`：被手改过的 `/etc/passwd` 不能往 root 拥有的单元里塞换行与额外指令。
 
 ### 装包命令按发行版分派（只认三种）
 读 `/etc/os-release` 的 `ID` 与 `ID_LIKE`：
@@ -402,9 +430,15 @@
 - 每次**真的执行了**的动作追加一行到 `<配置目录>/actions.log`（`0600`），五列制表符分隔：
   `时间(RFC3339) \t id \t 来源(RemoteAddr) \t ok \t 耗时`。
 - **不记录 token，不记录命令输出**（可能含敏感信息）：输出只回给本次调用方。
-- 幂等跳过、`404/400/403/409` 都不写审计（没有执行）。
+- 幂等跳过、`404/400/403/415/409` 都不写审计（没有执行）。
 - 动作目录与进度是内存状态：daemon 重启后 `running` 回到 `null`，不做持久化。
 
 ### 与 §10 的分工
 - `/api/doctor` 回答「这台机器**现在**什么状态」，配置项由 daemon 启动时读一次，改配置要重启；
 - 动作的 `verify` 回答「我**刚才那一下**改对了吗」，改了配置的动作按**磁盘上的新配置**跑一遍体检（用一次性 checker），所以 `verify.status` 可能比同时刻的 `/api/doctor` 更「绿」——这是有意的，两边各自的语义都写在这里。
+
+### 部署前提与残余风险
+- **反代必须转发代理头**。整道「只允许本机」的门只有一条判据：有没有代理头。如果 Caddy/nginx 被显式配成不转发 `X-Forwarded-For`（`proxy_set_header X-Forwarded-For "";`、关掉 `proxy_pass_request_headers`，或用了不写这些头的隧道/端口映射），远程请求的 `RemoteAddr` 就是 `127.0.0.1`、代理头一个都没有 → 这道门**失效**，此时**只有 token 是防线**（无 token 时等于对外裸奔）。`doctor` 的 `token` 检查会提示这一点。
+- **反代 / web 预览必须配置 `allowedOrigins`**，否则跨站防护第 2 层会把浏览器发来的动作请求全部 `403`（curl 与桌面端原生请求不带 `Origin`，不受影响）。
+- **`http.Server.WriteTimeout` 是 320 秒** = 300 秒动作预算 + 20 秒余量。改预算时这个数要跟着改，否则长动作会被提前掐断。
+- 结构性加固（给「能改系统」的动作单开一个只监听 `127.0.0.1` 的端口或 Unix socket，让反代结构上到不了）留到下一个里程碑：那时这整道来源门可以从「猜头」退化成「端口即策略」。

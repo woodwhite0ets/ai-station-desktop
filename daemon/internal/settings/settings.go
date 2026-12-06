@@ -52,7 +52,8 @@ type Config struct {
 	SelftestTimeout string `json:"selftestTimeout"`
 	// DiskMounts 要展示水位的挂载点。
 	DiskMounts []string `json:"diskMounts"`
-	// AllowedOrigins CORS 白名单。同源反代部署时留空即可。
+	// AllowedOrigins CORS 白名单，同时是 POST /api/actions/* 的 Origin 访问控制
+	// （契约 §11）：走反代/web 预览访问界面时必须填网页 Origin，否则动作接口 403。
 	AllowedOrigins []string `json:"allowedOrigins"`
 
 	// Path 实际读取的配置文件路径（空表示用的是纯默认值）。

@@ -22,7 +22,14 @@ type Runner func(ctx context.Context, argv []string) (exitCode int, output []byt
 //
 // 环境只继承 daemon 自己的（系统命令需要 PATH），额外固定注入
 // DEBIAN_FRONTEND=noninteractive 让 apt 不弹交互；调用方给不了任何环境变量。
-func ExecRunner() Runner {
+//
+// 超时必须杀掉**整个进程组**：apt-get 会 fork dpkg，只杀父进程会留下持锁的孤儿
+// （之后每次装包都报 "Could not get lock"）。所以 Setpgid，并在 ctx 到期时
+// 先 SIGTERM 整组、宽限期后 SIGKILL 整组（见 procgroup_*.go）。
+func ExecRunner() Runner { return ExecRunnerWithGrace(KillGrace) }
+
+// ExecRunnerWithGrace 与 ExecRunner 相同，只是宽限期可注入（测试用它把 5 秒压到毫秒）。
+func ExecRunnerWithGrace(grace time.Duration) Runner {
 	return func(ctx context.Context, argv []string) (int, []byte, error) {
 		if len(argv) == 0 {
 			return -1, nil, errors.New("空命令")
@@ -32,8 +39,14 @@ func ExecRunner() Runner {
 		// 超过上限的输出只留尾部：不把 apt 的几 MB 输出攒在内存里。
 		tail := newTailBuffer(MaxOutputBytes)
 		cmd.Stdout, cmd.Stderr = tail, tail
-		cmd.WaitDelay = 2 * time.Second
+		setProcessGroup(cmd)
+		cmd.Cancel = func() error { return terminateProcessGroup(cmd, grace) }
+		cmd.WaitDelay = grace + 2*time.Second
 		err := cmd.Run()
+		if ctx.Err() != nil {
+			// 兜底：父进程退出后组里可能还有不理会 SIGTERM 的孙进程。
+			killProcessGroup(cmd)
+		}
 		code := 0
 		if err != nil {
 			var ee *exec.ExitError
@@ -118,16 +131,20 @@ func (s *Service) Run(ctx context.Context, id string, src Source) (Result, error
 		// 唯一的入口：枚举查表。查不到就是 404，绝不尝试解释调用方给的字符串。
 		return Result{}, &Failure{
 			Status:  http.StatusNotFound,
-			Message: "没有这个动作：" + truncateForMessage(id),
+			Message: "没有这个动作：" + TruncateForMessage(id),
 			Detail:  "动作 id 只认契约 §11 表格里的六个常量，不接受任何其它取值。",
 		}
 	}
-	if spec.NeedsRoot && !src.Local() {
-		return Result{}, &Failure{
-			Status:  http.StatusForbidden,
-			Message: "需要管理员权限的动作只允许在本机触发",
-			Detail:  src.Explain(),
+	// 来源门：needsRoot（要管理员权限）与 localOnly（会把远程客户端自己锁在门外）
+	// 都只接受本机请求。远程一律 403，且在这里就返回——runner 一次都不会被调用。
+	if !src.Local() && (spec.NeedsRoot || spec.LocalOnly) {
+		message := "需要管理员权限的动作只允许在本机触发"
+		detail := src.Explain()
+		if !spec.NeedsRoot {
+			message = "这个动作只允许在本机触发"
+			detail += "它会把监听地址改成回环，远程触发等于把远程客户端自己锁在门外。"
 		}
+		return Result{}, &Failure{Status: http.StatusForbidden, Message: message, Detail: detail}
 	}
 	env := s.env()
 	startedAt := env.Now()
@@ -151,10 +168,18 @@ func (s *Service) Run(ctx context.Context, id string, src Source) (Result, error
 		}
 	}
 
+	// 总预算从「开始干活」那一刻算起：幂等探测也在这条预算里，
+	// 免得「探测 30 秒 + 执行 300 秒」超过 http 层的写超时。
+	runCtx, cancel := context.WithTimeout(ctx, s.totalTimeout())
+	defer cancel()
+
 	// 幂等：已经做好的事就明说「跳过」，不假装执行过（也不写审计）。
 	skipReason := plan.SkipReason
 	if !plan.Skip && spec.Precheck != nil {
-		if skipped, reason := spec.Precheck(ctx, s.Runner); skipped {
+		precheckCtx, cancelPrecheck := context.WithTimeout(runCtx, precheckTimeout)
+		skipped, reason := spec.Precheck(precheckCtx, s.Runner)
+		cancelPrecheck()
+		if skipped {
 			skipReason = reason
 		}
 	}
@@ -167,8 +192,6 @@ func (s *Service) Run(ctx context.Context, id string, src Source) (Result, error
 		return res, nil
 	}
 
-	runCtx, cancel := context.WithTimeout(ctx, s.totalTimeout())
-	defer cancel()
 	ok, msg := s.execute(runCtx, env, &res, plan.Steps)
 	finishedAt := env.Now()
 
@@ -187,9 +210,10 @@ func (s *Service) Run(ctx context.Context, id string, src Source) (Result, error
 
 // execute 顺序跑完所有步骤；任一步失败就停下（后面的步骤不再跑），并把事实写回 res。
 func (s *Service) execute(ctx context.Context, env Env, res *Result, steps []Step) (bool, string) {
+	secret := ""
 	for _, st := range steps {
 		start := env.Now()
-		out, code, note, failed := s.runStep(ctx, env, st)
+		out, stepSecret, code, note, failed := s.runStep(ctx, env, st)
 		entry := StepResult{
 			Title:      st.Title,
 			Argv:       argvOf(st),
@@ -206,6 +230,9 @@ func (s *Service) execute(ctx context.Context, env Env, res *Result, steps []Ste
 		entry.Truncated = truncated
 		entry.Output = strings.ToValidUTF8(string(body)+suffix, "")
 		res.Steps = append(res.Steps, entry)
+		if stepSecret != "" {
+			secret = stepSecret
+		}
 		if failed {
 			if note != "" {
 				return false, note
@@ -216,20 +243,22 @@ func (s *Service) execute(ctx context.Context, env Env, res *Result, steps []Ste
 			return false, "「" + st.Title + "」失败"
 		}
 	}
+	// 只有整条动作成功才把一次性明文交出去（set.token 只有一个步骤）。
+	res.Secret = secret
 	return true, ""
 }
 
 // runStep 跑一步：Apply 是 daemon 自己的文件操作，否则是一条常量 argv 的子进程。
-func (s *Service) runStep(ctx context.Context, env Env, st Step) (out []byte, code int, note string, failed bool) {
+func (s *Service) runStep(ctx context.Context, env Env, st Step) (out []byte, secret string, code int, note string, failed bool) {
 	if st.Apply != nil {
-		text, err := st.Apply(env)
+		applied, err := st.Apply(env)
 		if err != nil {
-			return []byte(text), 1, "这一步失败：" + err.Error(), true
+			return []byte(applied.Output), "", 1, "这一步失败：" + err.Error(), true
 		}
-		return []byte(text), 0, "", false
+		return []byte(applied.Output), applied.Secret, 0, "", false
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, -1, "总时长超过 " + s.totalTimeout().String() + "，这一步没有开始", true
+		return nil, "", -1, "总预算 " + s.totalTimeout().String() + " 已用完，这一步没有开始", true
 	}
 	stepCtx, cancel := context.WithTimeout(ctx, s.stepTimeout())
 	code, out, err := s.Runner(stepCtx, st.Argv)
@@ -238,15 +267,15 @@ func (s *Service) runStep(ctx context.Context, env Env, st Step) (out []byte, co
 	cancel()
 	switch {
 	case totalTimedOut:
-		return out, code, "总时长超过 " + s.totalTimeout().String() + "：这一步被中止", true
+		return out, "", code, "总预算 " + s.totalTimeout().String() + " 用完：这一步连同它的进程组被中止", true
 	case stepTimedOut:
-		return out, code, "这一步超过 " + s.stepTimeout().String() + " 被中止", true
+		return out, "", code, "这一步超过 " + s.stepTimeout().String() + "，连同进程组被中止", true
 	case err != nil:
-		return out, code, "启动失败：" + err.Error(), true
+		return out, "", code, "启动失败：" + err.Error(), true
 	case code != 0:
-		return out, code, "退出码 " + strconv.Itoa(code), true
+		return out, "", code, "退出码 " + strconv.Itoa(code), true
 	}
-	return out, 0, "", false
+	return out, "", 0, "", false
 }
 
 func argvOf(st Step) []string {
@@ -387,8 +416,8 @@ func field(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// truncateForMessage 只用于错误文本：调用方给的 id 不能把日志/响应撑爆。
-func truncateForMessage(s string) string {
+// TruncateForMessage 只用于错误文本：调用方给的 id 不能把日志/响应撑爆。
+func TruncateForMessage(s string) string {
 	const max = 64
 	if len(s) <= max {
 		return s

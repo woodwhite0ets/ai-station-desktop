@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -151,12 +154,13 @@ func newHarness(t *testing.T) *harness {
 		},
 		Geteuid: func() int { return 0 },
 		Getenv:  func(string) string { return "" },
-		LookupUser: func() (string, string, string, error) {
-			return "tester", "1000", "/home/tester", nil
+		LookupUser: func() (string, string, string, string, error) {
+			return "tester", "1000", "/home/tester", "tester", nil
 		},
-		Rand:     bytes.NewReader(bytes.Repeat([]byte{0x0f}, 64)),
-		Now:      func() time.Time { return time.Date(2026, 12, 6, 21, 4, 11, 0, time.UTC) },
-		UnitPath: filepath.Join(dir, "ai-stationd.service"),
+		Executable: func() (string, error) { return "/opt/ai-stationd/ai-stationd", nil },
+		Rand:       bytes.NewReader(bytes.Repeat([]byte{0x0f}, 64)),
+		Now:        func() time.Time { return time.Date(2026, 12, 6, 21, 4, 11, 0, time.UTC) },
+		UnitPath:   filepath.Join(dir, "ai-stationd.service"),
 	}
 	h.svc = svc
 	return h
@@ -491,8 +495,8 @@ func TestTotalTimeoutLimitsWholeRun(t *testing.T) {
 	if res.OK {
 		t.Fatal("总时长超过上限必须 ok:false")
 	}
-	if !strings.Contains(res.Error, "总时长") {
-		t.Fatalf("error 应说明总时长上限：%q", res.Error)
+	if !strings.Contains(res.Error, "总预算") {
+		t.Fatalf("error 应说明总预算用完：%q", res.Error)
 	}
 }
 
@@ -727,7 +731,8 @@ func TestArgvAreConstants(t *testing.T) {
 
 func TestSetTokenWritesConfig(t *testing.T) {
 	h := newHarness(t)
-	// 已有配置：其它字段必须原样保留，权限位也必须保留。
+	// 已有配置是 0644：其它字段必须原样保留，但**权限位必须被强制降到 0600**
+	// （里面马上要放 token；沿用旧权限位等于让同机其它用户读到）。
 	original := `{
   "addr": "127.0.0.1:7777",
   "servicesPath": "/data/infra/services.json",
@@ -736,7 +741,7 @@ func TestSetTokenWritesConfig(t *testing.T) {
   "token": ""
 }
 `
-	if err := os.WriteFile(h.cfgPath, []byte(original), 0o600); err != nil {
+	if err := os.WriteFile(h.cfgPath, []byte(original), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -759,7 +764,7 @@ func TestSetTokenWritesConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	if perm := fi.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("config.json 权限=%o，期望 600", perm)
+		t.Fatalf("原文件 644，写 token 后权限=%o，期望强制 600", perm)
 	}
 	raw, err := os.ReadFile(h.cfgPath)
 	if err != nil {
@@ -780,9 +785,15 @@ func TestSetTokenWritesConfig(t *testing.T) {
 		t.Fatalf("wgPeerNames 丢了：%+v", got)
 	}
 
-	// 响应里绝不出现 token 本身。
+	// 明文 token 只出现在响应顶层的 secret 里，且只有一次。
+	if res.Secret != token {
+		t.Fatalf("响应 secret 应与写入文件的 token 一致（长度 %d vs %d）", len(res.Secret), len(token))
+	}
 	if strings.Contains(res.Steps[0].Output, token) {
 		t.Fatal("步骤输出里泄漏了 token")
+	}
+	if res.Verify != nil && strings.Contains(res.Verify.Detail, token) {
+		t.Fatal("verify 里泄漏了 token")
 	}
 	if !strings.Contains(res.Steps[0].Output, "600") {
 		t.Fatalf("输出应说明权限：%q", res.Steps[0].Output)
@@ -968,6 +979,17 @@ func TestEnableAutostartRunsThreeSteps(t *testing.T) {
 	if !strings.Contains(text, "User=tester") || !strings.Contains(text, "XDG_RUNTIME_DIR=/run/user/1000") {
 		t.Fatalf("单元文件没按当前用户填好：%s", text)
 	}
+	// Group 取主组名，不是用户名（主组名 ≠ 用户名的机器上，Group=<用户名> 会让服务起不来）。
+	if !strings.Contains(text, "Group=tester") {
+		t.Fatalf("Group 应填主组名：%s", text)
+	}
+	// ExecStart 用二进制的真实路径，不硬编码 /usr/local/bin/ai-stationd。
+	if !strings.Contains(text, "ExecStart=/opt/ai-stationd/ai-stationd") {
+		t.Fatalf("ExecStart 应填真实路径：%s", text)
+	}
+	if strings.Contains(text, "ExecStart=/usr/local/bin/ai-stationd") {
+		t.Fatalf("ExecStart 还是模板里的硬编码路径：%s", text)
+	}
 	if strings.Contains(text, unitUserPlaceholder) || strings.Contains(text, unitUIDPlaceholder) {
 		t.Fatalf("单元文件里还有未替换的占位符：%s", text)
 	}
@@ -990,4 +1012,198 @@ func TestUnitTemplateMatchesPackaging(t *testing.T) {
 	if !bytes.Equal(UnitTemplate(), want) {
 		t.Fatalf("内置单元模板与 %s 不一致：改了 packaging 记得同步 daemon/internal/actions/assets/", repoCopy)
 	}
+}
+
+// ---------- 11. 追加：单元文件绝不静默覆盖 ----------
+
+func TestEnableAutostartRefusesToOverwrite(t *testing.T) {
+	h := newHarness(t)
+	mine := "[Unit]\nDescription=我自己写的\n\n[Service]\nUser=alice\nExecStart=/opt/custom/ai-stationd --port 9999\n\n[Install]\nWantedBy=multi-user.target\n"
+	if err := os.WriteFile(h.svc.Env.UnitPath, []byte(mine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	v := h.view("enable.autostart")
+	if v.Available {
+		t.Fatalf("既有单元内容不同时必须 available:false：%+v", v)
+	}
+	if !strings.Contains(v.BlockedReason, "内容与本次模板不同") {
+		t.Fatalf("blockedReason 应说明没有覆盖：%q", v.BlockedReason)
+	}
+	if !strings.Contains(v.BlockedReason, "差异摘要") || !strings.Contains(v.BlockedReason, "User=alice") {
+		t.Fatalf("blockedReason 应给出差异摘要：%q", v.BlockedReason)
+	}
+
+	if _, f := h.run("enable.autostart"); f == nil || f.Status != 409 {
+		t.Fatalf("冲突时 POST 应 409，实际 %+v", f)
+	}
+	after, err := os.ReadFile(h.svc.Env.UnitPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != mine {
+		t.Fatalf("既有单元被改动了：%s", after)
+	}
+	if n := h.runner.count(); n != 0 {
+		t.Fatalf("冲突时不该跑任何子进程，实际 %d 次", n)
+	}
+}
+
+func TestEnableAutostartKeepsIdenticalUnitAndMode(t *testing.T) {
+	h := newHarness(t)
+	spec, err := buildUnit(h.svc.env())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h.svc.Env.UnitPath, spec.content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.runner.fn = func(ctx context.Context, argv []string) (int, []byte, error) {
+		if len(argv) > 1 && argv[1] == "is-enabled" {
+			return 1, nil, nil // 没 enable 过：走正常三步
+		}
+		return 0, nil, nil
+	}
+	res, f := h.run("enable.autostart")
+	if f != nil || !res.OK {
+		t.Fatalf("内容一致时不该失败：%+v / %+v", res, f)
+	}
+	fi, err := os.Stat(h.svc.Env.UnitPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("内容一致时权限位应保留 600，实际 %o", perm)
+	}
+	after, _ := os.ReadFile(h.svc.Env.UnitPath)
+	if !bytes.Equal(after, spec.content) {
+		t.Fatal("内容一致时不该改写单元文件")
+	}
+}
+
+// ---------- 12. 追加：set.listen-loopback 只允许本机 ----------
+
+func TestSetListenLoopbackRejectsRemote(t *testing.T) {
+	h := newHarness(t)
+	if err := os.WriteFile(h.cfgPath, []byte("{\"addr\":\"0.0.0.0:8080\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.setCfg(func(c *settings.Config) { c.Addr = "0.0.0.0:8080" })
+
+	// 远程 + 有 token 也不行：它会把远程客户端自己锁在门外。
+	res, err := h.svc.Run(context.Background(), "set.listen-loopback", Source{Addr: "192.168.1.50:41234"})
+	if err == nil {
+		t.Fatalf("远程触发竟然执行了：%+v", res)
+	}
+	var f *Failure
+	if !errors.As(err, &f) || f.Status != 403 {
+		t.Fatalf("远程触发应 403，实际 %v", err)
+	}
+	if !strings.Contains(f.Detail, "锁在门外") {
+		t.Fatalf("detail 应解释自锁风险：%q", f.Detail)
+	}
+	raw, _ := os.ReadFile(h.cfgPath)
+	if !strings.Contains(string(raw), "0.0.0.0:8080") {
+		t.Fatalf("被挡住时不该改配置：%s", raw)
+	}
+}
+
+// ---------- 13. 追加：预算关系与进程组 ----------
+
+func TestBudgetInvariants(t *testing.T) {
+	if MaxTotalDuration <= 2*MaxStepDuration {
+		t.Fatalf("总预算 %v 必须大于两步之和 %v（否则第二步必然被总时长掐断）",
+			MaxTotalDuration, 2*MaxStepDuration)
+	}
+	if MaxStepDuration <= KillGrace {
+		t.Fatalf("单步预算 %v 必须明显大于宽限期 %v", MaxStepDuration, KillGrace)
+	}
+	if MaxOutputBytes != 8<<10 {
+		t.Fatalf("每步输出上限必须是 8 KiB，实际 %d", MaxOutputBytes)
+	}
+}
+
+// 超时必须杀掉整个进程组：只杀父进程会留下持锁的孤儿 dpkg。
+//
+// 用「忽略 SIGTERM 的中间 shell + 后台 sleep」模拟 apt-get → dpkg：
+// 只看父进程死没死是不够的，必须确认整组都没了。
+func TestExecRunnerKillsWholeProcessGroup(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("只在 Linux 上用 /proc 判定进程存活")
+	}
+	grace := 300 * time.Millisecond
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "child.pid")
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	// 中间那层 sh 忽略 SIGTERM，只有整组 SIGKILL 才能收掉它。
+	argv := []string{"/bin/sh", "-c", `sh -c 'trap "" TERM; sleep 30' & echo $! > ` + pidFile + `; wait`}
+	if _, _, err := ExecRunnerWithGrace(grace)(ctx, argv); err != nil {
+		t.Fatalf("ExecRunner 返回错误: %v", err)
+	}
+	pid := waitForPid(t, pidFile)
+	if pid == 0 {
+		t.Skip("拿不到孙进程 pid（环境里没有 /bin/sh 或 sleep），跳过")
+	}
+	if !waitProcessGone(pid, grace+3*time.Second) {
+		if p, err := os.FindProcess(pid); err == nil {
+			_ = p.Kill() // 别把探针留在用户机器上
+		}
+		t.Fatalf("超时后孙进程 %d 仍存活：只杀了父进程，会留下持锁的孤儿", pid)
+	}
+}
+
+// 直接验第一段：终止必须发到**整个进程组**，不是只发给父进程。
+// 宽限期给 2 秒而断言 500ms 内消失 —— 那就只能是 SIGTERM 到位，不是靠宽限期后的 SIGKILL。
+func TestTerminateProcessGroupSendsSIGTERMToGroup(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("只在 Linux 上用 /proc 判定进程存活")
+	}
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "child.pid")
+	cmd := exec.Command("/bin/sh", "-c", "sleep 30 & echo $! > "+pidFile+"; wait")
+	setProcessGroup(cmd)
+	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
+	if err := cmd.Start(); err != nil {
+		t.Skipf("起不了 /bin/sh：%v", err)
+	}
+	defer func() { _ = cmd.Process.Kill() }()
+	pid := waitForPid(t, pidFile)
+	if pid == 0 {
+		t.Skip("拿不到孙进程 pid，跳过")
+	}
+	if err := terminateProcessGroup(cmd, 2*time.Second); err != nil {
+		t.Fatalf("terminateProcessGroup: %v", err)
+	}
+	if !waitProcessGone(pid, 500*time.Millisecond) {
+		if p, err := os.FindProcess(pid); err == nil {
+			_ = p.Kill()
+		}
+		t.Fatal("SIGTERM 没有发到整个进程组：孙进程在宽限期内仍然存活")
+	}
+}
+
+// waitForPid 等 cmd 把子进程 pid 写进文件（最多 1 秒）。
+func waitForPid(t *testing.T, path string) int {
+	t.Helper()
+	for i := 0; i < 100; i++ {
+		if b, err := os.ReadFile(path); err == nil {
+			if n, convErr := strconv.Atoi(strings.TrimSpace(string(b))); convErr == nil && n > 0 {
+				return n
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return 0
+}
+
+func waitProcessGone(pid int, within time.Duration) bool {
+	deadline := time.Now().Add(within)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat("/proc/" + strconv.Itoa(pid)); errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return false
 }

@@ -5,7 +5,7 @@
 //   - argv 全部编译进二进制；调用方唯一能传的是 URL 里的动作 id，只做枚举查表；
 //   - 不走 shell：只用 exec.CommandContext(name, args...)；
 //   - 需要 root 的动作只接受本机回环来源；
-//   - 同一时刻只有一个动作在跑，总时长 120 秒、单步独立超时、每步只留尾部 8 KiB；
+//   - 同一时刻只有一个动作在跑，总预算 300 秒、单步 120 秒、每步只留尾部 8 KiB；
 //   - 每个动作的 verifyCheckId 必须在体检（internal/doctor）的 14 条里，启动即断言。
 //
 // 本包不做任何「调用方影响命令」的事：请求体只允许 {"confirm": true}，
@@ -25,11 +25,19 @@ import (
 )
 
 // 执行面的硬上限（契约 §11）。
+//
+// 预算关系：MaxTotalDuration 必须大于「各步之和 + 余量」。install.* 是两步
+// （apt-get update + apt-get install），两步各 120 秒最坏 240 秒，所以总预算 300 秒；
+// 反过来（总时长 120 秒、单步 90 秒）会让慢镜像下第二步必然被总时长掐断。
 const (
-	MaxTotalDuration = 120 * time.Second
-	MaxStepDuration  = 90 * time.Second
+	MaxTotalDuration = 300 * time.Second
+	MaxStepDuration  = 120 * time.Second
 	MaxOutputBytes   = 8 << 10
 )
+
+// KillGrace 是超时后 SIGTERM → SIGKILL 之间的宽限期：先让 apt/dpkg 自己收尾，
+// 宽限期结束后整组 SIGKILL，绝不留下持锁的孤儿进程。
+const KillGrace = 5 * time.Second
 
 // 动作分组：与前端的分组标题一致。
 const (
@@ -48,6 +56,15 @@ const (
 	WhenPresent When = "check-present"
 )
 
+// Applied 是一步「daemon 自己做的事」的结果。
+//
+// Secret 只在必要的那一步填（目前只有 set.token）：它会进本次响应的顶层
+// secret 字段，给用户看一次；绝不进 steps[].output、审计日志、verify 或后续接口。
+type Applied struct {
+	Output string
+	Secret string
+}
+
 // Step 是计划里的一步。
 //
 // 有 argv 就是一条子进程（argv 全是常量）；Argv 为空且 Apply 非空，
@@ -55,7 +72,7 @@ const (
 type Step struct {
 	Title string
 	Argv  []string
-	Apply func(Env) (string, error)
+	Apply func(Env) (Applied, error)
 }
 
 // Plan 是一个动作「此刻在这台机器上」的计划。全程只读，不产生子进程。
@@ -69,11 +86,14 @@ type Plan struct {
 
 // Spec 是动作目录里的一项。六个动作的 Spec 全部编译在二进制里。
 type Spec struct {
-	ID              string
-	Title           string
-	Summary         string
-	Group           string
-	NeedsRoot       bool
+	ID        string
+	Title     string
+	Summary   string
+	Group     string
+	NeedsRoot bool
+	// LocalOnly：不改权限、但只接受本机来源（set.listen-loopback 会把监听地址
+	// 改成回环，远程触发等于把远程客户端自己锁在门外）。
+	LocalOnly       bool
 	Undoable        bool
 	RequiresRestart bool
 	// WritesConfig：执行会改 config.json → 执行后按磁盘上的新配置重跑体检（重启后才生效）。
@@ -95,8 +115,11 @@ type Env struct {
 	Stat     func(string) (os.FileInfo, error)
 	Geteuid  func() int
 	Getenv   func(string) string
-	// LookupUser 返回运行 daemon 的那个用户（单元文件里的 User/Group/UID/HOME）。
-	LookupUser func() (name, uid, home string, err error)
+	// LookupUser 返回运行 daemon 的那个用户（单元文件里的 User/Group/UID/HOME）
+	// 与它的**主组名**（不是用户名：主组名不等于用户名的机器上会起不来）。
+	LookupUser func() (name, uid, home, group string, err error)
+	// Executable 返回当前二进制的真实路径（单元文件的 ExecStart 用它，不硬编码）。
+	Executable func() (string, error)
 	Rand       io.Reader
 	Now        func() time.Time
 	// UnitPath 是 enable.autostart 写的单元文件；生产是固定路径，测试可换。
@@ -122,6 +145,9 @@ func (e Env) withDefaults() Env {
 	}
 	if e.LookupUser == nil {
 		e.LookupUser = defaultLookupUser
+	}
+	if e.Executable == nil {
+		e.Executable = defaultExecutable
 	}
 	if e.Rand == nil {
 		e.Rand = defaultRand
@@ -162,6 +188,8 @@ type Response struct {
 	Actions []Action `json:"actions"`
 }
 
+// Result 的 secret 字段口径见契约 §11：只在 set.token 成功时出现一次。
+//
 // StepResult 是一步的执行事实。
 type StepResult struct {
 	Title      string   `json:"title"`
@@ -190,6 +218,9 @@ type Result struct {
 	Steps      []StepResult `json:"steps"`
 	Verify     *Verify      `json:"verify,omitempty"`
 	Error      string       `json:"error,omitempty"`
+	// Secret 只在 set.token 成功时出现一次（明文 token），界面应提示「只显示这一次」。
+	// 不进审计、不进 steps[].output、不进 verify、后续任何接口都不再返回。
+	Secret string `json:"secret,omitempty"`
 }
 
 // Failure 描述一次「没能开始」的请求：Status 直接给 HTTP 状态码，Message/Detail 都是人话。
@@ -223,8 +254,8 @@ type Verifier interface {
 type Source struct {
 	// Addr 是 r.RemoteAddr。
 	Addr string
-	// Proxied 非空表示带了反向代理头：代理转发进来时来源永远是回环，
-	// 不能证明是本机操作，因此按「远程」处理（红线 3）。
+	// Proxied 非空表示**带了**反向代理头。判据只看「有没有这个头」，不看值：
+	// 代理转发进来时来源永远是回环，不能证明是本机操作，因此按「远程」处理（红线 3）。
 	Proxied string
 }
 
@@ -293,6 +324,7 @@ func Specs() []Spec {
 		{
 			ID: "set.listen-loopback", Title: "改回只监听本机", Group: GroupConfig,
 			Summary:         "监听所有网卡又没有前置反代时，同网段任何人都能连进来",
+			LocalOnly:       true,
 			RequiresRestart: true, WritesConfig: true,
 			DependsOn:     []string{},
 			VerifyCheckID: "listen-addr", AvailableWhen: WhenMissing,

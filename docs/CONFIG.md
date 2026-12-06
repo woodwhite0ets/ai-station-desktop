@@ -40,7 +40,7 @@ curl -s 127.0.0.1:7777/api/health
 | `selftestArgs` | `["--json"]` | 自检参数 |
 | `selftestTimeout` | `180s` | 单次自检超时，Go duration 语法 |
 | `diskMounts` | `["/"]` | 要展示水位的挂载点，不存在的会被跳过 |
-| `allowedOrigins` | `[]` | CORS 白名单。**同源反代部署时保持为空**；只有前端跨域直连才需要 |
+| `allowedOrigins` | `[]` | CORS 白名单，同时是 `POST /api/actions/*` 的 `Origin` 访问控制（契约 §11）。**走本机反代 / web 预览访问界面时必须填网页的 Origin**（例如 `https://station.example.com`），否则浏览器发来的动作请求会被 403；curl 与桌面端原生请求不带 `Origin`，不受影响 |
 
 ## 4. 环境变量（覆盖配置文件，便于 systemd / 容器）
 

@@ -670,7 +670,7 @@ func (e environment) checkToken(cfg settings.Config) Check {
 	switch {
 	case hasToken && e.loopback:
 		c.Status = StatusOK
-		c.Detail = "已设置 token：除 /api/health 外都要 Authorization: Bearer；监听回环，对外请走本机反向代理——反代时来源 IP 也是回环，token 才是第二道门"
+		c.Detail = "已设置 token：除 /api/health 外都要 Authorization: Bearer；监听回环，对外请走本机反向代理——反代时来源 IP 也是回环，token 才是第二道门；请确认反代转发了 X-Forwarded-For：不转发时「只允许本机」的动作门会失效，token 是唯一防线"
 	case hasToken:
 		c.Status = StatusOK
 		c.Detail = "已设置 token：跨机请求需要 Authorization: Bearer；注意前置反代时来源 IP 也是回环，鉴权别只靠来源 IP 判断"
@@ -678,7 +678,7 @@ func (e environment) checkToken(cfg settings.Config) Check {
 		// 回环 + 无 token：直连确实只有本机，但本仓推荐的部署就是本机反代，
 		// 那时来源 IP 全是回环，token 是唯一一道门——不能在这里给「放心」的结论。
 		c.Status = StatusWarn
-		c.Detail = fmt.Sprintf("没有 token：本机直连是安全的，但前面挂了反向代理 / Docker 网桥 / 内网穿透时，来源 IP 都会是回环，那时 token 就是唯一一道门（%s）", e.listenAddr)
+		c.Detail = fmt.Sprintf("没有 token：本机直连是安全的，但前面挂了反向代理 / Docker 网桥 / 内网穿透时，来源 IP 都会是回环，那时 token 就是唯一一道门（%s）；反代请确认转发 X-Forwarded-For，否则「只允许本机」的动作门也会一起失效", e.listenAddr)
 		c.Fix = tokenFix()
 	default:
 		// 非回环 + 无 token：直连会被挡成 403，但凡有本机反代就是对外零鉴权。

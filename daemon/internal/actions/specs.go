@@ -5,10 +5,12 @@ import (
 	"crypto/rand"
 	"io"
 	"net"
+	"os"
 	"os/exec"
 	"os/user"
 	"strconv"
 	"strings"
+	"time"
 
 	"ai-station-desktop/daemon/internal/settings"
 )
@@ -22,12 +24,35 @@ var (
 	systemctlBin      = "systemctl"
 )
 
-func defaultLookupUser() (name, uid, home string, err error) {
+// precheckTimeout 只约束「运行时幂等探测」那两条只读 systemctl 查询：
+// systemctl 卡在 D-Bus 上时不能把单飞槽位占死。
+const precheckTimeout = 30 * time.Second
+
+func defaultLookupUser() (name, uid, home, group string, err error) {
 	u, err := user.Current()
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", "", err
 	}
-	return u.Username, u.Uid, u.HomeDir, nil
+	// Group 必须取**主组名**，不是用户名：主组名与用户名不同的机器上，
+	// Group=<用户名> 会让 systemd 起不来（Failed to determine user credentials）。
+	if g, gErr := user.LookupGroupId(u.Gid); gErr == nil && g.Name != "" {
+		group = g.Name
+	} else {
+		group = u.Gid
+	}
+	return u.Username, u.Uid, u.HomeDir, group, nil
+}
+
+// defaultExecutable 返回当前二进制的真实路径（单元文件的 ExecStart 用它）。
+func defaultExecutable() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := evalSymlinks(exe); err == nil {
+		return resolved, nil
+	}
+	return exe, nil
 }
 
 // distro 只读 /etc/os-release；读不到就是「认不出」，不猜。
@@ -83,12 +108,14 @@ func isLoopbackHost(host string) bool {
 }
 
 // addrPort 取当前监听的端口，默认 7777（set.listen-loopback 只换主机部分）。
+// 端口必须落在 1..65535：写出 127.0.0.1:-1 会让 daemon 重启后监听失败 = 自锁。
 func addrPort(addr string) string {
 	_, port, err := net.SplitHostPort(strings.TrimSpace(addr))
-	if err != nil || port == "" {
+	if err != nil {
 		return "7777"
 	}
-	if _, err := strconv.Atoi(port); err != nil {
+	n, convErr := strconv.Atoi(port)
+	if convErr != nil || n < 1 || n > 65535 {
 		return "7777"
 	}
 	return port
@@ -111,7 +138,7 @@ func installPlan(bin string, pkgs ...string) func(Env) Plan {
 		}
 		if uid := env.Geteuid(); uid != 0 {
 			return Plan{Blocked: "当前进程不是 root（uid " + strconv.Itoa(uid) + "）：装包需要管理员权限。" +
-				"请以 root 启动 daemon，或在终端执行 " + d.manualInstall(pkgs)}
+				"这是刻意的降级——daemon 从不自己提权。请以 root 启动 daemon，或在终端执行 " + d.manualInstall(pkgs)}
 		}
 		steps := d.installSteps(pkgs)
 		if len(steps) == 0 {
@@ -165,7 +192,12 @@ func autostartPlan(env Env) Plan {
 	}
 	if uid := env.Geteuid(); uid != 0 {
 		return Plan{Blocked: "当前进程不是 root（uid " + strconv.Itoa(uid) + "）：写 " + env.UnitPath +
-			" 需要管理员权限。请以 root 启动 daemon，或按 packaging/ai-stationd.service 手工安装"}
+			" 需要管理员权限。这是刻意的降级——daemon 从不自己提权。请以 root 启动 daemon，" +
+			"或按 packaging/ai-stationd.service 手工安装"}
+	}
+	// 既有单元绝不静默覆盖：内容不同就把差异摘要摆出来，让人自己决定。
+	if _, problem := unitState(env); problem != "" {
+		return Plan{Blocked: problem}
 	}
 	return Plan{Steps: []Step{
 		{Title: "写入单元文件 " + env.UnitPath, Apply: applyUnit},
@@ -175,6 +207,7 @@ func autostartPlan(env Env) Plan {
 }
 
 // autostartPrecheck 只在 POST 时跑：两条只读查询（参数全常量）判断「其实不用做」。
+// 每条查询都有自己的超时（precheckTimeout），卡住的 systemctl 不会占死单飞槽位。
 func autostartPrecheck(ctx context.Context, run Runner) (bool, string) {
 	for _, args := range [][]string{
 		{systemctlBin, "is-enabled", "--quiet", "ai-stationd.service"},
