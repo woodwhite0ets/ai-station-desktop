@@ -113,7 +113,7 @@ AI Station 现在的边界是「只读观测 + 白名单动作」：装完只得
 ## 3. CLI（M5 已实现，只读）
 
 ```sh
-ai-stationd stack list                     # 可用档位
+ai-stationd stack list                     # 可用档位（--json 的字段与 GET /api/stack 的 availableStacks 同一份：id/title/desc/isDefault，见 docs/API-CONTRACT.md §13）
 ai-stationd stack plan  [--stack orca] [--recipes DIR] [--json]
 ai-stationd stack status [--stack orca] [--recipes DIR] [--json]
 ```
@@ -128,7 +128,14 @@ ai-stationd stack status [--stack orca] [--recipes DIR] [--json]
 
 ## 4. 安全边界（不可协商）
 
-1. **配方里没有任何 shell 字符串**。installer 是枚举，参数是结构化字段；用户加配方不能扩出新的执行能力。
+1. **配方里没有任何 shell 字符串**。installer 是枚举，参数是结构化字段。
+
+   **执行能力的边界由「配方来自哪里」决定**（这是上面那句「不能扩出新的执行能力」的准确表述）：
+
+   - **内置 `recipes/`**（`//go:embed` 进二进制，随发版分发，等价于代码）：允许 `verify.kind=command`，跑的是配方里写死的 argv。
+   - **用户目录**（`--recipes <dir>` / `AI_STATION_RECIPES`，也能由 HTTP 的 `?recipes=` 指定；只做追加与同 `id` 覆盖）：**只能是数据**，不允许 `verify.kind=command`。命中就整份拒绝并说明是哪份文件的第几条判据（`400`，不静默降级）；执行阶段还有一道闸门，即使绕过加载也不会跑用户定义的 argv，`status` 里那条判据显示为不通过并注明「用户配方不允许 command 判据」。
+   - 用户配方同 `id` 覆盖内置时**不继承**内置的来源戳：覆盖成用户配方就失去 command 资格（自己签发执行能力这条路是封死的）。
+   - 因此「配方目录」是运维信任边界：谁能让 daemon 读某个目录，谁就决定了它会执行哪些**内置** argv；用户目录本身永远只贡献数据。
 2. **执行面（M6）也不走 shell**：`exec.CommandContext(argv...)`，没有 `sh -c`，不拼接。
 3. **root 只按需拿**：`requiresRoot` 的组件由一次性提权会话执行（`sudo` 一条固定命令），
    daemon 自身仍按 `packaging/ai-stationd.service` 里的最小 caps 运行，不常驻 root。

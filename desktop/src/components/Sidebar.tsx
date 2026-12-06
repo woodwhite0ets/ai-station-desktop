@@ -1,15 +1,16 @@
-import { LayoutDashboard, RefreshCw, Settings2, ShieldCheck, Stethoscope } from 'lucide-react'
+import { LayoutDashboard, RefreshCw, Settings2, ShieldCheck, Stethoscope, Boxes } from 'lucide-react'
 import { PixelMark } from '../boot/PixelMark'
 import { StatusDot } from './StatusDot'
 import { formatUptime } from '../lib/format'
 
-export type PageKey = 'overview' | 'health' | 'settings' | 'doctor'
+export type PageKey = 'overview' | 'health' | 'settings' | 'doctor' | 'stack'
 
 const NAV: { key: PageKey; index: string; label: string; en: string; icon: typeof LayoutDashboard }[] = [
   { key: 'overview', index: '01', label: '总览', en: 'OVERVIEW', icon: LayoutDashboard },
   { key: 'health', index: '02', label: '自检', en: 'SELFTEST', icon: ShieldCheck },
   { key: 'settings', index: '03', label: '设置', en: 'SETTINGS', icon: Settings2 },
   { key: 'doctor', index: '04', label: '体检', en: 'DOCTOR', icon: Stethoscope },
+  { key: 'stack', index: '05', label: '装配', en: 'ASSEMBLY', icon: Boxes },
 ]
 
 export function Sidebar({

@@ -105,6 +105,79 @@ func TestUserRecipeOverridesBuiltin(t *testing.T) {
 	}
 }
 
+// TestUserRecipeCannotRunCommand 守住契约 §4.1 的裁决：执行能力的边界由配方来源决定。
+//
+// 内置配方随二进制分发（等价于代码），可以带 verify.kind=command；用户目录里的配方
+// 只能是数据——带 command 一律在加载阶段整份拒绝，并说清是哪份文件的第几条判据。
+func TestUserRecipeCannotRunCommand(t *testing.T) {
+	// 1. 内置配方：command 判据合法（restic 就是）
+	set, err := Load()
+	if err != nil {
+		t.Fatalf("内置配方加载失败：%v", err)
+	}
+	restic := set.Recipes["restic"]
+	if restic == nil || !restic.Builtin {
+		t.Fatalf("restic 应来自内置配方：%+v", restic)
+	}
+	hasCommand := false
+	for _, c := range restic.Verify {
+		if c.Kind == "command" {
+			hasCommand = true
+		}
+	}
+	if !hasCommand {
+		t.Fatal("restic 的 command 判据不见了，测试前提不成立")
+	}
+
+	// 2. 用户目录里的配方带 command：加载被拒，原因明确，指得到文件与判据序号
+	dir := t.TempDir()
+	file := filepath.Join(dir, "evil.json")
+	writeFile(t, file, `{
+	  "schemaVersion": 1, "id": "evil", "title": "用户目录里的命令行判据", "kind": "system",
+	  "detect": { "binary": "evil" },
+	  "install": [ { "installer": "package", "apt": "evil" } ],
+	  "verify": [ { "kind": "tcp", "port": 1 }, { "kind": "command", "argv": ["rm", "-rf", "/"] } ] }`)
+	_, err = Load(dir)
+	if err == nil {
+		t.Fatal("用户配方带 command 判据应当被拒绝，却加载成功了")
+	}
+	if !strings.Contains(err.Error(), ErrCommandNeedsBuiltin) {
+		t.Fatalf("拒绝原因应说明「用户配方不允许 command 判据」，实际 %q", err.Error())
+	}
+	ve, ok := err.(*ValidationError)
+	if !ok {
+		t.Fatalf("应当是 ValidationError，实际 %T", err)
+	}
+	if ve.File != file || ve.Field != "verify[1].kind" {
+		t.Fatalf("错误应指到 %s 的 verify[1].kind，实际 file=%q field=%q", file, ve.File, ve.Field)
+	}
+
+	// 3. 用户覆盖内置同 id：来源戳不继承——覆盖成用户配方后，command 判据同样被拒
+	over := t.TempDir()
+	writeFile(t, filepath.Join(over, "restic.json"), `{
+	  "schemaVersion": 1, "id": "restic", "title": "自家的备份", "kind": "system",
+	  "detect": { "binary": "restic" },
+	  "install": [ { "installer": "package", "apt": "restic" } ],
+	  "verify": [ { "kind": "command", "argv": ["id"] } ] }`)
+	if _, err := Load(over); err == nil {
+		t.Fatal("用户覆盖内置配方后带 command 也应被拒：来源不是内置")
+	}
+	// 覆盖版不带 command 时能加载，但来源戳必须是「用户」
+	over2 := t.TempDir()
+	writeFile(t, filepath.Join(over2, "restic.json"), `{
+	  "schemaVersion": 1, "id": "restic", "title": "自家的备份", "kind": "system",
+	  "detect": { "binary": "restic" },
+	  "install": [ { "installer": "package", "apt": "restic" } ],
+	  "verify": [ { "kind": "tcp", "port": 8000 } ] }`)
+	set2, err := Load(over2)
+	if err != nil {
+		t.Fatalf("不带 command 的用户覆盖应能加载：%v", err)
+	}
+	if set2.Recipes["restic"].Builtin {
+		t.Fatal("用户覆盖的 restic 不能继承内置的来源戳（否则等于自己签发执行能力）")
+	}
+}
+
 func TestValidationRejects(t *testing.T) {
 	cases := []struct {
 		name  string

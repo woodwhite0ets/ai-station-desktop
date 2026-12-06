@@ -11,6 +11,8 @@ import type {
   Overview,
   SelftestResult,
   ServiceLogs,
+  StackPlanResponse,
+  StackStatusResponse,
   ToolsResponse,
   ServicesResponse,
   WireguardStatus,
@@ -247,6 +249,25 @@ export class StationClient {
       '/api/manifest',
       { method: 'PUT', body: JSON.stringify({ services }) },
       15_000,
+    )
+  }
+
+  /* 装配（契约 §13）：两个端点全部只读，没有 apply。
+     plan 是纯计算（不探测，返回里还带着档位清单 availableStacks），
+     status 是探测类（daemon 侧 10 秒缓存），超时给宽一点。 */
+
+  /** 装配计划 + 可选档位：一次请求喂完「选哪个档位」和「这个档位的计划」；生成它不碰系统 */
+  stackPlan(stackId?: string) {
+    const query = stackId ? `?stack=${encodeURIComponent(stackId)}` : ''
+    return this.request<StackPlanResponse>(`/api/stack${query}`, undefined, 20_000)
+  }
+
+  /** 逐组件现状 + 验收结论：真探测（PATH / systemctl / docker / 端口 / 固定 argv），比其它 GET 慢 */
+  stackStatus(stackId: string) {
+    return this.request<StackStatusResponse>(
+      `/api/stack/status?stack=${encodeURIComponent(stackId)}`,
+      undefined,
+      60_000,
     )
   }
 }

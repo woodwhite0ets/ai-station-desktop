@@ -117,18 +117,8 @@ func runList(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if cf.asJSON {
-		type row struct {
-			ID         string `json:"id"`
-			Title      string `json:"title"`
-			Components int    `json:"components"`
-			Default    bool   `json:"default"`
-		}
-		rows := make([]row, 0, len(set.Stacks))
-		for _, id := range set.StackIDs() {
-			st := set.Stacks[id]
-			rows = append(rows, row{ID: st.ID, Title: st.Title, Components: len(st.Components), Default: st.ID == DefaultStackID})
-		}
-		return writeJSON(stdout, stderr, rows)
+		// 与 HTTP 面（契约 §13 GET /api/stack 的 availableStacks）用的是同一份 StackList，字段名也一致。
+		return writeJSON(stdout, stderr, set.StackList())
 	}
 	fmt.Fprintf(stdout, "可用档位（共 %d 个，配方 %d 份）\n", len(set.Stacks), len(set.Recipes))
 	for _, id := range set.StackIDs() {

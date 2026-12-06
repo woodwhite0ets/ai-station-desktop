@@ -139,8 +139,11 @@ ai-station-desktop/
 - 一次性提权会话逐 step 执行（幂等、可续跑、下载带超时/重试/`file://` 兜底），装完写服务清单并跑 `verify`。
 - **验收**：干净 `ubuntu:24.04` 容器里从零装到 `stack status` 全 ✓、`verify` 全过、`/api/services` 全部可见。
 
-### M7（未开工）：桌面端「装配」页
-- 选档 → plan 预览 → 复制 sudo 命令 → 回来刷 status；数据走 `GET /api/stack` 与 `GET /api/stack/status`（`docs/API-CONTRACT.md` §13），与 CLI 同一份 `internal/stack` 结果。
+### M7（只读版已落地）：桌面端「装配」页
+- 侧栏「装配」：档位选择（`GET /api/stack` 的 `availableStacks`，与计划同一次请求）→ 计划表（同一响应的 `steps`，点一行展开验收判据）→ 现状明细（`GET /api/stack/status`，证据原文 + 逐条 verify），附「复制计划为纯文本」。
+- **这一版没有 apply**：「开始装配」是禁用按钮，并写清 M6 之前的手工出路；页面上没有任何会动系统的操作。
+- 降级四种（都可达）：旧 daemon（`404`，ServeMux 纯文本 → 认成「没有装配接口」）、配方不合法（`400`，含**用户配方带 `command` 判据**，显示 daemon 原文）、连不上 / 本机模式（复用 `failures.ts` 口径，不放假数据）、一个档位都没有（`200` + `availableStacks: []`，显示「没有找到任何档位」）。
+- 交互纪律：切档位时旧请求作废（generation），**高亮只认数据里生效的档位**（点了还没回来的那枚显示「载入中」）；请求失败**不清场**，上一次的档位清单与计划留在屏幕上，选择器永远是可点的出口；不认识的档位自动回默认档并说明。
 
 ---
 
