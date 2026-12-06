@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +28,9 @@ import (
 	"ai-station-desktop/daemon/internal/toolchain"
 	"ai-station-desktop/daemon/internal/wireguard"
 )
+
+// jsonCT 是「带 body 的改状态请求」必须带的内容类型（契约 §12）。
+var jsonCT = map[string]string{"Content-Type": "application/json"}
 
 const selftestJSON = `{"results":[{"name":"用例一","why":"理由","ok":true,"detail":"ok"}],"failed":0,"skipped":0,"at":"2026-12-05 22:37"}`
 
@@ -188,23 +192,18 @@ func do(t *testing.T, h http.Handler, method, path, remote string, headers map[s
 		r = httptest.NewRequest(method, path, strings.NewReader(body))
 	}
 	r.RemoteAddr = remote
-	explicitCT := false
+	// 刻意**不**替调用方补任何头：上一版助手默认补 Content-Type，
+	// 正好把「无 body 的 POST 被 415」这类回归盖住了（第四轮误伤就是这么漏掉的）。
 	for k, v := range headers {
-		if strings.EqualFold(k, "Content-Type") {
-			explicitCT = true
-			if v == "" {
-				r.Header.Del("Content-Type") // 显式传空 = 故意不带 Content-Type
-			} else {
-				r.Header.Set("Content-Type", v)
-			}
+		if strings.EqualFold(k, "Host") {
+			r.Host = v // Host 不是普通头，同源判断要用它
+			continue
+		}
+		if v == "" {
+			r.Header.Del(k)
 			continue
 		}
 		r.Header.Set(k, v)
-	}
-	// 契约 §12：所有非 GET/HEAD 都要 JSON。默认替调用方带上，
-	// 想测 415 的用例显式传 Content-Type: ""。
-	if !explicitCT && method != http.MethodGet && method != http.MethodHead {
-		r.Header.Set("Content-Type", "application/json")
 	}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
@@ -516,7 +515,7 @@ func TestLinksHTTPRoundTrip(t *testing.T) {
 	}
 
 	bad := `{"groups":[{"id":"g","title":"t","items":[{"id":"a","name":"A","url":"file:///etc/passwd"}]}]}`
-	if w := do(t, h, "PUT", "/api/links", "127.0.0.1:1", nil, bad); w.Code != http.StatusBadRequest {
+	if w := do(t, h, "PUT", "/api/links", "127.0.0.1:1", jsonCT, bad); w.Code != http.StatusBadRequest {
 		t.Fatalf("非法 url 应 400，实际 %d", w.Code)
 	}
 }
@@ -683,7 +682,7 @@ func TestManifestHTTPRoundTrip(t *testing.T) {
 
 	// 校验失败要带 JSONPath 风格的 field 和一句人话。
 	bad := `{"services":[{"id":"orca","kind":"system","unit":"a"},{"id":"orca","kind":"system","unit":"b"}]}`
-	w = do(t, h, "PUT", "/api/manifest", "127.0.0.1:1", nil, bad)
+	w = do(t, h, "PUT", "/api/manifest", "127.0.0.1:1", jsonCT, bad)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("重复 id 应 400，实际 %d", w.Code)
 	}
@@ -693,14 +692,14 @@ func TestManifestHTTPRoundTrip(t *testing.T) {
 
 	// bind 其它值必须拒绝（前端下拉框之外的输入不许落盘）。
 	badBind := `{"services":[{"id":"x","kind":"system","unit":"x","ports":[{"port":443,"bind":"wan"}]}]}`
-	w = do(t, h, "PUT", "/api/manifest", "127.0.0.1:1", nil, badBind)
+	w = do(t, h, "PUT", "/api/manifest", "127.0.0.1:1", jsonCT, badBind)
 	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"field":"services[0].ports[0].bind"`) {
 		t.Fatalf("非法 bind 应 400: %d %s", w.Code, w.Body.String())
 	}
 
 	// 硬边界：cmd 探针必须被拒，且不能退化成执行。
 	forbidden := `{"services":[{"id":"x","kind":"system","unit":"x","ports":[],"probe":{"type":"cmd"}}]}`
-	w = do(t, h, "PUT", "/api/manifest", "127.0.0.1:1", nil, forbidden)
+	w = do(t, h, "PUT", "/api/manifest", "127.0.0.1:1", jsonCT, forbidden)
 	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"field":"services[0].probe.type"`) {
 		t.Fatalf("cmd 探针应 400: %d %s", w.Code, w.Body.String())
 	}
@@ -1473,7 +1472,7 @@ func guardBlocked(w *httptest.ResponseRecorder) bool {
 	return false
 }
 
-// 契约 §12：跨站守卫是**中间件**，覆盖所有非 GET/HEAD 端点，不只是 /api/actions。
+// 契约 §12：跨站守卫要挡住跨站，同时**不能挡住正常客户端**。
 func TestCrossSiteGuardCoversAllMutatingEndpoints(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.AllowedOrigins = []string{"https://station.example.com"}
@@ -1481,59 +1480,75 @@ func TestCrossSiteGuardCoversAllMutatingEndpoints(t *testing.T) {
 	h := s.routes()
 
 	endpoints := []struct {
-		method string
-		path   string
-		body   string
+		method  string
+		path    string
+		body    string
+		hasBody bool
 	}{
-		{"POST", "/api/selftest/run", ""},
-		{"POST", "/api/services/demo/restart", ""},
-		{"PUT", "/api/manifest", `{"services":[{"id":"demo","kind":"cmd","unit":"","ports":[],"desc":"演示"}]}`},
-		{"PUT", "/api/links", `{"groups":[]}`},
-		{"POST", "/api/actions/install.curl/run", `{"confirm":true}`},
+		{"POST", "/api/selftest/run", "", false},
+		{"POST", "/api/services/demo/restart", "", false},
+		{"PUT", "/api/manifest", `{"services":[{"id":"demo","kind":"cmd","unit":"","ports":[],"desc":"演示"}]}`, true},
+		{"PUT", "/api/links", `{"groups":[]}`, true},
+		{"POST", "/api/actions/install.curl/run", `{"confirm":true}`, true},
+	}
+	jsonHeaders := func(extra map[string]string) map[string]string {
+		out := map[string]string{"Content-Type": "application/json"}
+		for k, v := range extra {
+			out[k] = v
+		}
+		return out
 	}
 
 	for _, ep := range endpoints {
 		t.Run(ep.method+" "+ep.path, func(t *testing.T) {
-			// 1) 跨站「简单请求」：text/plain + 外部 Origin → 415（连预检都过不了）
+			// 1) 跨站「简单请求」：text/plain + 外部 Origin。
+			//    有 body 的端点先被 415 挡住；无 body 的端点靠 Origin 判成 403。
 			w := do(t, h, ep.method, ep.path, "127.0.0.1:5555", map[string]string{
 				"Content-Type": "text/plain;charset=UTF-8",
 				"Origin":       "https://evil.example",
 			}, ep.body)
-			if w.Code != http.StatusUnsupportedMediaType {
-				t.Fatalf("简单请求返回 %d，期望 415（%s）", w.Code, w.Body.String())
+			want := http.StatusForbidden
+			if ep.hasBody {
+				want = http.StatusUnsupportedMediaType
 			}
-			// 2) JSON + 外部 Origin → 403
-			w = do(t, h, ep.method, ep.path, "127.0.0.1:5555", map[string]string{
-				"Content-Type": "application/json", "Origin": "https://evil.example",
-			}, ep.body)
-			if w.Code != http.StatusForbidden {
+			if w.Code != want {
+				t.Fatalf("简单请求返回 %d，期望 %d（%s）", w.Code, want, w.Body.String())
+			}
+			// 2) 跨站 JSON + 外部 Origin → 403
+			if w := do(t, h, ep.method, ep.path, "127.0.0.1:5555",
+				jsonHeaders(map[string]string{"Origin": "https://evil.example"}), ep.body); w.Code != http.StatusForbidden {
 				t.Fatalf("跨站 JSON 返回 %d，期望 403（%s）", w.Code, w.Body.String())
 			}
-			// 3) Origin: null（沙箱 iframe）→ 403
-			w = do(t, h, ep.method, ep.path, "127.0.0.1:5555", map[string]string{
-				"Content-Type": "application/json", "Origin": "null",
-			}, ep.body)
-			if w.Code != http.StatusForbidden {
+			// 3) Origin: null → 403
+			if w := do(t, h, ep.method, ep.path, "127.0.0.1:5555",
+				jsonHeaders(map[string]string{"Origin": "null"}), ep.body); w.Code != http.StatusForbidden {
 				t.Fatalf("Origin: null 返回 %d，期望 403", w.Code)
 			}
-			// 4) Sec-Fetch-Site: cross-site → 403
-			w = do(t, h, ep.method, ep.path, "127.0.0.1:5555", map[string]string{
-				"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site",
-			}, ep.body)
-			if w.Code != http.StatusForbidden {
-				t.Fatalf("Sec-Fetch-Site: cross-site 返回 %d，期望 403", w.Code)
+			// 4) 跨站 / 同站 Sec-Fetch-Site → 403
+			for _, site := range []string{"cross-site", "same-site"} {
+				if w := do(t, h, ep.method, ep.path, "127.0.0.1:5555",
+					jsonHeaders(map[string]string{"Sec-Fetch-Site": site}), ep.body); w.Code != http.StatusForbidden {
+					t.Fatalf("Sec-Fetch-Site: %s 返回 %d，期望 403", site, w.Code)
+				}
 			}
-			// 5) 白名单 Origin + same-origin → 放进 handler（端点自己的业务 403 不算被守卫拦）
-			w = do(t, h, ep.method, ep.path, "127.0.0.1:5555", map[string]string{
-				"Content-Type": "application/json", "Origin": "https://station.example.com",
-				"Sec-Fetch-Site": "same-origin",
-			}, ep.body)
-			if guardBlocked(w) {
+			// 5) 白名单 Origin + same-origin → 放进 handler
+			if w := do(t, h, ep.method, ep.path, "127.0.0.1:5555",
+				jsonHeaders(map[string]string{"Origin": "https://station.example.com", "Sec-Fetch-Site": "same-origin"}),
+				ep.body); guardBlocked(w) {
 				t.Fatalf("白名单 Origin 被守卫拦了：%d（%s）", w.Code, w.Body.String())
 			}
-			// 6) 原生客户端（无 Origin、无 Sec-Fetch-Site）→ 放进 handler
-			w = do(t, h, ep.method, ep.path, "127.0.0.1:5555", nil, ep.body)
-			if guardBlocked(w) {
+			// 6) 同源网页（Origin == 本站，没配 allowedOrigins 也必须放行）
+			if w := do(t, h, ep.method, ep.path, "127.0.0.1:5555",
+				jsonHeaders(map[string]string{"Host": "station.example.com", "Origin": "http://station.example.com", "Sec-Fetch-Site": "same-origin"}),
+				ep.body); guardBlocked(w) {
+				t.Fatalf("同源 Origin 被守卫拦了：%d（%s）", w.Code, w.Body.String())
+			}
+			// 7) 原生客户端（无 Origin / 无 Sec-Fetch-Site）：有 body 的带 JSON，无 body 的什么都不带
+			headers := map[string]string(nil)
+			if ep.hasBody {
+				headers = jsonCT
+			}
+			if w := do(t, h, ep.method, ep.path, "127.0.0.1:5555", headers, ep.body); guardBlocked(w) {
 				t.Fatalf("原生客户端被守卫拦了：%d（%s）", w.Code, w.Body.String())
 			}
 		})
@@ -1541,9 +1556,123 @@ func TestCrossSiteGuardCoversAllMutatingEndpoints(t *testing.T) {
 
 	// GET/HEAD 不受守卫影响：读接口仍然可以从任何来源访问（鉴权另算）。
 	for _, path := range []string{"/api/health", "/api/actions", "/api/doctor"} {
-		w := do(t, h, "GET", path, "127.0.0.1:5555", map[string]string{"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"}, "")
+		w := do(t, h, "GET", path, "127.0.0.1:5555",
+			map[string]string{"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"}, "")
 		if w.Code != http.StatusOK {
 			t.Fatalf("GET %s 被守卫拦了：%d", path, w.Code)
 		}
+	}
+}
+
+// 第四轮的误伤回归：这两条是桌面端真实会发出来的请求。
+func TestCrossSiteGuardDoesNotBreakNormalClients(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Token = "secret-token" // 桌面端每次都带 Bearer
+	s := newTestServer(t, cfg)
+	h := s.routes()
+	bearer := map[string]string{"Authorization": "Bearer secret-token"}
+
+	// 1) 无 body 的 POST + 只有 Bearer：/api/selftest/run 必须 200（真实路径）。
+	w := do(t, h, "POST", "/api/selftest/run", "127.0.0.1:5555", bearer, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("runSelftest（无 body + Bearer）返回 %d，期望 200（%s）", w.Code, w.Body.String())
+	}
+	// restartService 也是无 body POST：这里命中一个不存在的服务，只要不是守卫拦的即可。
+	if w := do(t, h, "POST", "/api/services/ghost/restart", "127.0.0.1:5555", bearer, ""); guardBlocked(w) {
+		t.Fatalf("restartService（无 body + Bearer）被守卫拦了：%d（%s）", w.Code, w.Body.String())
+	}
+
+	// 2) 同源网页（Origin 就是本站 + same-origin）+ 没配 allowedOrigins → 必须放行。
+	w = do(t, h, "POST", "/api/selftest/run", "127.0.0.1:5555", map[string]string{
+		"Authorization":  "Bearer secret-token",
+		"Host":           "127.0.0.1:5555",
+		"Origin":         "http://127.0.0.1:5555",
+		"Sec-Fetch-Site": "same-origin",
+	}, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("同源网页触发自检返回 %d，期望 200（%s）", w.Code, w.Body.String())
+	}
+	// 反代形态：Host 是外部域名、X-Forwarded-Proto: https、Origin 同源 → 也放行。
+	w = do(t, h, "POST", "/api/selftest/run", "127.0.0.1:5555", map[string]string{
+		"Authorization":     "Bearer secret-token",
+		"Host":              "station.example.com",
+		"X-Forwarded-Proto": "https",
+		"Origin":            "https://station.example.com",
+		"Sec-Fetch-Site":    "same-origin",
+	}, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("反代同源网页触发自检返回 %d，期望 200（%s）", w.Code, w.Body.String())
+	}
+
+	// 3) 有 body 但 Content-Type: text/plain → 415
+	if w := do(t, h, "POST", "/api/selftest/run", "127.0.0.1:5555", map[string]string{
+		"Authorization": "Bearer secret-token",
+		"Content-Type":  "text/plain",
+	}, `{"x":1}`); w.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("有 body 的 text/plain 返回 %d，期望 415", w.Code)
+	}
+
+	// 4) 有 body 且 JSON + 只有 Bearer（桌面端 PUT）→ 放行
+	if w := do(t, h, "PUT", "/api/links", "127.0.0.1:5555", map[string]string{
+		"Authorization": "Bearer secret-token",
+		"Content-Type":  "application/json",
+	}, `{"groups":[{"id":"g","name":"分组","links":[]}]}`); guardBlocked(w) {
+		t.Fatalf("桌面端 PUT links 被守卫拦了：%d（%s）", w.Code, w.Body.String())
+	}
+
+	// 5) 外部 Origin（哪怕带正确 token）→ 403
+	if w := do(t, h, "POST", "/api/selftest/run", "127.0.0.1:5555", map[string]string{
+		"Authorization":  "Bearer secret-token",
+		"Origin":         "https://evil.example",
+		"Sec-Fetch-Site": "cross-site",
+	}, ""); w.Code != http.StatusForbidden {
+		t.Fatalf("外部 Origin 返回 %d，期望 403", w.Code)
+	}
+}
+
+// 守卫判据的单元级边界：同源判断与 body 判断。
+func TestSameOriginHelpers(t *testing.T) {
+	mkReq := func(host, xfp string, withTLS bool) *http.Request {
+		r := httptest.NewRequest("POST", "/api/links", strings.NewReader(`{}`))
+		r.Host = host
+		if xfp != "" {
+			r.Header.Set("X-Forwarded-Proto", xfp)
+		}
+		if withTLS {
+			r.TLS = &tls.ConnectionState{}
+		}
+		return r
+	}
+	cases := []struct {
+		name   string
+		req    *http.Request
+		origin string
+		want   bool
+	}{
+		{"直连同源 http", mkReq("127.0.0.1:7777", "", false), "http://127.0.0.1:7777", true},
+		{"端口不同不算同源", mkReq("127.0.0.1:7777", "", false), "http://127.0.0.1:8080", false},
+		{"host 不同不算同源", mkReq("127.0.0.1:7777", "", false), "http://evil.example", false},
+		// 普通 HTTP 直连又没有任何 scheme 线索时只比 host（反代没转发 X-Forwarded-Proto 的部署要能用）。
+		{"scheme 无从判断时只看 host", mkReq("127.0.0.1:7777", "", false), "https://127.0.0.1:7777", true},
+		{"反代 + X-Forwarded-Proto 同源", mkReq("station.example.com", "https", false), "https://station.example.com", true},
+		{"反代 scheme 不符", mkReq("station.example.com", "http", false), "https://station.example.com", false},
+		{"Origin 带路径 → 拒绝", mkReq("127.0.0.1:7777", "", false), "http://127.0.0.1:7777/x", false},
+		{"TLS 直连同源", mkReq("station.example.com", "", true), "https://station.example.com", true},
+	}
+	for _, tc := range cases {
+		if got := sameOriginAsRequest(tc.req, tc.origin); got != tc.want {
+			t.Fatalf("%s: sameOriginAsRequest=%v，期望 %v", tc.name, got, tc.want)
+		}
+	}
+
+	// body 判断：无 body / 空 body 不要求 Content-Type；有 body 才要求。
+	if hasRequestBody(httptest.NewRequest("POST", "/x", nil)) {
+		t.Fatal("nil body 不该被当成有 body")
+	}
+	if hasRequestBody(httptest.NewRequest("POST", "/x", strings.NewReader(""))) {
+		t.Fatal("空字符串 body（Content-Length 0）不该被当成有 body")
+	}
+	if !hasRequestBody(httptest.NewRequest("POST", "/x", strings.NewReader("{}"))) {
+		t.Fatal("有 body 的请求必须被识别出来")
 	}
 }

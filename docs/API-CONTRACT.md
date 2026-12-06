@@ -301,19 +301,8 @@
 - **每个动作都必须有一条 `verifyCheckId`，且该 id 必须存在于 §10 的 15 条检查里**；daemon 启动时断言，对不上直接起不来（`log.Fatalf`）。**这是有意的取舍**：一项纯代码一致性错误（例如有人把 doctor 的 `node` 改名）会让 daemon 在启动时崩（crash-loop），而不是带着一条没有依据的「能改系统」的动作继续跑；自己的 bug 要早暴露。`main_test.go` 里的装配测试用真实 doctor 检查集跑这条断言，所以 CI 会先红。
 - **零第三方依赖**：只用标准库。
 
-### 跨站防护（`POST /api/actions/{id}/run` 专有）
-`Origin` 白名单在旧版本里只是**响应头**，不是访问控制：任意网页用 `Content-Type: text/plain` 的简单请求（不触发预检）就能让本机 daemon 跑 `apt-get`。现在三层一起生效，缺一不可：
-
-| 层 | 规则 | 失败码 |
-| --- | --- | --- |
-| 1 | `Content-Type` 必须是 `application/json`（允许带 charset 等参数）；缺失或其它类型一律拒绝 | `415` |
-| 2 | `Origin` 存在时必须是 `allowedOrigins` 里的值，且**不允许**是 `null`（沙箱 iframe 会给 null） | `403` |
-| 3 | `Sec-Fetch-Site` 存在时必须是 `same-origin` 或 `none` | `403` |
-
-- 第 1 层是主防线：跨站页面发不出 `application/json`（会触发预检，预检被 CORS 中间件拒），所以简单请求根本到不了执行面。
-- 第 2、3 层覆盖「预检被绕过」「浏览器不发预检」的残余情况。
-- **`Origin` 缺失才放行**：curl、桌面端原生请求（无浏览器上下文）不带 `Origin`。
-- **反代 / web 预览部署必须把网页的 Origin 写进 `allowedOrigins`**，否则动作接口会对浏览器一律 `403`（这是有意的：daemon 无法区分「同源页面」和「反代转进来的跨站页面」）。
+### 跨站防护
+这个端点同样走 §12 的跨站守卫中间件（**不是**它专有的）：带 body 的请求必须是 `application/json`（否则 `415`）、`Sec-Fetch-Site` 只能是 `same-origin` / `none`、`Origin` 只能是同源或 `allowedOrigins` 里的值（`null` 一律拒绝）。此外它还有两道自己的门：`{"confirm": true}`（400）与「需要 root 的动作只接受本机来源」（403）。
 
 ### `GET /api/actions`
 ```json
@@ -389,12 +378,12 @@ daemon **从不自己提权**（不做 `sudo` 提权之外的任何手段、不�
 - **`prepared`（只在 `enable.privileged` 成功时出现）**：`{path, mode, content, sha256, installCommand, revertCommand, omitted}`，内容与口径见下面「提权通道」。它**不会被自动安装，也不会被写盘**。
 - **`secret`（只在 `set.token` 成功时出现一次）**：明文 token 放在响应顶层的 `secret` 字段，界面应一次性展示 + 提供复制，并明写「只显示这一次」。`steps[].output`、`verify`、审计日志、`GET /api/actions` 与任何后续接口都**不会**再出现它。
 
-状态码（判定顺序就是这个顺序：**`415` → `403`（跨站守卫，在中间件里先跑，见 §12）** → `404`（查不到）→ `400`（缺 confirm）→ `403`（来源不是本机）→ `409` → `200`）：
+状态码（判定顺序就是这个顺序：**`415` → `403`（跨站守卫，在中间件里先跑，见 §12；`415` 只对带 body 的请求生效）** → `404`（查不到）→ `400`（缺 confirm）→ `403`（来源不是本机）→ `409` → `200`）：
 
 | 码 | 含义 | 说明 |
 | --- | --- | --- |
 | `404` | 没有这个 id | 枚举查表；`../../etc/passwd`、`install.node;rm -rf /`、`$(whoami)` 等一律到此为止，不产生任何执行。空串与含 `/` 的串由 mux 的路径清洗先处理（`3xx` 或路由不匹配），响应体不是本节的 `{error,detail}` 形状 |
-| `415` | `Content-Type` 不是 `application/json` | 跨站页面的简单请求在这里被挡住（见「跨站防护」第 1 层） |
+| `415` | **带 body** 但 `Content-Type` 不是 `application/json` | 跨站页面的简单请求在这里被挡住（见 §12 第 1 关）；无 body 的请求不受此限 |
 | `403` | `Origin` / `Sec-Fetch-Site` 不合法，或远程触发 `needsRoot` / `localOnly` 动作 | 带代理头也算远程；`detail` 说明来源与原因 |
 | `400` | 缺 `confirm: true` | 请求体不合法 |
 | `409` | 已有动作在跑 / 动作现在不能执行 | 并发只允许一个；发行版不认识、进程不是 root、缺前提、既有单元内容冲突也归到这里，`detail` 给人话 |
@@ -508,34 +497,41 @@ daemon **从不自己提权**（不做 `sudo` 提权之外的任何手段、不�
 - 结构性加固（给「能改系统」的动作单开一个只监听 `127.0.0.1` 的端口或 Unix socket，让反代结构上到不了）留到下一个里程碑：那时这整道来源门可以从「猜头」退化成「端口即策略」。
 
 ## 12. 跨站守卫（所有非 GET/HEAD 请求）
-**任意网页都不能让这台机器改状态。** 这条不是某一个端点的事，是**一个中间件**：
+**任意网页都不能让这台机器改状态，但正常客户端也不能被误伤。** 这条不是某一个端点的事，是**一个中间件**：
 
 ```
 请求 → CORS（处理预检，只为白名单 Origin 回 ACAO） → 跨站守卫 → 鉴权（Bearer / 回环） → 路由
 ```
 
-对 **除 `GET` / `HEAD` 之外的所有请求**（`POST` / `PUT` / `PATCH` / `DELETE`）逐条检查：
+对 **除 `GET` / `HEAD` 之外的所有请求**（`POST` / `PUT` / `PATCH` / `DELETE`）按顺序检查：
 
-| # | 规则 | 失败 |
+| # | 条件 | 结果 |
 | --- | --- | --- |
-| 1 | `Content-Type` 必须是 `application/json`（允许带 charset 等参数） | `415` |
-| 2 | `Origin` 存在时必须是 `allowedOrigins` 里的值，且**不允许**是 `null`（沙箱 iframe 会给 null） | `403` |
-| 3 | `Sec-Fetch-Site` 存在时必须是 `same-origin` 或 `none` | `403` |
+| 1 | **请求带 body**（`Content-Length > 0`，或长度未知的 chunked）且 `Content-Type` 不是 `application/json` | `415` |
+| 2 | **请求不带 body** | 不检查 `Content-Type`（桌面端的 `runSelftest` / `restartService` 就是无 body 的 POST） |
+| 3 | `Sec-Fetch-Site` 存在且是 `cross-site` / `same-site` | `403` |
+| 4 | `Sec-Fetch-Site` 是 `same-origin` / `none`，或不存在 | 继续看 `Origin` |
+| 5 | `Origin` 是 `null`（沙箱 iframe） | `403` |
+| 6 | `Origin` 与请求自身的 `scheme://host[:port]` 相同（`Host` 头 + 直连看 TLS / 反代看 `X-Forwarded-Proto`） | **放行**（同源页面不需要配置白名单） |
+| 7 | `Origin` 在 `allowedOrigins` 里 | 放行 |
+| 8 | 其余 `Origin` | `403` |
+| 9 | `Origin` 缺失（curl / 桌面端原生请求） | 放行，由 Bearer 鉴权与来源门负责 |
 
 覆盖的端点（当前全部改状态的接口）：
 
-| 端点 | 说明 |
-| --- | --- |
-| `POST /api/selftest/run` | 触发一次自检（会执行外部命令） |
-| `POST /api/services/{id}/restart` | 重启清单内服务 |
-| `PUT /api/manifest` | 重写 `services.json` |
-| `PUT /api/links` | 重写 `links.json` |
-| `POST /api/actions/{id}/run` | 受控执行面（§11），额外还有 `confirm:true` 与来源门 |
+| 端点 | 有无 body | 说明 |
+| --- | --- | --- |
+| `POST /api/selftest/run` | 无 | 触发一次自检（会执行外部命令） |
+| `POST /api/services/{id}/restart` | 无 | 重启清单内服务 |
+| `PUT /api/manifest` | 有 | 重写 `services.json`（必须 JSON） |
+| `PUT /api/links` | 有 | 重写 `links.json`（必须 JSON） |
+| `POST /api/actions/{id}/run` | 有 | 受控执行面（§11），额外还有 `confirm:true` 与来源门 |
 
 要点与理由：
 
-- **为什么第 1 层是主防线**：跨站页面发不出 `application/json`（带这个类型必然触发预检，预检被 CORS 中间件拒），所以「简单请求」（`text/plain` / 表单）根本到不了 handler。第 2、3 层覆盖「预检被绕过」「浏览器不发预检」的残余情况。
+- **「有 body 才要求 JSON」是主防线**：跨站页面的「简单请求」（`text/plain` / 表单）**一定带 body**、类型不是 JSON，因此在第 1 关被 `415` 挡住——而它想触发改状态，必须带 body。第 3、5 关覆盖「预检被绕过」「浏览器不发预检」的残余情况；第 6 关是「同源页面别被误伤」。
+- **同源判断**：`Origin` 的 `host[:port]` 与请求 `Host` 相同，且（能判断 scheme 时）scheme 也相同——直连看 `r.TLS`，反代看 `X-Forwarded-Proto`（nginx 默认会转发）。判断不了 scheme（普通 HTTP 直连又没转发头）时只比 host。
 - **`Origin` 缺失才放行**：curl、桌面端原生请求没有浏览器上下文，不带 `Origin` / `Sec-Fetch-Site`。
-- **守卫在鉴权之前**：跨站请求无论带不带 token 都被拒，响应也不会泄露「token 对不对」；而且省一次鉴权比较。`GET` / `HEAD` 不经过守卫（读接口没有副作用，预检与探活也依赖它们），鉴权仍照旧生效。
-- **反代 / web 预览部署必须把网页 Origin 写进 `allowedOrigins`**，否则浏览器发来的所有改状态请求都会被 `403`（`cfg.AllowedOrigins` 的说明见 `docs/CONFIG.md`）。
-- 端点自己的业务错误（例如「该服务被禁止从界面重启」的 `403`）与守卫的 `403` 是两回事：守卫的错误体固定是 `{"error": "Origin 不被允许…" / "Sec-Fetch-Site 是 …"}`。
+- **守卫在鉴权之前**：跨站请求无论带不带 token 都被拒，响应也不会泄露「token 对不对」。`GET` / `HEAD` 不经过守卫（读接口没有副作用，预检与探活也依赖它们），鉴权仍照旧生效。
+- **反代 / web 预览部署**：同源页面走第 6 关，不需要把域名抄进 `allowedOrigins`；只有「前端与 daemon 不同源」（跨域直连）才需要配置白名单（`docs/CONFIG.md`）。
+- 端点自己的业务错误（例如「该服务被禁止从界面重启」的 `403`）与守卫的 `403` 是两回事：守卫的错误体固定是 `{"error": "Origin 不被允许…" / "Sec-Fetch-Site 是 …" / "Content-Type 必须是 …"}`。

@@ -20,6 +20,8 @@ import (
 //  3. 原始路径的父目录链同样可信（否则别人可以在可写目录里放一个同名链接）；
 //  4. 文件本身有可执行位、组/其他不可写。
 func trustExecutable(env Env, path string) (string, error) {
+	// 零值 Env（例如直接调用 RenderSudoRule 的测试或脚本）也要 fail closed，不能 panic。
+	env = env.withDefaults()
 	path = strings.TrimSpace(path)
 	if !strings.HasPrefix(path, "/") {
 		return "", fmt.Errorf("%q 不是绝对路径", path)
@@ -65,6 +67,7 @@ func trustExecutable(env Env, path string) (string, error) {
 
 // trustDirChain 逐级检查目录链：每一级都要 root 所有、且组/其他不可写。
 func trustDirChain(env Env, dir string) error {
+	env = env.withDefaults()
 	for {
 		clean := filepath.Clean(dir)
 		if clean == "/" || clean == "." || clean == "" {

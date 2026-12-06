@@ -1910,6 +1910,18 @@ func TestPrivilegeFourStates(t *testing.T) {
 	if !h4.view("enable.privileged").Available {
 		t.Fatal("没有规则时 enable.privileged 应当可用")
 	}
+
+	// stale（规则过期/内容不同）：仍然是 missing 模式，但 enable.privileged 必须可用（重新生成就是修法）。
+	h5 := newHarness(t)
+	h5.svc.Env.Geteuid = func() int { return 1000 }
+	h5.svc.Env.LookPath = sudoBins()
+	setSudo(h5, "warn", "stale", "提权规则与当前生成的不一致")
+	if v := h5.view("install.curl"); v.Privilege.Mode != PrivilegeMissing {
+		t.Fatalf("stale 应按 missing 处理：%+v", v.Privilege)
+	}
+	if !h5.view("enable.privileged").Available {
+		t.Fatal("stale 时 enable.privileged 必须可用（重新生成是修法）")
+	}
 }
 
 // ---------- 20. 规则内容与动作 argv 是同一套命令（防两份清单漂移） ----------

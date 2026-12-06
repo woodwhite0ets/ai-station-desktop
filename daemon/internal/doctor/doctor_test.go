@@ -602,11 +602,20 @@ func TestSudoRuleCheck(t *testing.T) {
 			f.sudoList = []byte("User ubuntu may run the following commands on ubuntu:\n" +
 				"    (root) NOPASSWD: /usr/bin/apt-get update, /usr/bin/apt-get install -y curl\n")
 		}, want: StatusOK, wantCode: "installed"},
-		{name: "多出别的命令 → warn(wider) 且列出来", mutate: func(f *fixture) {
+		// 同一行里多了命令 = 我们这条规则本身更宽 → stale（重新生成能修，enable.privileged 仍可用）。
+		{name: "我们这条规则里多了命令 → warn(stale) 且列出来", mutate: func(f *fixture) {
 			delete(f.read, path)
 			f.sudoList = []byte("User ubuntu may run the following commands on ubuntu:\n" +
 				"    (root) NOPASSWD: /usr/bin/apt-get update, /usr/bin/apt-get install -y curl, /bin/bash\n")
-		}, want: StatusWarn, wantCode: "wider", wantDetail: "/bin/bash", wantFix: true},
+		}, want: StatusWarn, wantCode: "stale", wantDetail: "/bin/bash", wantFix: true},
+		// 机器上另有一条**无关**的免密规则：不能把我们的规则判成 wider，也不能把
+		// enable.privileged 藏起来（没有我们的规则 → missing）。
+		{name: "只有无关免密条目 → skip(missing)，不是 wider", mutate: func(f *fixture) {
+			delete(f.read, path)
+			delete(f.stat, path) // 我们的规则没装
+			f.sudoList = []byte("User ubuntu may run the following commands on ubuntu:\n" +
+				"    (root) NOPASSWD: /usr/bin/systemctl restart nginx\n")
+		}, want: StatusSkip, wantCode: "missing", wantDetail: "与本规则无关"},
 		{name: "没装规则（sudo 要密码）→ skip(missing)", mutate: func(f *fixture) {
 			delete(f.read, path)
 			delete(f.stat, path)

@@ -18,6 +18,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -251,36 +252,130 @@ func (s *server) routes() http.Handler {
 
 // ---------- 中间件 ----------
 
-// sameOriginGuard 是契约 §12 的跨站守卫：**所有非 GET/HEAD 请求**都要过三关。
+// sameOriginGuard 是契约 §12 的跨站守卫：**所有非 GET/HEAD 请求**都要过。
 //
-//  1. Content-Type 必须是 application/json（跨站页面的「简单请求」发不出这个类型，
-//     带它必然触发预检，预检被 CORS 中间件拒）；
-//  2. Origin 存在时必须在 allowedOrigins 里，且不能是 null；
-//  3. Sec-Fetch-Site 存在时只能是 same-origin / none。
+// 判据按顺序（重点是别误伤正常客户端）：
+//  1. **有 body** 才要求 Content-Type: application/json（否则 415）。桌面端的
+//     runSelftest / restartService 都是无 body 的 POST，不能因为没带类型就被挡；
+//  2. Sec-Fetch-Site 存在时只允许 same-origin / none，cross-site / same-site → 403；
+//  3. Origin 存在时：null → 403；与请求自身 scheme://host 相同 → 放行（同源，不需要配置）；
+//     在 allowedOrigins 里 → 放行；其余 → 403。Origin 缺失（curl / 桌面端）→ 放行。
 //
-// GET/HEAD 不动：读接口没有副作用，且预检/探测依赖它们。
+// GET/HEAD 不动：读接口没有副作用，预检与探活也依赖它们。
 func (s *server) sameOriginGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if err := requireJSONContentType(r); err != nil {
-			writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{
-				"error":  err.Error(),
-				"detail": "改状态的接口（POST/PUT/PATCH/DELETE）只接受 Content-Type: application/json；跨站表单/简单请求一律 415。",
-			})
-			return
+		// 1) 只有真的带 body 才要求 JSON：跨站页面的「简单请求」一定带 body 且类型不是 JSON。
+		if hasRequestBody(r) {
+			if err := requireJSONContentType(r); err != nil {
+				writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{
+					"error":  err.Error(),
+					"detail": "带请求体的改状态接口只接受 Content-Type: application/json；跨站表单/简单请求一律 415。",
+				})
+				return
+			}
 		}
-		if err := s.guardCrossSite(r); err != nil {
-			writeJSON(w, http.StatusForbidden, map[string]string{
-				"error":  err.Error(),
-				"detail": "只接受同源页面或原生客户端（curl / 桌面端）的请求；网页跨站调用一律拒绝。",
-			})
-			return
+		// 2) 浏览器新版本一定会带 Sec-Fetch-Site。
+		if site := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); site != "" {
+			switch site {
+			case "same-origin", "none":
+			default:
+				writeJSON(w, http.StatusForbidden, map[string]string{
+					"error":  "Sec-Fetch-Site 是 " + truncateHeader(site) + "：跨站页面不能触发改状态的请求",
+					"detail": "只接受同源页面（same-origin）或原生客户端（none / 无此头）的请求。",
+				})
+				return
+			}
+		}
+		// 3) Origin：同源放行（反代 / Web 预览不需要额外配置），其余看白名单。
+		for _, origin := range r.Header.Values("Origin") {
+			origin = strings.TrimSpace(origin)
+			if origin == "" {
+				continue
+			}
+			if err := s.checkOrigin(r, origin); err != nil {
+				writeJSON(w, http.StatusForbidden, map[string]string{
+					"error":  err.Error(),
+					"detail": "同源页面、allowedOrigins 里的来源，以及不带 Origin 的原生客户端（curl / 桌面端）才允许改状态。",
+				})
+				return
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// hasRequestBody 判断这次请求有没有请求体。
+// ContentLength > 0 或未知（chunked 的 -1）都算有；nil / http.NoBody / 0 算没有。
+func hasRequestBody(r *http.Request) bool {
+	if r.Body == nil || r.Body == http.NoBody {
+		return false
+	}
+	return r.ContentLength != 0
+}
+
+// checkOrigin 判一个 Origin 值能不能过。
+func (s *server) checkOrigin(r *http.Request, origin string) error {
+	if strings.EqualFold(origin, "null") {
+		return errors.New("Origin 是 null（沙箱 iframe）：不允许")
+	}
+	for _, allowed := range s.cfg.AllowedOrigins {
+		if sameOriginValue(allowed, origin) {
+			return nil
+		}
+	}
+	if sameOriginAsRequest(r, origin) {
+		return nil
+	}
+	return errors.New("Origin 不被允许：" + truncateHeader(origin))
+}
+
+// sameOriginValue 比较两个 Origin 字符串（忽略大小写与尾部斜杠）。
+func sameOriginValue(a, b string) bool {
+	norm := func(v string) string {
+		return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(v), "/"))
+	}
+	a, b = norm(a), norm(b)
+	return a != "" && a == b
+}
+
+// sameOriginAsRequest 判断 Origin 是否就是请求自身的 scheme://host（含端口）。
+//
+// 这样「同源网页 + 反代 / Web 预览」不需要把域名抄进 allowedOrigins 也能改状态；
+// 跨站页面拿不到这个 Origin（浏览器不允许 JS 伪造 Origin）。
+func sameOriginAsRequest(r *http.Request, origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if u.Path != "" && u.Path != "/" {
+		return false // Origin 不该带路径
+	}
+	if !strings.EqualFold(u.Host, strings.TrimSpace(r.Host)) {
+		return false
+	}
+	// scheme 能确定时必须一致：直连看 TLS，反代看 X-Forwarded-Proto。
+	if scheme, known := requestScheme(r); known {
+		return strings.EqualFold(u.Scheme, scheme)
+	}
+	return true
+}
+
+// requestScheme 判断浏览器看到的 scheme；判断不了时 known=false（例如普通 HTTP 直连又没转发头）。
+func requestScheme(r *http.Request) (string, bool) {
+	if r.TLS != nil {
+		return "https", true
+	}
+	if v := r.Header.Get("X-Forwarded-Proto"); v != "" {
+		first := strings.ToLower(strings.TrimSpace(strings.Split(v, ",")[0]))
+		if first == "http" || first == "https" {
+			return first, true
+		}
+	}
+	return "", false
 }
 
 // auth：设置 Token 时只认 Bearer；未设置时只允许回环地址访问（契约要求）。
@@ -578,36 +673,6 @@ func requireJSONContentType(r *http.Request) error {
 	mediaType, _, err := mime.ParseMediaType(ct)
 	if err != nil || mediaType != "application/json" {
 		return errors.New("Content-Type 必须是 application/json（收到 " + truncateHeader(ct) + "）")
-	}
-	return nil
-}
-
-// guardCrossSite 是第二、三层：Origin 白名单 + Sec-Fetch-Site。
-//
-// Origin 缺失（curl / 桌面端原生请求）才放行；存在就必须在白名单里，
-// 且不允许是 null（沙箱 iframe 会给 null）。反代/web 预览部署要把网页 Origin
-// 写进 allowedOrigins，否则动作接口会被 403。
-func (s *server) guardCrossSite(r *http.Request) error {
-	if values := r.Header.Values("Origin"); len(values) > 0 {
-		allowed := map[string]bool{}
-		for _, o := range s.cfg.AllowedOrigins {
-			if o = strings.TrimSpace(o); o != "" {
-				allowed[o] = true
-			}
-		}
-		for _, origin := range values {
-			origin = strings.TrimSpace(origin)
-			if origin == "" || strings.EqualFold(origin, "null") || !allowed[origin] {
-				return errors.New("Origin 不被允许：" + truncateHeader(origin))
-			}
-		}
-	}
-	if site := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); site != "" {
-		switch site {
-		case "same-origin", "none":
-		default:
-			return errors.New("Sec-Fetch-Site 是 " + truncateHeader(site) + "：跨站页面不能触发动作")
-		}
 	}
 	return nil
 }

@@ -903,80 +903,140 @@ func (e environment) checkSudoRule(p Probes) Check {
 	}
 
 	out, listErr := p.SudoList()
-	grant := parseSudoGrant(string(out), want.Alias)
+	grants := parseSudoGrants(string(out), want.Alias)
 	expected := map[string]bool{}
 	for _, cmd := range want.Commands {
 		expected[cmd] = true
 	}
 
-	// 判定顺序：整机免密 → 我们的别名（精确）→ 多出来的条目 → 缺条目 → 完全一致。
+	// 判定顺序（重要：先看「我们那条规则在不在」，再看「是不是更宽」）：
 	//
-	// 说明：`sudo -n -l` 会把机器上**所有**免密条目都列出来（发行版/用户以前装过的
-	// 各色 NOPASSWD 规则），所以我们只能按「有没有我们的、有没有多出来的」判断，
-	// 并在 detail 里明说哪些条目可能与这份规则无关。
-	extras, wildcardCovering := extrasBeyond(grant, expected)
-	missing := missingCommands(grant, want.Commands)
-
-	switch {
-	case grant.all:
-		// 这台机器本来就有整机免密 root：本前提不存在（skip），但要把 code 说成 wider，
-		// 免得动作目录把它当成「规则已装」。也不压 ready —— 这条 warn 按建议做也消不掉。
-		detail := "本机用户本来就有整机免密 root（sudo -n -l 里有 NOPASSWD: ALL）：这份窄规则不会增加任何限制，可以跳过"
-		if others := len(grant.commands) + len(grant.wildcard); others > 0 {
-			detail += "；另有 " + strconv.Itoa(others) + " 条免密条目"
+	//  1. 我们那条规则在（别名 / 该行完整列出我们的命令）→ installed；
+	//     该行多了别的命令才算「我们这条规则更宽」；机器上其它无关的 NOPASSWD 行不算。
+	//  2. 我们那条规则不在：
+	//     - 机器有 NOPASSWD: ALL → wider（免密整机，最小规则没有价值）；
+	//     - 有通配覆盖了我们的命令 → wider；
+	//     - 其它情况（包括「机器上有一堆无关免密条目」）→ missing / stale：
+	//       这时 enable.privileged 仍然应该可用，不能被无关条目藏起来。
+	ours := -1
+	for i, g := range grants {
+		if g.alias || (len(g.commands) > 0 && len(literalMissing(g.commands, want.Commands)) == 0) {
+			ours = i
+			break
 		}
-		c.Status = StatusSkip
-		c.Code = "wider"
-		c.Detail = detail
-		c.Fix = &Fix{Summary: "不需要处理：本机已有整机免密 root，最小规则没有额外价值；想让它真正起作用，得先把那条 NOPASSWD: ALL 从 sudoers 里删掉（那是另一件事）"}
-	case grant.alias:
+	}
+	machineAll := false
+	for _, g := range grants {
+		machineAll = machineAll || g.all
+	}
+	// 「无关条目」只用于 detail 里说明，不参与判定。
+	otherEntries := 0
+	for i, g := range grants {
+		if i == ours {
+			continue
+		}
+		otherEntries += len(g.commands) + len(g.wildcard)
+	}
+	othersNote := ""
+	if otherEntries > 0 {
+		othersNote = "；另有 " + strconv.Itoa(otherEntries) + " 条与本规则无关的免密条目"
+	}
+	machineAllNote := ""
+	if machineAll {
+		machineAllNote = "；本机另有 NOPASSWD: ALL（整机免密），与这条规则无关"
+	}
+
+	// 1) 我们那条规则在
+	if ours >= 0 {
+		g := grants[ours]
+		extrasInRule, _ := extrasBeyond(g, expected)
+		if len(g.wildcard) > 0 || len(extrasInRule) > 0 {
+			// 我们这条规则本身比预期宽（同一行里多了命令/通配）：算 stale 而不是 wider ——
+			// 重新生成就能收窄，所以 enable.privileged 必须仍然可用（wider 只留给
+			// 「机器级免密让这份规则失去意义」的情况）。
+			extra := append([]string{}, g.wildcard...)
+			extra = append(extra, extrasInRule...)
+			c.Status = StatusWarn
+			c.Code = "stale"
+			c.Detail = "提权规则与当前生成的不同：这一行多了 " + strings.Join(limitList(extra), "、") +
+				"；请只保留 " + want.Path + " 里那几条固定命令" + othersNote
+			c.Fix = &Fix{Summary: "重新生成并覆盖一次 sudoers 片段（动作 enable.privileged），多出来的命令会消失；确认这些是你要的权限就忽略本项"}
+			return c
+		}
 		c.Status = StatusOK
 		c.Code = "installed"
 		c.Detail = "提权规则已装（" + want.Path + "，sha256 " + shortSHA(want.SHA256) + "）：sudo -n 只允许 " +
-			strconv.Itoa(len(want.Commands)) + " 条固定命令"
+			strconv.Itoa(len(want.Commands)) + " 条固定命令" + othersNote + machineAllNote
+		return c
+	}
+
+	// 2) 我们那条规则不在
+	grant := parseSudoGrant(string(out), want.Alias) // 合并视图，用于「覆盖」判断
+	_, wildcardCovering := extrasBeyond(grant, expected)
+	missing := missingCommands(grant, want.Commands)
+
+	switch {
+	case machineAll:
+		c.Status = StatusSkip
+		c.Code = "wider"
+		c.Detail = "本机用户本来就有整机免密 root（sudo -n -l 里有 NOPASSWD: ALL）：这份窄规则不会增加任何限制，可以跳过" +
+			othersNote
+		c.Fix = &Fix{Summary: "不需要处理：本机已有整机免密 root，最小规则没有额外价值；想让它真正起作用，得先把那条 NOPASSWD: ALL 从 sudoers 里删掉（那是另一件事）"}
 	case len(wildcardCovering) > 0:
 		c.Status = StatusWarn
 		c.Code = "wider"
 		c.Detail = "提权规则比需要的更宽：多出 " + strings.Join(limitList(wildcardCovering), "、") +
-			"（通配覆盖了本规则要的命令）；请只保留 " + want.Path + " 里那几条固定命令"
+			"（通配覆盖了本规则要的命令）；请只保留 " + want.Path + " 里那几条固定命令" + othersNote
 		c.Fix = &Fix{Summary: "把 /etc/sudoers.d/ 里多余的通配免密条目删掉或收窄，只留项目那几条固定命令；不打算收窄就忽略本项（不影响四个动作可用）"}
-	case len(extras) > 0:
-		c.Status = StatusWarn
-		c.Code = "wider"
-		c.Detail = "提权规则比需要的更宽：多出 " + strings.Join(limitList(extras), "、") +
-			"；请只保留 " + want.Path + " 里那几条固定命令（多出来的也可能是本机以前装的其它免密规则，核对后再决定）"
-		c.Fix = &Fix{Summary: "核对上面多出来的免密条目：与本项目无关就删掉/收窄；确认是自己要的权限就忽略本项（不影响四个动作可用）"}
 	case fileExists && len(grant.commands) == 0 && len(grant.wildcard) == 0:
 		c.Status = StatusWarn
 		c.Code = "stale"
 		c.Detail = "规则文件存在但 sudo -n -l 里看不到生效的 NOPASSWD 规则" + sudoListHint(listErr) +
 			"：主机名 / 用户名可能变了，请重新生成"
+		c.Fix = &Fix{Summary: "重新生成 sudoers 片段（动作 enable.privileged），把新的 installCommand 覆盖执行一次；不确定就忽略本项"}
 	case len(missing) > 0 && fileExists:
 		c.Status = StatusWarn
 		c.Code = "stale"
 		c.Detail = "提权规则与当前生成的不一致：缺 " + strings.Join(limitList(missing), "、") +
-			"；主机名 / 二进制路径可能变了，请重新生成（动作 enable.privileged）"
+			"；主机名 / 二进制路径可能变了，请重新生成（动作 enable.privileged）" + othersNote
+		c.Fix = &Fix{Summary: "重新生成 sudoers 片段（动作 enable.privileged），把新的 installCommand 覆盖执行一次"}
 	case len(missing) > 0:
 		c.Status = StatusSkip
 		c.Code = "missing"
 		c.Detail = "没有提权规则：sudo -n 里看不到 " + strings.Join(limitList(missing), "、") +
-			"；装包与开机自启只能手工执行（动作 enable.privileged 会生成那份片段）"
-	case sameCommandSet(grant.commands, expected):
-		c.Status = StatusOK
-		c.Code = "installed"
-		c.Detail = "提权规则已装（" + want.Path + "，sha256 " + shortSHA(want.SHA256) + "）：sudo -n 只允许 " +
-			strconv.Itoa(len(want.Commands)) + " 条固定命令"
+			"；装包与开机自启只能手工执行（动作 enable.privileged 会生成那份片段）" + othersNote
 	case fileExists:
 		c.Status = StatusWarn
 		c.Code = "stale"
 		c.Detail = "规则文件存在，但当前生成的内容一条都不在 sudo -n 的免密列表里：主机名 / 用户名 / 二进制路径变过，请重新生成"
+		c.Fix = &Fix{Summary: "重新生成 sudoers 片段（动作 enable.privileged），把新的 installCommand 覆盖执行一次"}
 	default:
 		c.Status = StatusSkip
 		c.Code = "missing"
 		c.Detail = "没有提权规则：sudo -n 仍然需要密码，装包与开机自启只能手工执行" + sudoListHint(listErr) +
-			"（动作 enable.privileged 会生成那份片段）"
+			"（动作 enable.privileged 会生成那份片段）" + othersNote
 	}
 	return c
+}
+
+// sudoGrant 是 `sudo -n -l` 输出里解析出来的一条 NOPASSWD 授权。
+type sudoGrant struct {
+	alias    bool     // 输出里直接出现了我们的 Cmnd_Alias 名
+	all      bool     // NOPASSWD: ALL 之类
+	commands []string // 绝对路径命令（含参数）
+	wildcard []string // 含通配的条目
+}
+
+// parseSudoGrant 把所有 NOPASSWD 行合并成一个视图（「覆盖性」判断用它就够）。
+func parseSudoGrant(out, alias string) sudoGrant {
+	var merged sudoGrant
+	for _, g := range parseSudoGrants(out, alias) {
+		merged.alias = merged.alias || g.alias
+		merged.all = merged.all || g.all
+		merged.commands = append(merged.commands, g.commands...)
+		merged.wildcard = append(merged.wildcard, g.wildcard...)
+	}
+	return merged
 }
 
 // extrasBeyond 返回「多出来的」条目：不是我们要的命令，以及覆盖了我们命令的通配条目。
@@ -991,7 +1051,6 @@ func extrasBeyond(grant sudoGrant, expected map[string]bool) (extras, wildcardCo
 	}
 	for _, pattern := range grant.wildcard {
 		if !strings.Contains(pattern, "*") {
-			// 含 ALL 之类（非通配）的条目：单独算「多出来」
 			if !seen[pattern] {
 				seen[pattern] = true
 				extras = append(extras, pattern)
@@ -1022,8 +1081,7 @@ func missingCommands(grant sudoGrant, wantCommands []string) []string {
 		}
 		covered := false
 		for _, pattern := range grant.wildcard {
-			if prefix := strings.TrimSuffix(pattern, "*"); strings.Contains(pattern, "*") &&
-				strings.HasPrefix(cmd, prefix) {
+			if strings.Contains(pattern, "*") && strings.HasPrefix(cmd, strings.TrimSuffix(pattern, "*")) {
 				covered = true
 				break
 			}
@@ -1035,47 +1093,19 @@ func missingCommands(grant sudoGrant, wantCommands []string) []string {
 	return missing
 }
 
-// sudoGrant 是 `sudo -n -l` 输出里解析出来的 NOPASSWD 授权。
-type sudoGrant struct {
-	alias    bool     // 输出里直接出现了我们的 Cmnd_Alias 名
-	all      bool     // NOPASSWD: ALL 之类
-	commands []string // 绝对路径命令（含参数）
-	wildcard []string // 含通配的条目
-}
-
-// parseSudoGrant 只关心 NOPASSWD 条目：带密码的既有 sudo 权限（发行版默认的
-// 「sudo 组 ALL」）不在本检查的判定范围内，否则每台正常主机都会误报「更宽」。
-//
-// 先做折行合并：sudo 会按终端宽度把长命令列表折成多行（续行缩进更深、续行里没有
-// "NOPASSWD:" 标记）。不合并就会把「已经装好的规则」判成只认出两条 → skip/missing，
-// 用户按提示装完仍然不行（复审实测的 B11）。
-func parseSudoGrant(out, alias string) sudoGrant {
-	var g sudoGrant
-	const marker = "NOPASSWD:"
-	for _, line := range joinSudoLines(out) {
-		idx := strings.Index(line, marker)
-		if idx < 0 {
-			continue
-		}
-		rest := strings.TrimSpace(line[idx+len(marker):])
-		for _, item := range strings.Split(rest, ",") {
-			item = strings.TrimSpace(item)
-			switch {
-			case item == "":
-			case alias != "" && item == alias:
-				g.alias = true
-			case item == "ALL":
-				g.all = true
-			case strings.Contains(item, "*"):
-				g.wildcard = append(g.wildcard, item)
-			case strings.Contains(item, "ALL"):
-				g.wildcard = append(g.wildcard, item)
-			default:
-				g.commands = append(g.commands, item)
-			}
+// literalMissing 返回「want 里没有出现在 got 列表中的命令」（不考虑通配覆盖）。
+func literalMissing(got, want []string) []string {
+	set := map[string]bool{}
+	for _, cmd := range got {
+		set[cmd] = true
+	}
+	var missing []string
+	for _, cmd := range want {
+		if !set[cmd] {
+			missing = append(missing, cmd)
 		}
 	}
-	return g
+	return missing
 }
 
 // joinSudoLines 把 sudo -l 的折行还原成逻辑行。
@@ -1116,6 +1146,40 @@ func isSudoContinuation(line, prev string) bool {
 	}
 	// 兜底：上一行是 NOPASSWD 条目且以逗号结尾（说明列表没结束）。
 	return strings.Contains(prev, "NOPASSWD:") && strings.HasSuffix(strings.TrimSpace(prev), ",")
+}
+
+// parseSudoGrants 按**逻辑行**（先做折行合并）拆成多条授权：
+// sudo -l 的每一行是一条 user-spec，把不同来源的规则混在一起会分不清「我们那条更宽」
+// 与「机器上另有无关的免密条目」。
+func parseSudoGrants(out, alias string) []sudoGrant {
+	var grants []sudoGrant
+	const marker = "NOPASSWD:"
+	for _, line := range joinSudoLines(out) {
+		idx := strings.Index(line, marker)
+		if idx < 0 {
+			continue
+		}
+		var g sudoGrant
+		rest := strings.TrimSpace(line[idx+len(marker):])
+		for _, item := range strings.Split(rest, ",") {
+			item = strings.TrimSpace(item)
+			switch {
+			case item == "":
+			case alias != "" && item == alias:
+				g.alias = true
+			case item == "ALL":
+				g.all = true
+			case strings.Contains(item, "*"):
+				g.wildcard = append(g.wildcard, item)
+			case strings.Contains(item, "ALL"):
+				g.wildcard = append(g.wildcard, item)
+			default:
+				g.commands = append(g.commands, item)
+			}
+		}
+		grants = append(grants, g)
+	}
+	return grants
 }
 
 // sameCommandSet 判断 sudo -l 里展开出来的命令集合与我们要的完全一致。
