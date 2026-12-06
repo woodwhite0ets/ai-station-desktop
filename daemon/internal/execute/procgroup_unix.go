@@ -1,6 +1,6 @@
 //go:build unix
 
-package actions
+package execute
 
 import (
 	"os/exec"
@@ -13,16 +13,16 @@ import (
 // 只杀父进程的后果是实测过的：孙进程存活 → 继续持有 /var/lib/dpkg/lock-frontend →
 // 之后每次装包都报 "Could not get lock"，而 daemon 只会说「退出码 100」。
 
-// setProcessGroup 让子进程自成一个进程组（pgid == 子进程 pid）。
-func setProcessGroup(cmd *exec.Cmd) {
+// SetProcessGroup 让子进程自成一个进程组（pgid == 子进程 pid）。
+func SetProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
-// terminateProcessGroup 是 ctx 到期时的取消动作：SIGTERM 整组，宽限期后 SIGKILL 整组。
+// TerminateProcessGroup 是 ctx 到期时的取消动作：SIGTERM 整组，宽限期后 SIGKILL 整组。
 //
 // 用后台 goroutine 补第二段：apt/dpkg 收到 SIGTERM 需要一个窗口自己 release 锁，
 // 立即 SIGKILL 会把包留在 half-installed。宽限期结束再整组强杀，保证不留孤儿。
-func terminateProcessGroup(cmd *exec.Cmd, grace time.Duration) error {
+func TerminateProcessGroup(cmd *exec.Cmd, grace time.Duration) error {
 	if cmd.Process == nil {
 		return nil
 	}
@@ -38,10 +38,16 @@ func terminateProcessGroup(cmd *exec.Cmd, grace time.Duration) error {
 	return nil
 }
 
-// killProcessGroup 立刻强杀整组：父进程退出后组里可能还有残留孙进程。
-func killProcessGroup(cmd *exec.Cmd) {
+// KillProcessGroup 立刻强杀整组：父进程退出后组里可能还有残留孙进程。
+func KillProcessGroup(cmd *exec.Cmd) {
 	if cmd.Process == nil {
 		return
 	}
 	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+}
+
+// DetachFromTerminal 让子进程自成一个新会话：脱离控制终端，父进程退出（或终端关掉）
+// 都不会把它带走。只用于「本机没有 systemd，降级直接后台启动」那一种情形。
+func DetachFromTerminal(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 }

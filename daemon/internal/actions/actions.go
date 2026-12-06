@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	"ai-station-desktop/daemon/internal/execute"
 	"ai-station-desktop/daemon/internal/settings"
 )
 
@@ -37,12 +38,13 @@ import (
 const (
 	MaxTotalDuration = 300 * time.Second
 	MaxStepDuration  = 120 * time.Second
-	MaxOutputBytes   = 8 << 10
+	// 每步输出上限与宽限期的**唯一真源**在 internal/execute（装配也用同一份）。
+	MaxOutputBytes = execute.MaxOutputBytes
 )
 
 // KillGrace 是超时后 SIGTERM → SIGKILL 之间的宽限期：先让 apt/dpkg 自己收尾，
 // 宽限期结束后整组 SIGKILL，绝不留下持锁的孤儿进程。
-const KillGrace = 5 * time.Second
+const KillGrace = execute.KillGrace
 
 // 动作分组：与前端的分组标题一致。
 const (

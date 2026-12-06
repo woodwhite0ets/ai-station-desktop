@@ -5,62 +5,28 @@ import (
 	"errors"
 	"log"
 	"net/http"
-	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"ai-station-desktop/daemon/internal/execute"
 	"ai-station-desktop/daemon/internal/settings"
 )
 
-// Runner 执行一条 argv（绝不经 shell）。生产实现是 ExecRunner，测试注入替身。
-type Runner func(ctx context.Context, argv []string) (exitCode int, output []byte, err error)
+// Runner 执行一条 argv（绝不经 shell）。执行内核在 internal/execute，
+// 与 `stack apply` 共用同一份实现（进程组终止、预算、输出上限、审计行都在那边）。
+type Runner = execute.Runner
 
-// ExecRunner 是唯一的子进程路径：exec.CommandContext(name, args...)。
-//
-// 环境只继承 daemon 自己的（系统命令需要 PATH），额外固定注入
-// DEBIAN_FRONTEND=noninteractive 让 apt 不弹交互；调用方给不了任何环境变量。
-//
-// 超时必须杀掉**整个进程组**：apt-get 会 fork dpkg，只杀父进程会留下持锁的孤儿
-// （之后每次装包都报 "Could not get lock"）。所以 Setpgid，并在 ctx 到期时
-// 先 SIGTERM 整组、宽限期后 SIGKILL 整组（见 procgroup_*.go）。
-func ExecRunner() Runner { return ExecRunnerWithGrace(KillGrace) }
+// ExecRunner 是唯一的生产执行器（Setpgid + 超时杀整个进程组）。
+func ExecRunner() Runner { return execute.NewRunner() }
 
 // ExecRunnerWithGrace 与 ExecRunner 相同，只是宽限期可注入（测试用它把 5 秒压到毫秒）。
-func ExecRunnerWithGrace(grace time.Duration) Runner {
-	return func(ctx context.Context, argv []string) (int, []byte, error) {
-		if len(argv) == 0 {
-			return -1, nil, errors.New("空命令")
-		}
-		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-		cmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
-		// 超过上限的输出只留尾部：不把 apt 的几 MB 输出攒在内存里。
-		tail := newTailBuffer(MaxOutputBytes)
-		cmd.Stdout, cmd.Stderr = tail, tail
-		setProcessGroup(cmd)
-		cmd.Cancel = func() error { return terminateProcessGroup(cmd, grace) }
-		cmd.WaitDelay = grace + 2*time.Second
-		err := cmd.Run()
-		if ctx.Err() != nil {
-			// 兜底：父进程退出后组里可能还有不理会 SIGTERM 的孙进程。
-			killProcessGroup(cmd)
-		}
-		code := 0
-		if err != nil {
-			var ee *exec.ExitError
-			if errors.As(err, &ee) {
-				code = ee.ExitCode()
-				if code < 0 {
-					code = -1 // 被信号杀掉（含超时 kill）
-				}
-			} else {
-				return -1, tail.Bytes(), err
-			}
-		}
-		return code, tail.Bytes(), nil
-	}
+func ExecRunnerWithGrace(grace time.Duration) Runner { return execute.NewRunnerWithGrace(grace) }
+
+// stepOptions 把 Service 上的预算翻成执行内核的选项。
+func (s *Service) stepOptions() execute.Options {
+	return execute.Options{StepTimeout: s.stepTimeout(), TotalTimeout: s.totalTimeout()}
 }
 
 // Service 是动作目录与执行面。所有状态都在内存里，同一时刻只允许一个动作。
@@ -262,30 +228,16 @@ func (s *Service) runStep(ctx context.Context, env Env, st Step) (out []byte, se
 		}
 		return []byte(applied.Output), applied.Secret, applied.Prepared, 0, "", false
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, "", nil, -1, "总预算 " + s.totalTimeout().String() + " 已用完，这一步没有开始", true
+	res := execute.Run(ctx, s.Runner, s.stepOptions(), st.Argv)
+	note, failed = res.Note(s.stepOptions())
+	if failed && res.ExitCode != 0 && needsPrivilegeHelp(st.Argv, res.Output) {
+		// sudo -n 失败的说明要能落地：原始 stderr 已经在 output 里，不吞。
+		note += "；" + privilegeHelp
 	}
-	stepCtx, cancel := context.WithTimeout(ctx, s.stepTimeout())
-	code, out, err := s.Runner(stepCtx, st.Argv)
-	stepTimedOut := stepCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil
-	totalTimedOut := ctx.Err() != nil
-	cancel()
-	needsPrivilege := needsPrivilegeHelp(st.Argv, out)
-	switch {
-	case totalTimedOut:
-		return out, "", nil, code, "总预算 " + s.totalTimeout().String() + " 用完：这一步连同它的进程组被中止", true
-	case stepTimedOut:
-		return out, "", nil, code, "这一步超过 " + s.stepTimeout().String() + "，连同进程组被中止", true
-	case err != nil:
-		return out, "", nil, code, "启动失败：" + err.Error(), true
-	case code != 0:
-		note := "退出码 " + strconv.Itoa(code)
-		if needsPrivilege {
-			note += "；" + privilegeHelp
-		}
-		return out, "", nil, code, note, true
+	if !failed {
+		return res.Output, "", nil, 0, "", false
 	}
-	return out, "", nil, 0, "", false
+	return res.Output, "", nil, res.ExitCode, note, true
 }
 
 // privilegeHelp 是 sudo -n 失败时给用户的可执行文案（原始 stderr 已经留在 output 里，不吞）。
@@ -437,30 +389,9 @@ func (s *Service) audit(at time.Time, id, source string, ok bool, d time.Duratio
 	if strings.TrimSpace(s.LogPath) == "" {
 		return
 	}
-	line := strings.Join([]string{
-		at.Format(time.RFC3339),
-		field(id),
-		field(source),
-		strconv.FormatBool(ok),
-		d.Round(time.Millisecond).String(),
-	}, "\t") + "\n"
-	f, err := os.OpenFile(s.LogPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		log.Printf("写动作审计日志失败: %v", err)
-		return
-	}
-	defer func() { _ = f.Close() }()
-	if _, err := f.WriteString(line); err != nil {
+	if err := execute.AppendAudit(s.LogPath, at, id, source, strconv.FormatBool(ok), d.Round(time.Millisecond).String()); err != nil {
 		log.Printf("写动作审计日志失败: %v", err)
 	}
-}
-
-// field 去掉制表符与换行，保证一行一条、五列不移位。
-func field(s string) string {
-	s = strings.ReplaceAll(s, "\t", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
-	s = strings.ReplaceAll(s, "\r", " ")
-	return strings.TrimSpace(s)
 }
 
 // TruncateForMessage 只用于错误文本：调用方给的 id 不能把日志/响应撑爆。
@@ -474,46 +405,10 @@ func TruncateForMessage(s string) string {
 
 // ---------- 输出上限 ----------
 
-// tailBuffer 只保留尾部 limit 字节：超长输出直接丢头部，不攒内存。
-type tailBuffer struct {
-	limit   int
-	buf     []byte
-	dropped bool
-}
+// tailBuffer / newTailBuffer / clampTail 的实现都在 internal/execute：
+// 「每步输出只留尾部 8 KiB」是执行内核的一部分，装配也用它。
+type tailBuffer = execute.TailBuffer
 
-func newTailBuffer(limit int) *tailBuffer {
-	if limit <= 0 {
-		limit = MaxOutputBytes
-	}
-	return &tailBuffer{limit: limit}
-}
+func newTailBuffer(limit int) *tailBuffer { return execute.NewTailBuffer(limit) }
 
-func (t *tailBuffer) Write(p []byte) (int, error) {
-	n := len(p)
-	if n >= t.limit {
-		t.buf = t.buf[:0]
-		t.buf = append(t.buf, p[n-t.limit:]...)
-		t.dropped = true
-		return n, nil
-	}
-	if over := len(t.buf) + n - t.limit; over > 0 {
-		copy(t.buf, t.buf[over:])
-		t.buf = t.buf[:len(t.buf)-over]
-		t.dropped = true
-	}
-	t.buf = append(t.buf, p...)
-	return n, nil
-}
-
-func (t *tailBuffer) Bytes() []byte { return t.buf }
-
-// clampTail 把任意长度的输出压到尾部 limit 字节，并报告是否发生截断。
-func clampTail(b []byte, limit int) ([]byte, bool) {
-	if limit <= 0 {
-		return nil, len(b) > 0
-	}
-	if len(b) <= limit {
-		return b, false
-	}
-	return b[len(b)-limit:], true
-}
+func clampTail(b []byte, limit int) ([]byte, bool) { return execute.ClampTail(b, limit) }

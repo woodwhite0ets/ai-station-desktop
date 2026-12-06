@@ -107,8 +107,11 @@ func homeDir() string {
 	return ""
 }
 
-// expand 展开配方里的 ~/ 前缀。只有开头的 ~/ 会被展开，别处的 ~ 原样保留。
-func (d *Detector) expand(path string) string {
+// Expand 展开配方里的 ~/ 前缀。只有开头的 ~/ 会被展开，别处的 ~ 原样保留。
+//
+// 导出是因为装配（`stack apply`，package apply）必须与探测用同一套展开规则：
+// 两处各写一份，就会出现「探测说在位、执行写到另一个路径」。
+func (d *Detector) Expand(path string) string {
 	if !strings.HasPrefix(path, "~/") || d.Home == "" {
 		return path
 	}
@@ -268,7 +271,7 @@ func (d *Detector) recipeStatus(ctx context.Context, r *Recipe, role string) Sta
 			st.Evidence = append(st.Evidence, "跳过目录判据："+r.Detect.Dir+"（没有注入目录探针）")
 		} else {
 			judged = true
-			names, err := d.ListDir(d.expand(r.Detect.Dir))
+			names, err := d.ListDir(d.Expand(r.Detect.Dir))
 			min := r.Detect.DirMinFiles
 			if min <= 0 {
 				min = 1

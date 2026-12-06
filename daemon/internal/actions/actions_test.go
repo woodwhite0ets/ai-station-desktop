@@ -620,7 +620,7 @@ func TestTailBufferKeepsTail(t *testing.T) {
 	if got := string(tb.Bytes()); got != "ccccdddd" {
 		t.Fatalf("尾部=%q，期望 ccccdddd", got)
 	}
-	if !tb.dropped {
+	if !tb.Dropped {
 		t.Fatal("丢弃过头部必须记下来")
 	}
 	// 一次写入就超过上限：只留这一块的后 limit 字节。

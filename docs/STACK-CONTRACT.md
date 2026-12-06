@@ -1,8 +1,9 @@
 # 装配契约（STACK-CONTRACT）
 
-> 状态：**M5 已落地（只读）**。`plan` / `status` 已经能跑；`apply`（真的装、生成 unit、写 agent 配置）是 M6，
-> 本文件里凡是标 **M6** 的都还没实现，写在这里是为了先把形状定死。
-> 当前形状覆盖三块：**怎么跑**（§2.1.1 `service`）、**怎么接**（§2.6 `agents/`）、**知识库长什么样**（§2.7）。
+> 状态：**M5 + M6 已落地**。`plan` / `status` 只读；`apply`（真的装、生成 unit、写 agent 配置）已实现，
+> 参数与产物的实际形状记在 §7（M6 提案落地后回填）。
+> 当前形状覆盖四块：**怎么跑**（§2.1.1 `service`）、**怎么接**（§2.6 `agents/`）、
+> **知识库长什么样**（§2.7）、**apply 怎么执行**（§7）。
 
 ## 0. 这个契约解决什么
 
@@ -112,6 +113,9 @@ agent 配置同理：`--agents <dir>` / `AI_STATION_AGENTS=<dir>`。
   配方里写死别人的 PATH 会在另一台机器上错，不写则 exec 自己再去调 `git` / `node` 时直接失败。
   **`env` 的值在 plan 的任何输出里都不出现**（`plan` / `--json` 只给键名，值一律打码）：真机上
   magpie 的 unit 就带 `MAGPIE_WEB_KEY`，终端回滚缓冲与日志里不该有它。
+  同一条也管 `apply`：**`--dry-run` 打印 unit 全文时，`Environment=` 与 `EnvironmentFile=` 的「值」一律打码成
+  `***`、只留键名**（`Environment="MAGPIE_WEB_KEY=***"`），其余行（`ExecStart` / `WorkingDirectory` / `[Unit]` 段）保持原文；
+  **真写盘的 unit 是原文**（systemd 要读到真值）。
 - `args` 里不允许空白与 shell 元字符（`;` `|` `$` `` ` `` 引号等）：args 本来就是分开的 argv，
   出现这些字符说明写的人脑子里还是 shell 字符串，加载阶段直接拒。
 - **args 里唯一允许的占位符是 `@LAN_ADDRESS@`**（本机局域网地址）。orca 的 LAN 配对需要
@@ -203,9 +207,14 @@ v1 只有两个档：`minimal`（只有 `ai-stationd`，防呆）与 `orca`（�
    - `json-merge`：严格 JSON（`encoding/json`）。**不接受 `//` 注释与尾逗号**，遇到就算「解析失败」
      （规则 4），不猜、不剥注释。重写时缩进统一 2 空格、键顺序按库的顺序（不保证与原文一致），
      所以**原文靠备份保留**，输出里要告知这一点。
-   - `toml-merge`：解析后重写，**注释与键顺序会丢**（M6 用标准库或最简单的写入器即可）。
-     这是明知的代价：写前备份，并在结果里输出一句「TOML 重写后注释会丢，原文在 <path>.bak-<时间戳>」。
-   - `yaml-merge`：同上，**注释、锚点、键顺序会丢**，同样备份 + 告知。
+   - `toml-merge` / `yaml-merge`：**文本级合并，不是「解析后重写」**（2026-12 复审后改口径，以 §7.5 为准；
+     旧版这里写的是「解析后重写、注释与键顺序会丢」，与实现不符，已废弃）。
+     只处理**单段、列 0** 的顶层标量键（`key = value` / `key: value`）：点名的整行被替换成新值，
+     其余行（注释、空行、缩进、表、数组元素）**逐字节保留**。写不了的形状一律**停手**并指出键名与行号，
+     原文一个字节都不动：目标键是多行/集合/下面带嵌套块、同名键出现两次、点号路径（`env.A`）、
+     文件看不出是这种格式。边界与对应用例见 §7.5。
+     代价只有一条：**被点名那一行的行内注释会丢**（`key = "old" # note` → `key = "new"`）；写前备份，
+     输出里也会说明「只改动点名的键，其余行（含注释）保持原样」。
    - `env-append`：**文本级追加两行**（`KEY=value`），不动任何既有行，所以注释天然保留；
      同名键已存在且值相同就跳过（幂等），值不同则报冲突停手（不静默改用户的环境变量）。
 2. 写前**备份**成 `<path>.bak-<UTC 时间戳>`，模式 0600；
@@ -280,8 +289,9 @@ v1 只有两个档：`minimal`（只有 `ai-stationd`，防呆）与 `orca`（�
   - 输出必须包含一句：**「知识库目录保留了你的笔记：<路径>」**。
 - `paths` installer（普通组件用）的语义仍然是「删这些路径」，但**不许**用在 `kind: paths` 的组件上
   （加载阶段就拒），所以「删知识库目录」在结构上就写不出来。
-- `stack uninstall` 是本版新增的**只读预览**：把「会停什么、会删什么、会保留什么」摊开，不执行删除
-  （真删在 M6）。
+- `stack uninstall` 是**只读预览**：把「会停什么、会删什么、会保留什么」摊开，不执行删除。
+  卸载执行面**仍未实现**（M6 已完成，但没有做卸载；M6 落实的是「结构上写不出删数据」——
+  见 §2.7 末段与 §4.5）。
 
 ## 3. CLI（M5 已实现，只读）
 
@@ -290,6 +300,7 @@ ai-stationd stack list      [--recipes DIR] [--json]   # 可用档位（字段�
 ai-stationd stack plan      [--stack orca] [--recipes DIR] [--agents DIR] [--json]
 ai-stationd stack status    [--stack orca] [--recipes DIR] [--json]
 ai-stationd stack uninstall [--stack orca] [--recipes DIR] [--json]   # 只读预览，不删任何东西
+ai-stationd stack apply     [--stack orca] [--recipes DIR] [--agents DIR] [--only id,...] [--dry-run] [--yes]  # M6：真装，见 §7
 ```
 
 - `plan`：打印有序步骤、安装方式、端口、体积、依赖、**运行方式（service）**、验收判据、备注；
@@ -298,8 +309,10 @@ ai-stationd stack uninstall [--stack orca] [--recipes DIR] [--json]   # 只读�
 - `status`：逐组件探测并列出证据（二进制路径 / unit 状态 / 容器状态 / 端口应答 / 版本）。
   退出码：`0` = 必需组件都在位；`1` = 有必需组件缺失或参数/配方错误；`2` = 用法错误。
 - `uninstall`：**只读预览**——按依赖倒序列出每个组件「会停什么 unit、会删什么、会保留什么」，
-  知识库那句「知识库目录保留了你的笔记：<路径>」必定出现。本版不执行删除（真删在 M6）。
-- 本版**没有 `apply`**：`ai-stationd stack apply` 直接返回用法错误（2），免得有人以为已经能一键装。
+  知识库那句「知识库目录保留了你的笔记：<路径>」必定出现。**不执行删除**：卸载执行面还没做
+  （M6 只做到「删数据这件事在结构上写不出来」，见 §7.6）。
+- `apply` 是唯一的执行面（M6）：无 `--yes` 且非 tty 时直接退出 2（不猜）；`--dry-run` 只打印不执行；
+  退出码 `0` 全成功 / `1` 有失败或必需缺失 / `2` 用法或配方错误。细节见 §7。
 - 同一份数据的 HTTP 面（桌面端「装配」页用）：`GET /api/stack` 与 `GET /api/stack/status`，
   形状见 `docs/API-CONTRACT.md` §13；`status` 在 HTTP 面有 10 秒缓存，`plan` 不缓存。
   两个端点都只读，与 CLI 共用 `BuildPlan` / `recipeStatus` / `Verify`，不另算一遍。
@@ -344,8 +357,110 @@ ai-stationd stack uninstall [--stack orca] [--recipes DIR] [--json]   # 只读�
 | 阶段 | 内容 | 验收 |
 | --- | --- | --- |
 | **M5（已完成）** | 本文件 + `recipes/` + `stack list/plan/status` | 干净机器上 `plan` 出默认三件、`status` 如实报未安装；`go test ./...` 绿 |
-| **M6** | `apply`：受控执行器逐 step 幂等安装、超时重试、日志落 `~/.local/state/ai-station/`、失败非零；**并完成「串起来」两件事**：按 `service` 块生成 unit（`@LAN_ADDRESS@` 与 `env.PATH` 在装配时替换）并按 `enable` 决定是否 `enable --now`、按 `agents/` 配方把已装 agent 接到网关（key 从 `~/.config/magpie/caller-keys.json` 取，0600 校验）| 干净 `ubuntu:24.04` 容器里从零装到 `status` 全 ✓、`verify` 全过，且 `orca` / `magpie` 都在跑、任一 agent 能请求到模型 |
+| **M6（已完成）** | `apply`：受控执行器逐 step 幂等安装、超时重试、日志落 `~/.local/state/ai-station/`、失败非零；**并完成「串起来」两件事**：按 `service` 块生成 unit（`@LAN_ADDRESS@` 与 `env.PATH` 在装配时替换）并按 `enable` 决定是否 `enable --now`、按 `agents/` 配方把已装 agent 接到网关（key 从 `~/.config/magpie/caller-keys.json` 取，0600 校验）| 干净 `ubuntu:24.04` 容器里从零装到 `status` 全 ✓、`verify` 全过，且 `orca` / `magpie` 都在跑、任一 agent 能请求到模型 |
 | **M7** | 桌面端「装配」页：选档 → plan 预览（含「配置」区块）→ 复制那条 sudo 命令 → 回来刷状态 | 界面能跑完一次真实装配 |
 
-M6 / M7 的具体参数不在本文件里写死：`apply` 的 CLI 形状、日志位置、审计字段、unit 模板的具体写法，
-等 M6 提案时再定。本文件只负责把**形状**（`service` 块、`agents/` 配方、知识库形态）定死。
+M7 的具体参数不在本文件里写死：桌面端「装配」页的交互，等 M7 提案时再定。
+M6 落地后的实际形状（CLI、状态/日志文件、unit 模板、以及契约没写清处的选择）见 §7。
+
+## 7. M6 落地后的实际形状（apply）
+
+契约把「怎么跑 / 怎么接 / 知识库形态」的形状定死了，但把 `apply` 的参数留到这里定。以下是**已经实现**的那一份，
+`ai-stationd stack apply --help` 与代码（`daemon/internal/apply`）都以本节为准。
+
+### 7.1 四段式与失败语义
+
+**用你自己的账号跑，别用 `sudo` 跑 `apply`**：`sudo` 会把 `HOME` 变成 `/root`，于是装到 `/root/.local`、
+unit 写到 `/root/.config/systemd/user`、agent 配置写进 `/root/.claude/...`——全部装给了 root，你自己的账号什么也没有。
+默认档（orca / magpie / 知识库）与 agent 接线**都是用户级、不需要 root**；只有配方里 `requiresRoot: true` 的组件
+才会对单条命令加 `sudo -n --`（内置配方没有这种组件）。
+
+每个组件固定四段：**detect → install → service → verify**。
+
+- `detect` 在位 → 打印证据并**跳过 install**（不重复下载/解包），随后仍会走 service（补齐 unit）与 verify；
+- `verify` 不全绿 ⇒ 这个组件失败，**本次装配立即停**，依赖它的组件不再继续，退出码 `1`；
+- 全部 `install` 都是 `manual` 的组件：打印「人工」，**不算失败**，结束时单独提醒「人工 N 项」；
+  这类组件**不跑 service、也不跑 verify**（没有东西可验，跑了必然红——那等于用一个伪判据把装配判死）；
+- 失败组件**不会**出现在状态文件里（状态文件 = 已经验收通过的东西）。
+
+### 7.2 状态与日志
+
+| 文件 | 模式 | 内容 |
+| --- | --- | --- |
+| `~/.local/state/ai-station/apply.state.json` | 0600 | 已完成组件 + 已完成 agent + 时间戳（重跑时用来提示「上次跑到哪」；**跳过安装的判据始终是 detect，不是这个文件**） |
+| `~/.local/state/ai-station/apply-<UTC>.log` | 0600 | 每次运行一个文件，一行一条：`时间 ⇥ 步骤 ⇥ argv ⇥ 退出码 ⇥ 耗时`，**不记输出**（输出里可能有 token） |
+
+`$XDG_STATE_HOME` 优先。
+
+### 7.3 unit 模板
+
+`systemd-user` 写到 `~/.config/systemd/user/<unit>.service`（`systemd-system` 写 `/etc/systemd/system/`，要 root）：
+
+```ini
+# 由 ai-stationd stack apply 按配方 recipes/<id>.json 的 service 块生成。
+# 手改这个文件会在下次装配时被判成「与配方不一致」：要改就改配方。
+[Unit]
+Description=<配方 title>
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=<exec> <args…>
+Environment="PATH=<装配时的 PATH>"
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target
+```
+
+`@LAN_ADDRESS@` 取**默认路由那块网卡**的私有 IPv4（不是「排序第一个私有地址」：这台机器上 10.66.66.1 是隧道地址），
+取不到时用 `127.0.0.1` 并在输出里说明「只本机能配对」。
+
+**`--dry-run` 打印这份 unit 时，`Environment=` 的值打成 `***`**（只留键名），其余行原样——见 §2.1.1。
+**已有 unit 且内容不同 → 不覆盖，报错并给出行级差异**（`--dry-run` 下只提示「真跑会拒绝」，不判失败）。
+这是**要的行为，不是缺陷**：本机 `~/.config/systemd/user/{orca-serve,magpie}.service` 是主人自己维护的，
+装配不该悄悄把它换成配方版本。想用配方那一份，自己删掉或改一致，再重跑。
+
+### 7.4 契约没写清、M6 必须自己定的四处（都写进代码注释与本表）
+
+| 情形 | M6 的选择 | 理由 |
+| --- | --- | --- |
+| 本机没有可用的 `systemd --user`（容器） | **明确降级**：不写 unit，直接按 `exec` + `args` 后台拉起，输出里说明「不随开机自启」。细节：<br>① 怎么判断「没有 systemd」：`systemctl [--user] show-environment`，到得了 manager 才算有（`is-system-running` 在 degraded 状态下也非 0，会误判）；<br>② `enable: false` 时**既不写 unit 也不启动**（与有 systemd 时的语义一致：只写 unit 不 enable）；<br>③ 幂等靠 `<状态目录>/<unit>.pid` + `signal 0` 探活：pid 还活着就打印「已在运行」、不重复起；进程日志落 `<状态目录>/<unit>.log` | 契约只写了「systemd-user → 生成 unit」，没说本来就没有 systemd 时怎么办；不降级的话干净容器里 `apply` 必失败、也无法验收 |
+| `toml-merge` / `yaml-merge` | **文本级合并**（详见 §7.5）：只处理**单段、列 0** 的顶层标量键（`key = value` / `key: value`）；其余行（注释、空行、缩进、表）**逐字节保留**；写不了的形状一律**停手**、原文不动 | `go.mod` 零依赖是硬线，标准库没有 TOML/YAML；自己写完整解析器写坏了是用户配置的数据事故。文本级合并能证明「只改点名的键」，比「解析后重写」更保守（注释都不丢） |
+| `release-binary` 的 `tar.zst` / `tar.xz` | **加载能过、执行时明确拒绝**，提示改用 `bin` / `tar.gz` | 标准库没有 zstd/xz，调外部 `tar` 等于把「能不能装」押在目标机器装了什么；宁可说清楚 |
+| `orca` 配方的 `verify` 原来是「`GET /` 200 且响应体含 `Orca Web`」 | M6 实测后改成 **`tcp 6768` + `orca-ide --version`** | server-only tarball 的 `orcad` 只提供 WS 中继（`GET /` 一律 404，`orcad/out` 里只有 `cli` 与 `mobile-web`），旧判据只对桌面版安装成立、对这条配方装出来的东西**永远不成立**——不改就会在干净机器上永远装配失败 |
+
+
+### 7.5 `toml-merge` / `yaml-merge` 的准确边界（逐条对应代码与测试）
+
+实现：`daemon/internal/apply` 的 `mergeFlatText`；测试：`mergeFlatText*` 系列（下表的每一行都有对应用例）。
+
+| 行为 | 具体是什么 | 测试 |
+| --- | --- | --- |
+| 注释 | **不会丢**（只替换点名的整行、其余行不碰） | `TestMergeTOMLKeepsCommentsAndOtherLines`、`TestMergeYAMLUpdatesOnlyPointedKey`、`TestMergeFlatTextKeepsEveryOtherLineByteIdentical` |
+| 缩进 | 未点名的行**一个字节都不变**（含缩进的数组元素、嵌套块、表里的键）；被点名的行重写成列 0 的 `key = value` / `key: value`，缩进的同名行不算目标（不会被改） | 同上 |
+| 键的顺序 | 未点名的行保持原顺序；新键插在「最后一条顶层内容之后」：TOML 在**第一个 `[table]` 之前**（写在表后面会变成那个表的键），YAML 在文末 | `TestMergeTOMLAppendPlacement` |
+| 幂等 | 第二次跑一个字节都不变（不重复追加、不重排） | `TestMergeFlatTextIsIdempotentAfterAppend` |
+| 点号路径（`env.A`） | **停手**并说明「文本级合并只支持单段顶层键」——把 `a.b` 当字面键名写进顶层是错的语义，不猜 | `TestMergeFlatTextRejectsDottedKey` |
+| 目标键的值是多行 / 集合 / 下面带嵌套块 | **停手**，错误里给键名与行号 | `TestMergeYAMLRefusesNestedBlock`（`第 1 行`） |
+| 同名键出现两次 | **停手**，错误里给两处行号 | `TestMergeTOMLRefusesDuplicateKey` |
+| 文件看不出是这种格式 | **停手**，不往陌生文件里追加（这种情况没有「具体某一行」可指，错误里不撒谎说行号） | `TestMergeFlatTextRefusesWrongFormat` |
+| 空文件 | 直接写出（`TestMergeFlatTextCreatesWhenEmpty`） | — |
+
+一句话：**注释不丢、缩进不动、只改点名的键；写不了的形状停手并给行号，绝不猜。**
+
+### 7.6 卸载执行面：**没有做**（别照 §2.7 的「真删」去找代码)
+
+M6 只做了**只读预览**（`stack uninstall`）。「知识库永不删用户数据」这条红线在 M6 的落实方式是
+**结构上写不出删数据**：`kind=paths` 的组件只允许 `templates` installer，`paths` installer 在加载期就被拒（§2.7），
+而 `templates` 只删「与内置模板逐字节一致」的文件。真正的删除执行面留给后面（谁做谁按 §2.7 那条逐字实现）。
+
+### 7.7 agents 接线时的三个文件系统细节（复审后定死）
+
+| 情形 | 行为 | 为什么 |
+| --- | --- | --- |
+| 配置文件是**符号链接**（stow / chezmoi 管的 dotfiles） | 顺着链接读到**真实目标**，读/备份/写都落在真实目标上；**链接本身保持不动**，输出里注明「软链 → 实际写 <真实路径>」；链接层数上限 16 层，超了停手 | `fsutil.WriteAtomically` 是「临时文件 + rename」，rename 到软链路径会把**软链换成普通文件**，用户仓库里的真文件反而没被改（看起来配好了、其实没生效） |
+| 含 key、但**这次不需要写内容**（已是目标值）、权限还是 0644 | **仍然执行 `chmod 0600`**，并在输出与审计里各说一次（审计行带原权限）；`--dry-run` 下只说「真跑时会 chmod」，不改权限 | 契约 §2.6 规则 5 的意图是「含 key 的文件应当是 0600」。只说 `→0600` 却不做，是最容易把明文 key 留在盘上的情形 |
+| `json-merge` 写入 | 写完/内容已是目标值时，输出都会说明「JSON 是整文件重写：按库的顺序排键、缩进统一 2 空格，原文在备份里」 | 契约 §2.6 规则 1 要求「输出里要告知这一点」；不说的话用户会以为只有点名的键被碰过 |

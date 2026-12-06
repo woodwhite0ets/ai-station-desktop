@@ -64,13 +64,15 @@
       "port": 6768
     },
     {
-      "kind": "http",
-      "url": "http://127.0.0.1:6768/",
-      "expectStatus": 200,
-      "bodyContains": "Orca Web"
+      "kind": "command",
+      "argv": [
+        "orca-ide",
+        "--version"
+      ],
+      "expectExit": 0
     }
   ],
-  "notes": "service.exec 就是 install.link 落地的那个文件（~/.local/bin/orca-ide → 安装目录里的 bin/orca-ide）：装的东西与跑的东西必须是同一个。args 按本机真实 unit 逐字对齐（serve --bind 0.0.0.0 --pairing-address <局域网地址> --port 6768）——这条 unit 的存在理由就是 LAN 配对，少了 --pairing-address Windows 客户端连不上；@LAN_ADDRESS@ 由 M6 换成本机局域网地址（取不到时用 127.0.0.1，并在输出里说明只本机能配对）。--bind 0.0.0.0 是为跨机配对，防火墙仍需放行；只本机用可以改 127.0.0.1。env.PATH 写占位值：user unit 不继承登录 shell 的 PATH，裸命令名与依赖 PATH 的子进程都会踩坑。",
+  "notes": "service.exec 就是 install.link 落地的那个文件（~/.local/bin/orca-ide → 安装目录里的 bin/orca-ide）：装的东西与跑的东西必须是同一个。args 按本机真实 unit 逐字对齐（serve --bind 0.0.0.0 --pairing-address <局域网地址> --port 6768）——这条 unit 的存在理由就是 LAN 配对，少了 --pairing-address Windows 客户端连不上；@LAN_ADDRESS@ 由 M6 换成本机局域网地址（取不到时用 127.0.0.1，并在输出里说明只本机能配对）。--bind 0.0.0.0 是为跨机配对，防火墙仍需放行；只本机用可以改 127.0.0.1。env.PATH 写占位值：user unit 不继承登录 shell 的 PATH，裸命令名与依赖 PATH 的子进程都会踩坑。 **M6 实测（2026-12，干净 ubuntu:24.04）：server-only tarball 的 orcad 只提供 WS 中继，`GET /` 一律 404（`orcad/out` 里只有 cli 与 mobile-web，没有 web 客户端 bundle），所以旧判据「http 200 且响应体含 Orca Web」只对桌面版安装成立、对这条配方装出来的东西永远不成立。改成两条能真成立的判据：端口可连（服务在监听）+ `orca-ide --version` 退出 0（装出来的启动器真能跑）。浏览器界面来自桌面版自带的 web bundle，不是这个 tarball 的交付物。",
   "uninstall": {
     "installer": "paths",
     "paths": [
