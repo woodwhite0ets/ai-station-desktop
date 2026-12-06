@@ -122,6 +122,9 @@ ai-stationd stack status [--stack orca] [--recipes DIR] [--json]
 - `status`：逐组件探测并列出证据（二进制路径 / unit 状态 / 容器状态 / 端口应答 / 版本）。
   退出码：`0` = 必需组件都在位；`1` = 有必需组件缺失或参数/配方错误；`2` = 用法错误。
 - 本版**没有 `apply`**：`ai-stationd stack apply` 直接返回用法错误（2），免得有人以为已经能一键装。
+- 同一份数据的 HTTP 面（桌面端「装配」页用）：`GET /api/stack` 与 `GET /api/stack/status`，
+  形状见 `docs/API-CONTRACT.md` §13；`status` 在 HTTP 面有 10 秒缓存，`plan` 不缓存。
+  两个端点都只读，与 CLI 共用 `BuildPlan` / `recipeStatus` / `Verify`，不另算一遍。
 
 ## 4. 安全边界（不可协商）
 

@@ -24,8 +24,9 @@ import (
 //go:embed assets/recipes/*.json assets/recipes/stacks/*.json
 var builtin embed.FS
 
-// schemaVersion 是配方文件格式版本。不认识的版本直接拒绝，不猜。
-const schemaVersion = 1
+// SchemaVersion 是配方文件格式版本。不认识的版本直接拒绝，不猜。
+// HTTP 响应里的 generator.schemaVersion 也报这一份（契约 §13），前端据此判断能不能读。
+const SchemaVersion = 1
 
 // 合法的组件形态。
 const (
@@ -150,6 +151,16 @@ func (e *ValidationError) Error() string {
 	return fmt.Sprintf("%s: %s %s", e.File, e.Field, e.Msg)
 }
 
+// RecipesDirError 表示 --recipes 指的目录不可用（不存在或不是目录）。
+// 单独成类型，HTTP 层才能把它和「配方内容不合规」一样明确地回 400，而不是 500。
+type RecipesDirError struct {
+	Dir string
+}
+
+func (e *RecipesDirError) Error() string {
+	return "配方目录不可用：" + e.Dir
+}
+
 var (
 	idPattern    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
 	repoPattern  = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`)
@@ -169,7 +180,7 @@ func Load(userDirs ...string) (*Set, error) {
 			continue
 		}
 		if st, err := os.Stat(dir); err != nil || !st.IsDir() {
-			return nil, fmt.Errorf("配方目录不可用：%s", dir)
+			return nil, &RecipesDirError{Dir: dir}
 		}
 		if err := set.loadDir(dir); err != nil {
 			return nil, err
@@ -243,8 +254,8 @@ func (s *Set) addBytes(file string, b []byte, isStack bool) error {
 		if err := json.Unmarshal(b, &st); err != nil {
 			return &ValidationError{File: file, Field: "json", Msg: err.Error()}
 		}
-		if st.SchemaVersion != schemaVersion {
-			return &ValidationError{File: file, Field: "schemaVersion", Msg: fmt.Sprintf("只认 %d，实际 %d", schemaVersion, st.SchemaVersion)}
+		if st.SchemaVersion != SchemaVersion {
+			return &ValidationError{File: file, Field: "schemaVersion", Msg: fmt.Sprintf("只认 %d，实际 %d", SchemaVersion, st.SchemaVersion)}
 		}
 		s.Stacks[st.ID] = &st
 		return nil
@@ -253,8 +264,8 @@ func (s *Set) addBytes(file string, b []byte, isStack bool) error {
 	if err := json.Unmarshal(b, &r); err != nil {
 		return &ValidationError{File: file, Field: "json", Msg: err.Error()}
 	}
-	if r.SchemaVersion != schemaVersion {
-		return &ValidationError{File: file, Field: "schemaVersion", Msg: fmt.Sprintf("只认 %d，实际 %d", schemaVersion, r.SchemaVersion)}
+	if r.SchemaVersion != SchemaVersion {
+		return &ValidationError{File: file, Field: "schemaVersion", Msg: fmt.Sprintf("只认 %d，实际 %d", SchemaVersion, r.SchemaVersion)}
 	}
 	s.Recipes[r.ID] = &r
 	return nil
