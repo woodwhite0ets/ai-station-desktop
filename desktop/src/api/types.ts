@@ -307,3 +307,88 @@ export type ManifestSaveResult = {
   count: number
   backup: string
 }
+
+/* ---------- 装配（GET /api/stack & /api/stack/status，契约 §13） ----------
+   字段名逐字对齐契约 §13，界面不自创字段。语义与安全边界见 docs/STACK-CONTRACT.md。
+   这一版只读：界面不调 POST，也不执行任何安装（apply 是 M6）。 */
+
+/** 谁生成的这份数据、按哪版配方契约；schemaVersion 不认就别渲染（不猜、不降级） */
+export type StackGenerator = { name: string; version: string; schemaVersion: number }
+
+/** 可选档位的一行（契约 §13 `GET /api/stack` 的 `availableStacks[]`）。
+    它只回答「有哪些档位、哪个是默认」；组件规模看同一响应的 `steps`。 */
+export type AvailableStack = {
+  id: string
+  title: string
+  desc: string
+  /** 恰有一个 true：契约的默认档（当前 orca） */
+  isDefault: boolean
+}
+
+/** required / recommended / optional 来自档位文件；dependency = 档位没写、被 dependsOn 补进来的 */
+export type StackRole = 'required' | 'recommended' | 'optional' | 'dependency'
+
+/** 计划里的一步（拓扑序）。installer / verify 是压成一行的说明文本，不是可执行字符串 */
+export type StackStep = {
+  order: number
+  /** 配方 id（契约里唯一改名的字段：避免和步骤序号混淆） */
+  componentId: string
+  title: string
+  role: StackRole
+  kind: string
+  installer: string
+  dependsOn: string[]
+  ports: number[]
+  sizeMB: number
+  requiresRoot: boolean
+  verify: string[]
+  notes: string
+}
+
+/** 档位里写明的一行组件 */
+export type StackViewComponent = { id: string; title: string; role: StackRole }
+
+export type StackView = { id: string; title: string; desc: string; components: StackViewComponent[] }
+
+export type StackPlanResponse = {
+  generator: StackGenerator
+  /** 档位选择器就吃这一段：与计划同一次请求，省一次往返 */
+  availableStacks: AvailableStack[]
+  /** 本次请求实际生效的档位（`stack` 参数缺省时就是默认档） */
+  stack: StackView
+  steps: StackStep[]
+}
+
+/** 状态里的档位引用：只要 id 与标题 */
+export type StackRef = { id: string; title: string }
+
+/** 一条验收判据的实际结论。ok 与 present 是两件事：在位不等于验收过 */
+export type StackVerifyResult = {
+  /** tcp | http | command */
+  kind: string
+  ok: boolean
+  /** daemon 写给人看的原话：说得清差在哪（连不上 / 状态码不对 / 退出码不是期望值） */
+  detail: string
+}
+
+export type StackComponentStatus = {
+  id: string
+  title: string
+  role: StackRole
+  kind: string
+  /** 只认「装过」的证据（二进制在 PATH / unit active / 容器 running），端口有应答只作 evidence */
+  present: boolean
+  version?: string
+  evidence: string[]
+  verify: StackVerifyResult[]
+}
+
+/** requiredMissing 就是 CLI `stack status` 退出码 1 的判据，界面不另立一套 */
+export type StackSummary = { present: number; missing: number; requiredMissing: number }
+
+export type StackStatusResponse = {
+  generator: StackGenerator
+  stack: StackRef
+  components: StackComponentStatus[]
+  summary: StackSummary
+}

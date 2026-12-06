@@ -8,6 +8,7 @@ import { useFleet } from './lib/useFleet'
 import { OverviewPage } from './pages/Overview'
 import { HealthPage } from './pages/Health'
 import { DoctorPage } from './pages/Doctor'
+import { StackPage } from './pages/Stack'
 import { SettingsPage } from './pages/Settings'
 import { SetupWizard, clearSetupDone, isSetupNeeded } from './pages/Setup'
 import { TitleBar } from './components/TitleBar'
@@ -207,6 +208,13 @@ export default function App() {
               onRecheck={station.checkDoctor}
               actions={station.actions}
               onRunAction={station.runAction}
+            />
+          ) : null}
+          {page === 'stack' ? (
+            <StackPage
+              mode={station.mode}
+              stationError={station.error}
+              stationFailure={station.failure}
             />
           ) : null}
           {page === 'settings' ? (

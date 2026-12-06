@@ -68,10 +68,13 @@ type Recipe struct {
 	Notes         string   `json:"notes"`
 	Uninstall     *Step    `json:"uninstall"`
 
-	// builtin 标记配方来源：内置配方（编译进二进制）允许 command 判据，
-	// 用户目录的配方不允许——配方目录属于运维信任边界，但「写一个 JSON 就获得
-	// 执行能力」这个口子不能开（契约 §2.4）。不序列化。
-	builtin bool
+	// Builtin 标记配方来自哪里：true = 随二进制分发的内置配方，false = 用户目录里的。
+	//
+	// 这两个字段不参与 JSON 解码，是加载时打上的来源戳（契约 §4.1）：
+	// **执行能力的边界由「配方来自哪里」决定** —— 内置配方是分发内容，等价于代码，
+	// 可以带 verify.kind=command；用户配方只能是数据，带 command 一律拒绝。
+	Builtin bool   `json:"-"`
+	File    string `json:"-"` // 出错时用来指认是哪份文件
 }
 
 // Detect 说清「怎么判断它已经在本机上了」。四条依据可以任意组合，至少给一条。
@@ -271,7 +274,7 @@ func (s *Set) loadDir(dir string) error {
 	return nil
 }
 
-func (s *Set) addBytes(file string, b []byte, isStack, builtin bool) error {
+func (s *Set) addBytes(file string, b []byte, isStack bool, builtin bool) error {
 	if isStack {
 		var st Stack
 		if err := json.Unmarshal(b, &st); err != nil {
@@ -290,7 +293,8 @@ func (s *Set) addBytes(file string, b []byte, isStack, builtin bool) error {
 	if r.SchemaVersion != SchemaVersion {
 		return &ValidationError{File: file, Field: "schemaVersion", Msg: fmt.Sprintf("只认 %d，实际 %d", SchemaVersion, r.SchemaVersion)}
 	}
-	r.builtin = builtin
+	r.Builtin = builtin
+	r.File = file
 	s.Recipes[r.ID] = &r
 	return nil
 }
@@ -302,8 +306,22 @@ func (s *Set) validate() error {
 	}
 	sort.Strings(ids)
 	for _, id := range ids {
-		if err := s.Recipes[id].validate(); err != nil {
+		r := s.Recipes[id]
+		if err := r.validate(); err != nil {
 			return err
+		}
+		// 契约 §4.1：用户配方只能是数据，不能定义 argv——执行能力的边界由来源决定。
+		// 命中就整份拒绝并说清是哪一份、第几条判据（不静默降级成「跳过」）。
+		if !r.Builtin {
+			for i, c := range r.Verify {
+				if c.Kind == "command" {
+					return &ValidationError{
+						File:  r.File,
+						Field: fmt.Sprintf("verify[%d].kind", i),
+						Msg:   ErrCommandNeedsBuiltin,
+					}
+				}
+			}
 		}
 	}
 	for _, id := range ids {
@@ -349,9 +367,8 @@ func (s *Set) validate() error {
 			}
 		}
 	}
-	if len(s.Stacks) == 0 {
-		return &ValidationError{File: "内置", Field: "stacks", Msg: "一个档位都没有"}
-	}
+	// 「一个档位都没有」不是配方错误，是一个合法的空状态：
+	// HTTP 面回 200 + availableStacks: []（契约 §13），界面显示「没有找到任何档位」。
 	return nil
 }
 
@@ -402,7 +419,7 @@ func (r *Recipe) validate() error {
 		return &ValidationError{File: file, Field: "verify", Msg: "至少要有一条验收判据"}
 	}
 	for i, c := range r.Verify {
-		if err := c.validate(r.builtin); err != nil {
+		if err := c.validate(); err != nil {
 			return &ValidationError{File: file, Field: fmt.Sprintf("verify[%d]", i), Msg: err.Msg}
 		}
 	}
@@ -432,7 +449,7 @@ func (d Detect) Candidates() []string {
 	return out
 }
 
-func (c Check) validate(allowCommand bool) *ValidationError {
+func (c Check) validate() *ValidationError {
 	switch c.Kind {
 	case "tcp":
 		if c.Port < 1 || c.Port > 65535 {
@@ -446,11 +463,8 @@ func (c Check) validate(allowCommand bool) *ValidationError {
 			return &ValidationError{Field: "kind", Msg: "http 判据要带合法 expectStatus"}
 		}
 	case "command":
-		if !allowCommand {
-			// 用户目录的配方不放执行能力：写一个 JSON 就能让 daemon 跑任意 argv
-			// 的口子不开（契约 §2.4）。内置配方（编译进二进制）不受此限。
-			return &ValidationError{Field: "kind", Msg: "command 判据只允许内置配方；用户配方请改用 tcp / http"}
-		}
+		// 「用户配方不许 command」由 Set.validate 按来源统一判（verify.go 的
+		// ErrCommandNeedsBuiltin），这里只管形状。
 		if len(c.Argv) == 0 {
 			return &ValidationError{Field: "kind", Msg: "command 判据要带 argv"}
 		}

@@ -543,7 +543,9 @@ daemon **从不自己提权**（不做 `sudo` 提权之外的任何手段、不�
 ## 13. 装配（stack）：`GET /api/stack` & `GET /api/stack/status`
 **把 M5 的只读计划与现状从 CLI 挪到 HTTP 面**，桌面端「装配」页（M7）才能渲染。装配的语义、配方格式与安全边界一律以 `docs/STACK-CONTRACT.md` 为准，本节只定 HTTP 形状。
 
-**硬边界：只读。** 这两个端点**不执行 install / uninstall**，也没有 `apply`（M6 才做）；除了下面第 2 个端点会跑 `verify.kind=command` 的固定 argv，daemon 不产生任何其它子进程。将来加写操作必须走 §12 的同一套中间件（跨站守卫 + 鉴权 + JSON 请求体），不许在这两个 GET 之外另开一条口子。
+**硬边界：只读。** 这两个端点**不执行 install / uninstall**，也没有 `apply`（M6 才做）；除了 `status` 会跑 `verify.kind=command` 的固定 argv，daemon 不产生任何其它子进程。将来加写操作必须走 §12 的同一套中间件（跨站守卫 + 鉴权 + JSON 请求体），不许在这两个 GET 之外另开一条口子。
+
+**`command` 判据的 argv 只来自配方文件，调用方无法传命令**：`?recipes=` 只能指定「去哪读配方」，不能塞命令进来；而且**只有内置配方**（随二进制分发，等价于代码）允许 `verify.kind=command`——用户目录里的配方带 command 一律在加载阶段被拒（`400`，见状态码表），`docs/STACK-CONTRACT.md` §4.1 是这条的权威表述。
 
 | 端点 | 用途 | 探测 | 缓存 |
 | --- | --- | --- | --- |
@@ -562,6 +564,10 @@ daemon **从不自己提权**（不做 `sudo` 提权之外的任何手段、不�
 ```json
 {
   "generator": { "name": "ai-stationd", "version": "0.6.4", "schemaVersion": 1 },
+  "availableStacks": [
+    { "id": "minimal", "title": "先把控制面跑通", "desc": "只装守护进程，其余靠自动发现……", "isDefault": false },
+    { "id": "orca", "title": "以 Orca 为工作台（默认档）", "desc": "常开 Linux 上跑 Orca host + 本地模型 + 向量库……", "isDefault": true }
+  ],
   "stack": {
     "id": "orca",
     "title": "以 Orca 为工作台（默认档）",
@@ -594,7 +600,14 @@ daemon **从不自己提权**（不做 `sudo` 提权之外的任何手段、不�
 字段口径：
 
 - `generator`：`name` 固定 `ai-stationd`；`version` 是 daemon 版本（未注入时 `dev`，不谎报）；`schemaVersion` 是配方契约版本（当前 `1`）。**前端不认这个版本就别渲染**，与配方文件的 `schemaVersion` 同一条规矩：不猜、不降级。
-- `stack.components`：档位文件里**写明**的组件（顺序即人的意图），带 `title` 与 `role`（`required` / `recommended` / `optional`）。只被 `dependsOn` 拉进来的组件**不在这里**，只在 `steps` 里出现。
+- `availableStacks[]`：**有哪些档位可选**（装配页的档位选择器就吃这一段，不再有独立的 list 端点）。四项：
+  - `id` / `title` / `desc`：档位文件的同名字段；`desc` 模板直出，不截断（前端按需省略）。
+  - `isDefault`：恰有一个 `true`，就是 `docs/STACK-CONTRACT.md` §1 的默认档（当前 `orca`）；与 CLI 输出里那个 `*` 同源（同一个 `DefaultStackID`）。
+  - **按 `id` 排序**（与 CLI `stack list` 的列举顺序一致），空集合是 `[]` 不给 `null`；`recipes` 追加进来的档位也在这里出现（否则前端选不到它）。
+  - 数据来自 `internal/stack` 的同一份列举实现（`Set.StackList`），CLI `stack list --json` 与本字段是同一份字段名，**不各算一遍**。
+  - 它回答「有哪些档位、哪个是默认」；**组件数**看 `steps`（`stack.components` 只含档位写明的组件，`steps` 含依赖闭包）。
+- **一个档位都没有**（`recipes` 目录合法但没有 `stacks/` 内容，也没有内置档位）：**不是错误**，仍是 `200`——`availableStacks` 为 `[]`、`stack` 是空壳（`id` / `title` / `desc` 都是空串、`components` 为 `[]`）、`steps` 为 `[]`，`stack` 参数这时无意义（不报 `404`）。界面据此显示「没有找到任何档位」，而不是一个 400。
+- `stack`：本次请求**实际生效**的档位（`stack` 参数缺省时就是默认档）。`stack.components`：档位文件里**写明**的组件（顺序即人的意图），带 `title` 与 `role`（`required` / `recommended` / `optional`）。只被 `dependsOn` 拉进来的组件**不在这里**，只在 `steps` 里出现。
 - `steps`：**拓扑序**（依赖必在依赖者之前；同层按档位书写顺序），`order` 从 1 连续。`componentId` 就是配方 `id`（此处改名是为了不和「步骤序号」混淆，是本节唯一的字段改名）。
   - `role`：`required` / `recommended` / `optional`，或 `dependency`——后者表示「档位没写、但被依赖闭包补进来」的组件。
   - `installer`：压成一行的安装说明（与 CLI `stack plan` 同一份 `DescribeInstall` 输出），**不是**可执行字符串。
@@ -632,6 +645,7 @@ daemon **从不自己提权**（不做 `sudo` 提权之外的任何手段、不�
 - `components[]`：与 `steps` 同序、同组件集（同一份 `BuildPlan` 展开），`kind` 来自配方，`role` 语义同上一节。
 - `present`：**只认「装过」的证据**（二进制在 PATH / unit `active` / 容器 `running`），与 CLI `stack status` 的 `installed` 同一判定；端口有应答只作 `evidence`，不单独判在位（可能是别的进程）。
 - `evidence`：如实写的证据列表，包括否定证据（「二进制 x 不在 PATH」「unit x 未注册」）与跳过说明（本机没有 systemd / docker 时说「跳过」，不当成「未安装」）。
+- `components[].version`：探不到版本时**整个字段省略**（`omitempty`），不写空串；界面按可选字段处理。
 - `verify[]`：**验收判据的实际结论**，`ok` 与 `present` 分开——在位不等于验收过（契约 §2.4：命令返回 0 不算完成，验收过了才算）。
   - `kind` ∈ `tcp` | `http` | `command`；
   - `detail` 必须说明差在哪（连不上 / 状态码不对 / 响应体没有关键片段 / 退出码不是期望值 / 命令跑不起来）；判据没法判（探针不可用）时也写「跳过：……」，不伪装成「没通过」。
@@ -647,6 +661,8 @@ daemon **从不自己提权**（不做 `sudo` 提权之外的任何手段、不�
 | `recipes` 目录不存在 / 不是目录 | `400` | `error`：「配方目录不可用：<dir>」；`detail` 说明必须是已存在的目录 |
 | 配方内容不合规（JSON 错、installer 非法、依赖成环、组件不存在……） | `400` | `error`：第一条不合规的位置（`file: field msg`），`file` / `field` 单列字段，`detail`：整份请求被拒，不跳过、不降级 |
 | `schemaVersion` 不认（配方文件里不是 `1`） | `400` | `field: "schemaVersion"`，`detail`：不认识的 schemaVersion，只认 1，不猜、不降级解析 |
+| **用户配方**带 `verify.kind=command`（`?recipes=` / `AI_STATION_RECIPES` 里的配方） | `400` | `field: "verify[N].kind"`，`file` 是该配方文件；`error` 含「用户配方不允许 command 判据」；整份请求被拒，不静默跳过 |
+| 一个档位都没有 | `200` | `availableStacks: []`、`stack` 空壳、`steps: []`（见上，**不是** 400/404），`/status` 同理回空 `components` 与零计数 |
 | 未知 `stack` | `404` | `error`：「没有这个档位：<id>」；`detail` 列出可用档位 |
 | 没带 / 带错 Bearer Token | `401` | 与其它端点同一中间件、同一套文案（见文首） |
 | 非 `GET` | `405` | 由路由拒绝：这两个端点没有写方法 |
