@@ -47,6 +47,35 @@ type PlanStepView struct {
 	Notes        string   `json:"notes"`
 }
 
+// StackInfo 是「有哪些档位可选」的一行（契约 §13 的 availableStacks[]）。
+//
+// 这是档位清单的唯一实现：CLI `stack list --json` 与 `GET /api/stack` 的
+// availableStacks 都用它，免得两边对「哪个是默认档」各算一遍。
+// 组件数不在这里：它随档位文件变，而这一行回答的是「有哪些档位、哪个是默认」；
+// 真实规模看同一个响应的 steps，CLI 文本输出自己数 len(Components)。
+type StackInfo struct {
+	ID        string `json:"id"`
+	Title     string `json:"title"`
+	Desc      string `json:"desc"`
+	IsDefault bool   `json:"isDefault"`
+}
+
+// StackList 列出全部档位，按 id 排序（与 CLI 一贯的列举顺序一致）。
+func (s *Set) StackList() []StackInfo {
+	ids := s.StackIDs()
+	out := make([]StackInfo, 0, len(ids))
+	for _, id := range ids {
+		st := s.Stacks[id]
+		out = append(out, StackInfo{
+			ID:        st.ID,
+			Title:     st.Title,
+			Desc:      st.Desc,
+			IsDefault: st.ID == DefaultStackID,
+		})
+	}
+	return out
+}
+
 // PlanView 出计划的对外形状。步骤直接来自 BuildPlan 的拓扑序结果。
 func (s *Set) PlanView(stackID string) (*PlanView, error) {
 	plan, err := s.BuildPlan(stackID)

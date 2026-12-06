@@ -113,7 +113,7 @@ AI Station 现在的边界是「只读观测 + 白名单动作」：装完只得
 ## 3. CLI（M5 已实现，只读）
 
 ```sh
-ai-stationd stack list                     # 可用档位
+ai-stationd stack list                     # 可用档位（--json 的字段与 GET /api/stack 的 availableStacks 同一份：id/title/desc/isDefault，见 docs/API-CONTRACT.md §13）
 ai-stationd stack plan  [--stack orca] [--recipes DIR] [--json]
 ai-stationd stack status [--stack orca] [--recipes DIR] [--json]
 ```

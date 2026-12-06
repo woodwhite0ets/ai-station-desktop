@@ -27,10 +27,15 @@ type stackGenerator struct {
 }
 
 // stackPlanResponse 是 GET /api/stack 的响应体。
+//
+// 档位清单（availableStacks）就放在这里：`Load` 本来就解析了全部档位，顺带给出
+// 零额外成本；装配页要「选哪个档位」和「这个档位的计划」，一次往返就够，
+// 也不必为第二个端点再复制一份 ?recipes= 与 400/404 的映射。
 type stackPlanResponse struct {
-	Generator stackGenerator       `json:"generator"`
-	Stack     stack.StackView      `json:"stack"`
-	Steps     []stack.PlanStepView `json:"steps"`
+	Generator       stackGenerator       `json:"generator"`
+	AvailableStacks []stack.StackInfo    `json:"availableStacks"`
+	Stack           stack.StackView      `json:"stack"`
+	Steps           []stack.PlanStepView `json:"steps"`
 }
 
 // stackStatusResponse 是 GET /api/stack/status 的响应体。
@@ -113,7 +118,7 @@ func writeStackNotFound(w http.ResponseWriter, set *stack.Set, stackID string) {
 	})
 }
 
-// handleStackPlan 处理 GET /api/stack：有序步骤 + 代价 + 验收判据。纯计算，不探测、不缓存。
+// handleStackPlan 处理 GET /api/stack：可选档位 + 有序步骤 + 代价 + 验收判据。纯计算，不探测、不缓存。
 func (s *server) handleStackPlan(w http.ResponseWriter, r *http.Request) {
 	q := parseStackQuery(r)
 	set, ok := s.loadStackSet(w, q)
@@ -129,7 +134,12 @@ func (s *server) handleStackPlan(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, stackPlanResponse{Generator: stackGeneratorOf(), Stack: view.Stack, Steps: view.Steps})
+	writeJSON(w, http.StatusOK, stackPlanResponse{
+		Generator:       stackGeneratorOf(),
+		AvailableStacks: set.StackList(),
+		Stack:           view.Stack,
+		Steps:           view.Steps,
+	})
 }
 
 // handleStackStatus 处理 GET /api/stack/status：逐组件现状 + 验收判据结论。

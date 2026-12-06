@@ -1695,6 +1695,12 @@ type stackPlanJSON struct {
 		Version       string `json:"version"`
 		SchemaVersion int    `json:"schemaVersion"`
 	} `json:"generator"`
+	AvailableStacks []struct {
+		ID        string `json:"id"`
+		Title     string `json:"title"`
+		Desc      string `json:"desc"`
+		IsDefault bool   `json:"isDefault"`
+	} `json:"availableStacks"`
 	Stack struct {
 		ID         string `json:"id"`
 		Title      string `json:"title"`
@@ -1771,6 +1777,35 @@ func TestStackPlanEndpoint(t *testing.T) {
 	if got.Stack.ID != "orca" || got.Stack.Title == "" || got.Stack.Desc == "" {
 		t.Fatalf("stack 不对：%+v", got.Stack)
 	}
+
+	// availableStacks：装配页的档位选择器就吃这一段（不再有独立的 list 端点）
+	if len(got.AvailableStacks) != 2 {
+		t.Fatalf("内置应有 2 个档位，实际 %d（%+v）", len(got.AvailableStacks), got.AvailableStacks)
+	}
+	defaults := 0
+	byID := map[string]bool{}
+	for i, st := range got.AvailableStacks {
+		byID[st.ID] = true
+		if st.ID == "" || st.Title == "" || st.Desc == "" {
+			t.Fatalf("availableStacks 字段不全：%+v", st)
+		}
+		if st.IsDefault {
+			defaults++
+			if st.ID != stack.DefaultStackID {
+				t.Fatalf("默认档应是 %s，实际 %s", stack.DefaultStackID, st.ID)
+			}
+		}
+		if i > 0 && got.AvailableStacks[i-1].ID > st.ID {
+			t.Fatalf("availableStacks 应按 id 排序：%s 在 %s 之前", got.AvailableStacks[i-1].ID, st.ID)
+		}
+	}
+	if defaults != 1 {
+		t.Fatalf("默认档必须正好一个，实际 %d", defaults)
+	}
+	if !byID["minimal"] || !byID["orca"] {
+		t.Fatalf("availableStacks 应含 minimal 与 orca：%+v", got.AvailableStacks)
+	}
+
 	if len(got.Stack.Components) != 7 {
 		t.Fatalf("orca 档应有 7 个组件，实际 %d", len(got.Stack.Components))
 	}
@@ -1823,6 +1858,51 @@ func TestStackPlanEndpoint(t *testing.T) {
 	}
 	if w := do(t, ht, "GET", "/api/stack", "127.0.0.1:5555", map[string]string{"Authorization": "Bearer secret-token"}, ""); w.Code != http.StatusOK {
 		t.Fatalf("带对 token 应 200，实际 %d（%s）", w.Code, w.Body.String())
+	}
+}
+
+// TestStackPlanAvailableStacksFollowRecipes 守住「用户档位也要看得见」：
+// ?recipes=<dir> 追加的 stacks/*.json 必须出现在 availableStacks 里，
+// 否则装配页的选择器选不到用户自己的档位（而 CLI 却列得出来）。
+func TestStackPlanAvailableStacksFollowRecipes(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "stacks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "stacks", "mine.json"),
+		[]byte(`{"schemaVersion":1,"id":"mine","title":"我自己的档位","desc":"只装本控制面","components":[{"id":"ai-stationd","role":"required"}]}`),
+		0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s := newTestServer(t, testConfig(t))
+	h := s.routes()
+	w := do(t, h, "GET", "/api/stack?stack=mine&recipes="+dir, "127.0.0.1:5555", nil, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d，期望 200（%s）", w.Code, w.Body.String())
+	}
+	var got stackPlanJSON
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("响应不是合法 JSON: %v", err)
+	}
+	found := false
+	for _, st := range got.AvailableStacks {
+		if st.ID == "mine" {
+			found = true
+			if st.Title != "我自己的档位" || st.IsDefault {
+				t.Fatalf("用户档位字段不对（isDefault 只属于默认档）：%+v", st)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("--recipes 追加的档位没进 availableStacks：%+v", got.AvailableStacks)
+	}
+	if len(got.AvailableStacks) != 3 {
+		t.Fatalf("应有 3 个档位（minimal/orca/mine），实际 %d", len(got.AvailableStacks))
+	}
+	// 计划本身也按这个档位出（同一个响应喂「档位清单 + 计划」）
+	if got.Stack.ID != "mine" || len(got.Steps) != 1 || got.Steps[0].ComponentID != "ai-stationd" {
+		t.Fatalf("mine 档的计划不对：stack=%s steps=%+v", got.Stack.ID, got.Steps)
 	}
 }
 

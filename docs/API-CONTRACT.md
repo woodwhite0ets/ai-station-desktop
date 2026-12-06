@@ -543,7 +543,7 @@ daemon **从不自己提权**（不做 `sudo` 提权之外的任何手段、不�
 ## 13. 装配（stack）：`GET /api/stack` & `GET /api/stack/status`
 **把 M5 的只读计划与现状从 CLI 挪到 HTTP 面**，桌面端「装配」页（M7）才能渲染。装配的语义、配方格式与安全边界一律以 `docs/STACK-CONTRACT.md` 为准，本节只定 HTTP 形状。
 
-**硬边界：只读。** 这两个端点**不执行 install / uninstall**，也没有 `apply`（M6 才做）；除了下面第 2 个端点会跑 `verify.kind=command` 的固定 argv，daemon 不产生任何其它子进程。将来加写操作必须走 §12 的同一套中间件（跨站守卫 + 鉴权 + JSON 请求体），不许在这两个 GET 之外另开一条口子。
+**硬边界：只读。** 这两个端点**不执行 install / uninstall**，也没有 `apply`（M6 才做）；除了 `status` 会跑 `verify.kind=command` 的固定 argv，daemon 不产生任何其它子进程。将来加写操作必须走 §12 的同一套中间件（跨站守卫 + 鉴权 + JSON 请求体），不许在这两个 GET 之外另开一条口子。
 
 | 端点 | 用途 | 探测 | 缓存 |
 | --- | --- | --- | --- |
@@ -562,6 +562,10 @@ daemon **从不自己提权**（不做 `sudo` 提权之外的任何手段、不�
 ```json
 {
   "generator": { "name": "ai-stationd", "version": "0.6.4", "schemaVersion": 1 },
+  "availableStacks": [
+    { "id": "minimal", "title": "先把控制面跑通", "desc": "只装守护进程，其余靠自动发现……", "isDefault": false },
+    { "id": "orca", "title": "以 Orca 为工作台（默认档）", "desc": "常开 Linux 上跑 Orca host + 本地模型 + 向量库……", "isDefault": true }
+  ],
   "stack": {
     "id": "orca",
     "title": "以 Orca 为工作台（默认档）",
@@ -594,7 +598,13 @@ daemon **从不自己提权**（不做 `sudo` 提权之外的任何手段、不�
 字段口径：
 
 - `generator`：`name` 固定 `ai-stationd`；`version` 是 daemon 版本（未注入时 `dev`，不谎报）；`schemaVersion` 是配方契约版本（当前 `1`）。**前端不认这个版本就别渲染**，与配方文件的 `schemaVersion` 同一条规矩：不猜、不降级。
-- `stack.components`：档位文件里**写明**的组件（顺序即人的意图），带 `title` 与 `role`（`required` / `recommended` / `optional`）。只被 `dependsOn` 拉进来的组件**不在这里**，只在 `steps` 里出现。
+- `availableStacks[]`：**有哪些档位可选**（装配页的档位选择器就吃这一段，不再有独立的 list 端点）。四项：
+  - `id` / `title` / `desc`：档位文件的同名字段；`desc` 模板直出，不截断（前端按需省略）。
+  - `isDefault`：恰有一个 `true`，就是 `docs/STACK-CONTRACT.md` §1 的默认档（当前 `orca`）；与 CLI 输出里那个 `*` 同源（同一个 `DefaultStackID`）。
+  - **按 `id` 排序**（与 CLI `stack list` 的列举顺序一致），空集合是 `[]` 不给 `null`；`recipes` 追加进来的档位也在这里出现（否则前端选不到它）。
+  - 数据来自 `internal/stack` 的同一份列举实现（`Set.StackList`），CLI `stack list --json` 与本字段是同一份字段名，**不各算一遍**。
+  - 它回答「有哪些档位、哪个是默认」；**组件数**看 `steps`（`stack.components` 只含档位写明的组件，`steps` 含依赖闭包）。
+- `stack`：本次请求**实际生效**的档位（`stack` 参数缺省时就是默认档）。`stack.components`：档位文件里**写明**的组件（顺序即人的意图），带 `title` 与 `role`（`required` / `recommended` / `optional`）。只被 `dependsOn` 拉进来的组件**不在这里**，只在 `steps` 里出现。
 - `steps`：**拓扑序**（依赖必在依赖者之前；同层按档位书写顺序），`order` 从 1 连续。`componentId` 就是配方 `id`（此处改名是为了不和「步骤序号」混淆，是本节唯一的字段改名）。
   - `role`：`required` / `recommended` / `optional`，或 `dependency`——后者表示「档位没写、但被依赖闭包补进来」的组件。
   - `installer`：压成一行的安装说明（与 CLI `stack plan` 同一份 `DescribeInstall` 输出），**不是**可执行字符串。
