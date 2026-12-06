@@ -539,3 +539,120 @@ daemon **从不自己提权**（不做 `sudo` 提权之外的任何手段、不�
 - **守卫在鉴权之前**：跨站请求无论带不带 token 都被拒，响应也不会泄露「token 对不对」。`GET` / `HEAD` 不经过守卫（读接口没有副作用，预检与探活也依赖它们），鉴权仍照旧生效。
 - **反代 / web 预览部署**：同源页面走第 6 关，不需要把域名抄进 `allowedOrigins`；只有「前端与 daemon 不同源」（跨域直连）才需要配置白名单（`docs/CONFIG.md`）。
 - 端点自己的业务错误（例如「该服务被禁止从界面重启」的 `403`）与守卫的 `403` 是两回事：守卫的错误体固定是 `{"error": "Origin 不被允许…" / "Sec-Fetch-Site 是 …" / "Content-Type 必须是 …"}`。
+
+## 13. 装配（stack）：`GET /api/stack` & `GET /api/stack/status`
+**把 M5 的只读计划与现状从 CLI 挪到 HTTP 面**，桌面端「装配」页（M7）才能渲染。装配的语义、配方格式与安全边界一律以 `docs/STACK-CONTRACT.md` 为准，本节只定 HTTP 形状。
+
+**硬边界：只读。** 这两个端点**不执行 install / uninstall**，也没有 `apply`（M6 才做）；除了下面第 2 个端点会跑 `verify.kind=command` 的固定 argv，daemon 不产生任何其它子进程。将来加写操作必须走 §12 的同一套中间件（跨站守卫 + 鉴权 + JSON 请求体），不许在这两个 GET 之外另开一条口子。
+
+| 端点 | 用途 | 探测 | 缓存 |
+| --- | --- | --- | --- |
+| `GET /api/stack` | 出装配计划：有序步骤、安装方式、体积、端口、权限、验收判据 | 否（纯数据计算） | 不缓存 |
+| `GET /api/stack/status` | 报现状：每个组件在不在位、验收判据过没过 | 是（PATH / systemctl / docker / 回环端口 / 一次 http 或命令判据） | **10 秒**（与 §10 体检同为探测类） |
+
+### 查询参数（两个端点共用）
+
+| 参数 | 必填 | 说明 |
+| --- | --- | --- |
+| `stack` | 否 | 档位 id，默认 `orca`（`docs/STACK-CONTRACT.md` §1）。不认识的 id → `404`，响应体列出可用档位。 |
+| `recipes` | 否 | 追加一个配方目录，**可重复**（`?recipes=/a&recipes=/b`）；同 `id` 覆盖内置，`<dir>/stacks/*.json` 追加档位。目录不存在或不是目录 → `400`。环境变量 `AI_STATION_RECIPES` 也会追加，与 CLI 完全同一套（否则同一个 daemon 的 CLI 与界面会读到两份不同的配方集）。 |
+
+### `GET /api/stack`
+
+```json
+{
+  "generator": { "name": "ai-stationd", "version": "0.6.4", "schemaVersion": 1 },
+  "stack": {
+    "id": "orca",
+    "title": "以 Orca 为工作台（默认档）",
+    "desc": "常开 Linux 上跑 Orca host + 本地模型 + 向量库……",
+    "components": [
+      { "id": "ai-stationd", "title": "本控制面（ai-stationd）", "role": "required" },
+      { "id": "orca", "title": "Orca 工作台（host）", "role": "required" },
+      { "id": "ollama", "title": "本地模型（Ollama）", "role": "recommended" }
+    ]
+  },
+  "steps": [
+    {
+      "order": 1,
+      "componentId": "ai-stationd",
+      "title": "本控制面（ai-stationd）",
+      "role": "required",
+      "kind": "system",
+      "installer": "release 二进制 woodwhite0ets/ai-station-desktop ← ai-stationd-linux-{arch}",
+      "dependsOn": [],
+      "ports": [7777],
+      "sizeMB": 7,
+      "requiresRoot": true,
+      "verify": ["tcp 127.0.0.1:7777 可连", "http GET http://127.0.0.1:7777/api/health → 200 且含 \"ok\":true"],
+      "notes": "……"
+    }
+  ]
+}
+```
+
+字段口径：
+
+- `generator`：`name` 固定 `ai-stationd`；`version` 是 daemon 版本（未注入时 `dev`，不谎报）；`schemaVersion` 是配方契约版本（当前 `1`）。**前端不认这个版本就别渲染**，与配方文件的 `schemaVersion` 同一条规矩：不猜、不降级。
+- `stack.components`：档位文件里**写明**的组件（顺序即人的意图），带 `title` 与 `role`（`required` / `recommended` / `optional`）。只被 `dependsOn` 拉进来的组件**不在这里**，只在 `steps` 里出现。
+- `steps`：**拓扑序**（依赖必在依赖者之前；同层按档位书写顺序），`order` 从 1 连续。`componentId` 就是配方 `id`（此处改名是为了不和「步骤序号」混淆，是本节唯一的字段改名）。
+  - `role`：`required` / `recommended` / `optional`，或 `dependency`——后者表示「档位没写、但被依赖闭包补进来」的组件。
+  - `installer`：压成一行的安装说明（与 CLI `stack plan` 同一份 `DescribeInstall` 输出），**不是**可执行字符串。
+  - `verify`：压成一行的验收判据说明（`DescribeVerify`），与 CLI 同一份文本；结构化结论在 `/api/stack/status` 的 `verify[]` 里。
+  - 空集合一律 `[]`，不给 `null`（`dependsOn` / `ports` / `verify`）。
+- 计划是**纯计算结果**：生成它不碰系统、不产生子进程，所以不缓存，也不受 §12 跨站守卫影响。
+
+### `GET /api/stack/status`
+
+```json
+{
+  "generator": { "name": "ai-stationd", "version": "0.6.4", "schemaVersion": 1 },
+  "stack": { "id": "orca", "title": "以 Orca 为工作台（默认档）" },
+  "components": [
+    {
+      "id": "ai-stationd",
+      "title": "本控制面（ai-stationd）",
+      "role": "required",
+      "kind": "system",
+      "present": true,
+      "version": "0.6.4",
+      "evidence": ["二进制 /usr/local/bin/ai-stationd", "unit ai-stationd.service active", "端口 127.0.0.1:7777 有应答"],
+      "verify": [
+        { "kind": "tcp", "ok": true, "detail": "tcp 127.0.0.1:7777 可连" },
+        { "kind": "http", "ok": true, "detail": "GET http://127.0.0.1:7777/api/health 返回 200，响应体含「\"ok\":true」" }
+      ]
+    }
+  ],
+  "summary": { "present": 1, "missing": 6, "requiredMissing": 1 }
+}
+```
+
+字段口径：
+
+- `components[]`：与 `steps` 同序、同组件集（同一份 `BuildPlan` 展开），`kind` 来自配方，`role` 语义同上一节。
+- `present`：**只认「装过」的证据**（二进制在 PATH / unit `active` / 容器 `running`），与 CLI `stack status` 的 `installed` 同一判定；端口有应答只作 `evidence`，不单独判在位（可能是别的进程）。
+- `evidence`：如实写的证据列表，包括否定证据（「二进制 x 不在 PATH」「unit x 未注册」）与跳过说明（本机没有 systemd / docker 时说「跳过」，不当成「未安装」）。
+- `verify[]`：**验收判据的实际结论**，`ok` 与 `present` 分开——在位不等于验收过（契约 §2.4：命令返回 0 不算完成，验收过了才算）。
+  - `kind` ∈ `tcp` | `http` | `command`；
+  - `detail` 必须说明差在哪（连不上 / 状态码不对 / 响应体没有关键片段 / 退出码不是期望值 / 命令跑不起来）；判据没法判（探针不可用）时也写「跳过：……」，不伪装成「没通过」。
+  - `command` 判据跑的是**配方里写死的 argv**，`exec.CommandContext(argv...)`，没有 `sh -c`、没有拼接、没有调用方能影响的输入；这是本端点唯一会跑子进程的地方。
+- `summary`：`present` + `missing` = 组件总数；`requiredMissing` 只数 `role=required` 的缺失项——**它就是 CLI `stack status` 退出码 1 的判据**，HTTP 面不另立一套：`requiredMissing > 0` 即「这个档位还不能用」。
+- 缓存 **10 秒**（与 §10 体检同档），缓存键 = `stack` + `recipes` 目录列表：换档位或换配方目录是不同键，不会读到别人的结论；缓存期内连续请求**不再探测**。`generator.version` 等元信息随每次响应给出，不受缓存影响。
+
+### 状态码
+
+| 情况 | 状态码 | 响应体要点 |
+| --- | --- | --- |
+| 正常 | `200` | 见上 |
+| `recipes` 目录不存在 / 不是目录 | `400` | `error`：「配方目录不可用：<dir>」；`detail` 说明必须是已存在的目录 |
+| 配方内容不合规（JSON 错、installer 非法、依赖成环、组件不存在……） | `400` | `error`：第一条不合规的位置（`file: field msg`），`file` / `field` 单列字段，`detail`：整份请求被拒，不跳过、不降级 |
+| `schemaVersion` 不认（配方文件里不是 `1`） | `400` | `field: "schemaVersion"`，`detail`：不认识的 schemaVersion，只认 1，不猜、不降级解析 |
+| 未知 `stack` | `404` | `error`：「没有这个档位：<id>」；`detail` 列出可用档位 |
+| 没带 / 带错 Bearer Token | `401` | 与其它端点同一中间件、同一套文案（见文首） |
+| 非 `GET` | `405` | 由路由拒绝：这两个端点没有写方法 |
+
+### 与其它契约的关系
+
+- 数据来源是 `internal/stack`（`BuildPlan` / `recipeStatus` / `Verify`）的**同一份结果**，CLI 与 HTTP 不各算一遍；本节只做形状转换（`id` → `componentId`）。
+- 装配完成后把组件写进服务清单（§9）属于 M6 的事；**HTTP 面不写任何文件**。
+- `status` 的 `verify[]` 与 §10 体检的分工：体检回答「这台机器还差什么」（工作站层面），`status` 回答「这个档位的组件装没装、验收过没过」（装配层面），两者不合并。

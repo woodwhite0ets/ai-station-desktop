@@ -132,14 +132,15 @@ ai-station-desktop/
 - 契约见 `docs/STACK-CONTRACT.md`：组件配方（`recipes/<id>.json`）+ 档位（`recipes/stacks/<id>.json`），默认档 `orca`。
 - `ai-stationd stack list|plan|status`：**只读**。`plan` 出有序步骤（体积/端口/权限/验收），`status` 如实报每个组件装没装。
 - 配方是数据不是脚本：installer 只有 `package` / `release-binary` / `docker-image` / `paths` / `manual` 五种枚举，配方里没有 shell 字符串。
-- **验收**：`ai-stationd stack plan` 打印 7 步且依赖有序；`stack status` 在没装组件的机器上全部如实报未安装；`go test ./...` 绿。
+- 同一份数据的只读 HTTP 面：`GET /api/stack`（计划）与 `GET /api/stack/status`（现状 + 验收结论），形状见 `docs/API-CONTRACT.md` §13；`status` 带 10 秒缓存，`plan` 不缓存。CLI 与 HTTP 共用 `BuildPlan` / `recipeStatus` / `Verify`，不各算一遍。
+- **验收**：`ai-stationd stack plan` 打印 7 步且依赖有序；`stack status` 在没装组件的机器上全部如实报未安装；两个 HTTP 端点形状与 §13 一致；`go test ./...` 绿。
 
 ### M6（未开工）：受控执行 `stack apply`
 - 一次性提权会话逐 step 执行（幂等、可续跑、下载带超时/重试/`file://` 兜底），装完写服务清单并跑 `verify`。
 - **验收**：干净 `ubuntu:24.04` 容器里从零装到 `stack status` 全 ✓、`verify` 全过、`/api/services` 全部可见。
 
 ### M7（未开工）：桌面端「装配」页
-- 选档 → plan 预览 → 复制 sudo 命令 → 回来刷 status；与 `docs/STACK-CONTRACT.md` 第 3 节同一份数据。
+- 选档 → plan 预览 → 复制 sudo 命令 → 回来刷 status；数据走 `GET /api/stack` 与 `GET /api/stack/status`（`docs/API-CONTRACT.md` §13），与 CLI 同一份 `internal/stack` 结果。
 
 ---
 

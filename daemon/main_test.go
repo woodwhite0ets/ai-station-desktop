@@ -25,6 +25,7 @@ import (
 	"ai-station-desktop/daemon/internal/selftest"
 	"ai-station-desktop/daemon/internal/services"
 	"ai-station-desktop/daemon/internal/settings"
+	"ai-station-desktop/daemon/internal/stack"
 	"ai-station-desktop/daemon/internal/toolchain"
 	"ai-station-desktop/daemon/internal/wireguard"
 )
@@ -1683,5 +1684,292 @@ func TestSameOriginHelpers(t *testing.T) {
 	}
 	if !hasRequestBody(httptest.NewRequest("POST", "/x", strings.NewReader("{}"))) {
 		t.Fatal("有 body 的请求必须被识别出来")
+	}
+}
+
+// ---------- 契约 §13：装配（stack）的只读 HTTP 面 ----------
+
+type stackPlanJSON struct {
+	Generator struct {
+		Name          string `json:"name"`
+		Version       string `json:"version"`
+		SchemaVersion int    `json:"schemaVersion"`
+	} `json:"generator"`
+	Stack struct {
+		ID         string `json:"id"`
+		Title      string `json:"title"`
+		Desc       string `json:"desc"`
+		Components []struct {
+			ID    string `json:"id"`
+			Title string `json:"title"`
+			Role  string `json:"role"`
+		} `json:"components"`
+	} `json:"stack"`
+	Steps []struct {
+		Order        int      `json:"order"`
+		ComponentID  string   `json:"componentId"`
+		Title        string   `json:"title"`
+		Role         string   `json:"role"`
+		Kind         string   `json:"kind"`
+		Installer    string   `json:"installer"`
+		DependsOn    []string `json:"dependsOn"`
+		Ports        []int    `json:"ports"`
+		SizeMB       int      `json:"sizeMB"`
+		RequiresRoot bool     `json:"requiresRoot"`
+		Verify       []string `json:"verify"`
+		Notes        string   `json:"notes"`
+	} `json:"steps"`
+}
+
+type stackStatusJSON struct {
+	Generator struct {
+		Name          string `json:"name"`
+		Version       string `json:"version"`
+		SchemaVersion int    `json:"schemaVersion"`
+	} `json:"generator"`
+	Stack struct {
+		ID    string `json:"id"`
+		Title string `json:"title"`
+	} `json:"stack"`
+	Components []struct {
+		ID       string   `json:"id"`
+		Title    string   `json:"title"`
+		Role     string   `json:"role"`
+		Kind     string   `json:"kind"`
+		Present  bool     `json:"present"`
+		Evidence []string `json:"evidence"`
+		Verify   []struct {
+			Kind   string `json:"kind"`
+			OK     bool   `json:"ok"`
+			Detail string `json:"detail"`
+		} `json:"verify"`
+	} `json:"components"`
+	Summary struct {
+		Present         int `json:"present"`
+		Missing         int `json:"missing"`
+		RequiredMissing int `json:"requiredMissing"`
+	} `json:"summary"`
+}
+
+// TestStackPlanEndpoint 守住契约 §13：GET /api/stack 的形状、拓扑序与字段名。
+func TestStackPlanEndpoint(t *testing.T) {
+	cfg := testConfig(t)
+	s := newTestServer(t, cfg)
+	h := s.routes()
+
+	w := do(t, h, "GET", "/api/stack", "127.0.0.1:5555", nil, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d，期望 200（%s）", w.Code, w.Body.String())
+	}
+	var got stackPlanJSON
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("响应不是合法 JSON: %v", err)
+	}
+	if got.Generator.Name != "ai-stationd" || got.Generator.Version == "" || got.Generator.SchemaVersion != 1 {
+		t.Fatalf("generator 不对：%+v", got.Generator)
+	}
+	if got.Stack.ID != "orca" || got.Stack.Title == "" || got.Stack.Desc == "" {
+		t.Fatalf("stack 不对：%+v", got.Stack)
+	}
+	if len(got.Stack.Components) != 7 {
+		t.Fatalf("orca 档应有 7 个组件，实际 %d", len(got.Stack.Components))
+	}
+	if len(got.Steps) != 7 {
+		t.Fatalf("orca 档应有 7 步，实际 %d", len(got.Steps))
+	}
+	pos := map[string]int{}
+	for i, st := range got.Steps {
+		pos[st.ComponentID] = i
+		if st.Order != i+1 {
+			t.Fatalf("order 必须从 1 连续：%s order=%d（下标 %d）", st.ComponentID, st.Order, i)
+		}
+		if st.ComponentID == "" || st.Title == "" || st.Role == "" || st.Kind == "" || st.Installer == "" {
+			t.Fatalf("步骤字段不全：%+v", st)
+		}
+		if len(st.Verify) == 0 {
+			t.Fatalf("%s 没有验收判据", st.ComponentID)
+		}
+		if st.DependsOn == nil || st.Ports == nil {
+			t.Fatalf("%s 的空数组应是 [] 而不是 null：%+v", st.ComponentID, st)
+		}
+	}
+	if pos["ai-stationd"] > pos["orca"] {
+		t.Fatalf("依赖必须排在依赖者之前：%v", pos)
+	}
+	if pos["ollama"] > pos["litellm"] {
+		t.Fatalf("ollama 应排在 litellm 之前：%v", pos)
+	}
+
+	// minimal 档只有一步，换档位走同一份查询参数。
+	w = do(t, h, "GET", "/api/stack?stack=minimal", "127.0.0.1:5555", nil, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("minimal: status=%d（%s）", w.Code, w.Body.String())
+	}
+	var minimal stackPlanJSON
+	if err := json.Unmarshal(w.Body.Bytes(), &minimal); err != nil {
+		t.Fatal(err)
+	}
+	if len(minimal.Steps) != 1 || minimal.Steps[0].ComponentID != "ai-stationd" {
+		t.Fatalf("minimal 档应只有 ai-stationd 一步：%+v", minimal.Steps)
+	}
+
+	// 401 与其它端点同一套鉴权：设了 token 就必须带。
+	cfgTok := testConfig(t)
+	cfgTok.Token = "secret-token"
+	st := newTestServer(t, cfgTok)
+	ht := st.routes()
+	if w := do(t, ht, "GET", "/api/stack", "127.0.0.1:5555", nil, ""); w.Code != http.StatusUnauthorized {
+		t.Fatalf("无 token 应 401，实际 %d", w.Code)
+	}
+	if w := do(t, ht, "GET", "/api/stack", "127.0.0.1:5555", map[string]string{"Authorization": "Bearer secret-token"}, ""); w.Code != http.StatusOK {
+		t.Fatalf("带对 token 应 200，实际 %d（%s）", w.Code, w.Body.String())
+	}
+}
+
+// TestStackPlanErrors 守住参数口径：未知档位 404、非法配方目录 400、
+// schemaVersion 不认 400（不猜不降级）。
+func TestStackPlanErrors(t *testing.T) {
+	cfg := testConfig(t)
+	s := newTestServer(t, cfg)
+	h := s.routes()
+
+	w := do(t, h, "GET", "/api/stack?stack=nope", "127.0.0.1:5555", nil, "")
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("未知档位应 404，实际 %d（%s）", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "orca") {
+		t.Fatalf("404 应列出可用档位：%s", w.Body.String())
+	}
+
+	missing := filepath.Join(t.TempDir(), "no-such-dir")
+	for _, path := range []string{"/api/stack", "/api/stack/status"} {
+		w = do(t, h, "GET", path+"?recipes="+missing, "127.0.0.1:5555", nil, "")
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("%s 非法 recipes 目录应 400，实际 %d（%s）", path, w.Code, w.Body.String())
+		}
+		if !strings.Contains(w.Body.String(), "配方目录不可用") {
+			t.Fatalf("400 应说明目录不可用：%s", w.Body.String())
+		}
+	}
+
+	// schemaVersion 不认：直接拒，不降级解析成 /api/stack 的「成功」。
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "future.json"), []byte(`{"schemaVersion":2,"id":"future","title":"未来组件","kind":"system","detect":{"binary":"x"},"install":[{"installer":"manual","why":"x"}],"verify":[{"kind":"tcp","port":1}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w = do(t, h, "GET", "/api/stack?recipes="+dir, "127.0.0.1:5555", nil, "")
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("schemaVersion 不认应 400，实际 %d（%s）", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "schemaVersion") || !strings.Contains(w.Body.String(), "不猜") {
+		t.Fatalf("400 应说明 schemaVersion 不认且不猜：%s", w.Body.String())
+	}
+}
+
+// TestStackStatusEndpoint 守住 §13 的 status 形状、退出语义（requiredMissing）与 10 秒缓存。
+func TestStackStatusEndpoint(t *testing.T) {
+	cfg := testConfig(t)
+	s := newTestServer(t, cfg)
+
+	var lookPathCalls, dialCalls, httpCalls atomic.Int64
+	s.stack = &stack.Service{
+		Detector: &stack.Detector{
+			LookPath: func(string) (string, error) {
+				lookPathCalls.Add(1)
+				return "", exec.ErrNotFound
+			},
+			Run: func(context.Context, string, ...string) (string, error) { return "", exec.ErrNotFound },
+			Dial: func(string, string, time.Duration) error {
+				dialCalls.Add(1)
+				return errors.New("connection refused")
+			},
+			HTTP: func(context.Context, string) (int, string, error) {
+				httpCalls.Add(1)
+				return 0, "", errors.New("connection refused")
+			},
+			Timeout: 10 * time.Millisecond,
+		},
+		TTL: 10 * time.Second,
+	}
+	h := s.routes()
+
+	get := func(path string) stackStatusJSON {
+		t.Helper()
+		w := do(t, h, "GET", path, "127.0.0.1:5555", nil, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("status=%d，期望 200（%s）", w.Code, w.Body.String())
+		}
+		var got stackStatusJSON
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatalf("响应不是合法 JSON: %v", err)
+		}
+		return got
+	}
+
+	first := get("/api/stack/status")
+	if first.Generator.Version == "" || first.Generator.SchemaVersion != 1 {
+		t.Fatalf("generator 不对：%+v", first.Generator)
+	}
+	if first.Stack.ID != "orca" || first.Stack.Title == "" {
+		t.Fatalf("stack 不对：%+v", first.Stack)
+	}
+	if len(first.Components) != 7 {
+		t.Fatalf("orca 档应有 7 个组件，实际 %d", len(first.Components))
+	}
+	if first.Summary.Present != 0 || first.Summary.Missing != 7 || first.Summary.RequiredMissing != 2 {
+		t.Fatalf("替身里什么都没装：%+v", first.Summary)
+	}
+	for _, c := range first.Components {
+		if c.ID == "" || c.Title == "" || c.Role == "" || c.Kind == "" {
+			t.Fatalf("组件字段不全：%+v", c)
+		}
+		if c.Present {
+			t.Fatalf("%s 不该判成在位：%+v", c.ID, c)
+		}
+		if len(c.Evidence) == 0 {
+			t.Fatalf("%s 必须给出证据：%+v", c.ID, c)
+		}
+		if len(c.Verify) == 0 {
+			t.Fatalf("%s 没有验收结论：%+v", c.ID, c)
+		}
+		for _, v := range c.Verify {
+			if v.Kind == "" || v.Detail == "" || v.OK {
+				t.Fatalf("%s 的 verify 结论不对：%+v", c.ID, v)
+			}
+		}
+	}
+
+	// 10 秒缓存：缓存期内第二次请求不再探测（计数探针，不看时间戳）。
+	before := lookPathCalls.Load()
+	second := get("/api/stack/status")
+	if lookPathCalls.Load() != before || s.stack.ProbeCount() != 1 {
+		t.Fatalf("缓存期内又探了一次：lookPath %d→%d，probes=%d", before, lookPathCalls.Load(), s.stack.ProbeCount())
+	}
+	if second.Summary != first.Summary {
+		t.Fatalf("缓存命中应返回同一份结论：%+v vs %+v", first.Summary, second.Summary)
+	}
+	if dialCalls.Load() == 0 || httpCalls.Load() == 0 {
+		t.Fatalf("探针没被调用（dial=%d http=%d），测试前提不成立", dialCalls.Load(), httpCalls.Load())
+	}
+
+	// 换档位是不同的缓存键，必须重探。
+	if got := get("/api/stack/status?stack=minimal"); got.Stack.ID != "minimal" || got.Summary.RequiredMissing != 1 {
+		t.Fatalf("minimal 档现状不对：%+v", got.Summary)
+	}
+	if s.stack.ProbeCount() != 2 {
+		t.Fatalf("换档位后应重探：probes=%d", s.stack.ProbeCount())
+	}
+}
+
+// TestStackEndpointsAreReadOnly 守住只读：这两个端点上没有任何写方法。
+func TestStackEndpointsAreReadOnly(t *testing.T) {
+	cfg := testConfig(t)
+	s := newTestServer(t, cfg)
+	h := s.routes()
+	for _, path := range []string{"/api/stack", "/api/stack/status"} {
+		w := do(t, h, "POST", path, "127.0.0.1:5555", nil, "")
+		if w.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("%s 不该接受 POST，实际 %d（%s）", path, w.Code, w.Body.String())
+		}
 	}
 }

@@ -197,6 +197,8 @@ type server struct {
 	doctor   *doctor.Checker
 	// acts 是受控执行面（契约 §11）：argv 编译在二进制里，id 只做枚举查表。
 	acts *actions.Service
+	// stack 是装配的只读面（契约 §13）：plan 纯计算，status 探测并带 10 秒缓存。
+	stack *stack.Service
 }
 
 func newServer(cfg settings.Config) *server {
@@ -223,6 +225,8 @@ func newServer(cfg settings.Config) *server {
 		man:      &manifest.Store{Path: manifestPath},
 		tools:    tools,
 		doctor:   newDoctorChecker(cfg, tools),
+		// 装配面：探测器走生产实现（PATH / systemctl / docker / 回环端口 / 固定 argv）。
+		stack: stack.NewService(nil),
 	}
 	// server 自己就是动作目录的体检来源：目录读缓存结论，执行后用 Recheck 重探。
 	s.acts = actions.New(cfg, s, nil)
@@ -240,6 +244,8 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("GET /api/services", s.handleServices)
 	mux.HandleFunc("GET /api/tools", s.handleTools)
 	mux.HandleFunc("GET /api/doctor", s.handleDoctor)
+	mux.HandleFunc("GET /api/stack", s.handleStackPlan)
+	mux.HandleFunc("GET /api/stack/status", s.handleStackStatus)
 	mux.HandleFunc("GET /api/actions", s.handleActions)
 	mux.HandleFunc("POST /api/actions/{id}/run", s.handleActionRun)
 	mux.HandleFunc("GET /api/wireguard", s.handleWireguard)

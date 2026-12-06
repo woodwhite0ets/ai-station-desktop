@@ -4,19 +4,24 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os/exec"
 	"strings"
 	"time"
 )
 
-// Detector 是探测外部世界的三个口子。做成可注入的结构体，测试里就不用
-// 假装本机装了 systemd / docker / 某个二进制。
+// Detector 是探测外部世界的四个口子。做成可注入的结构体，测试里就不用
+// 假装本机装了 systemd / docker / 某个二进制，也不真去连端口、发 HTTP。
 type Detector struct {
 	LookPath func(string) (string, error)
 	Run      func(ctx context.Context, name string, args ...string) (string, error)
 	Dial     func(network, addr string, timeout time.Duration) error
-	Timeout  time.Duration
+	// HTTP 只给 verify 的 http 判据用（detect 不发 HTTP）。nil 时该判据如实
+	// 报「跳过」，不发请求——测试里忘注入不会变成一次真网络调用。
+	HTTP    func(ctx context.Context, url string) (status int, body string, err error)
+	Timeout time.Duration
 }
 
 // NewDetector 是默认实现：真去看 PATH、真去跑 systemctl / docker、
@@ -34,6 +39,25 @@ func NewDetector() *Detector {
 				return err
 			}
 			return conn.Close()
+		},
+		HTTP: func(ctx context.Context, url string) (int, string, error) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+			if err != nil {
+				return 0, "", err
+			}
+			// 直连回环：不吃 http_proxy。与 v0.6.3 探活绕过代理同一个口径，
+			// 否则本机设置了代理时 http 判据会被代理劫持成「别人的服务」。
+			client := &http.Client{Transport: &http.Transport{Proxy: nil}}
+			resp, err := client.Do(req)
+			if err != nil {
+				return 0, "", err
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+			if err != nil {
+				return resp.StatusCode, "", err
+			}
+			return resp.StatusCode, strings.TrimSpace(string(body)), nil
 		},
 		Timeout: 2 * time.Second,
 	}
