@@ -32,6 +32,9 @@ const PROBE_TYPES: { value: '' | 'http' | 'tcp'; label: string }[] = [
 
 const ID_PATTERN = /^[a-z0-9][a-z0-9._-]*$/
 
+/** 这几类失败是「连不上」，连接恢复就没必要继续挂着离线状态 */
+const CONNECTION_FAILURES = new Set(['network', 'timeout', 'server'])
+
 type Row = {
   key: string
   /** GET /api/manifest 拿到的原始条目（新加的条目为 null）；保存时以它为基 */
@@ -44,7 +47,7 @@ type Row = {
   probe: ProbeSpec | null
 }
 
-type Gate = { title: string; hints: string[] }
+type Gate = { title: string; hints: string[]; /** 连接类失败：连接恢复即可自动清掉 */ transient?: boolean }
 type Banner = { tone: 'ok' | 'err'; text: string; hints?: string[] }
 
 let seq = 0
@@ -125,11 +128,14 @@ export function ManifestEditor({
   mode,
   stationError,
   onSaved,
+  onDirtyChange,
 }: {
   mode: 'live' | 'mock' | 'local'
   stationError: string | null
   /** 保存成功后重拉 /api/services，让概览矩阵立刻反映探针状态 */
   onSaved: () => void
+  /** 有未保存修改时通知外层：切换页面要先过一次确认，别静默丢 */
+  onDirtyChange?: (dirty: boolean) => void
 }) {
   const [rows, setRows] = useState<Row[]>([])
   const [loaded, setLoaded] = useState<string>('[]')
@@ -146,6 +152,7 @@ export function ManifestEditor({
   const [confirmReload, setConfirmReload] = useState(false)
 
   const everLoaded = useRef(false)
+  const prevMode = useRef(mode)
 
   // load 只依赖「用户动作」，不依赖连接状态：mode/stationError 变化不得触发重拉，
   // 否则后台轮询一抖就把正在编辑的内容换掉。用 ref 拿最新值。
@@ -161,6 +168,8 @@ export function ManifestEditor({
     setFieldError(null)
     setConfirmAt(null)
     setConfirmReload(false)
+    // 重读就从干净状态重新判：旧结论不许挂在那里等下一次点击
+    setOffline(null)
     // 本机模式不发任何请求：它就是「没有工作站」，别拿样例冒充清单
     if (modeRef.current === 'local') {
       setFile(null)
@@ -206,6 +215,7 @@ export function ManifestEditor({
           err instanceof ApiError && err.status === 404
             ? ['工作站上的 daemon 可能是还没有 /api/manifest 的版本', ...g.hints]
             : g.hints,
+        transient: CONNECTION_FAILURES.has(g.kind),
       })
       // 只有「从来没读到过真清单」才退到样例；已经读到过的内容原样留着
       if (!everLoaded.current) {
@@ -223,8 +233,26 @@ export function ManifestEditor({
     void load()
   }, [load])
 
+  // 连接恢复（轮询从非 live 回到 live）时，清掉上一次读清单失败留下的离线状态：
+  // 否则保存会一直禁用，非得再点一次「重读」才恢复。manifest 专属的失败（401 / 404）
+  // 期间 mode 一直是 live、没有这次翻转，所以不会被误清。
+  useEffect(() => {
+    const recovered = prevMode.current !== 'live' && mode === 'live'
+    prevMode.current = mode
+    if (recovered) setOffline((cur) => (cur && cur.transient ? null : cur))
+  }, [mode])
+
+
   const dirty = useMemo(() => fingerprint(rows.map(toWire)) !== loaded, [rows, loaded])
   dirtyRef.current = dirty
+
+  // 有未保存修改时告诉外层：切页要先确认，别静默丢掉
+  useEffect(() => {
+    onDirtyChange?.(dirty)
+  }, [dirty, onDirtyChange])
+
+  // 卸载（= 用户确认离开）时把标记清掉，别让外层一直以为还有未保存修改
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange])
 
   const isLocal = mode === 'local'
   const hasRealContent = file !== null && !sample
@@ -619,7 +647,7 @@ export function ManifestEditor({
                       ))}
                     </select>
                   </Field>
-                  <Field label="unit" hint="systemd 单元或容器名">
+                  <Field label="unit" hint="systemd 单元或容器名，≤200">
                     <input
                       className={`mono w-full border bg-ground px-2 py-1 text-[12px] text-ink outline-none focus:border-line-3 disabled:opacity-60 ${
                         hl(i, 'unit') ? 'border-err' : 'border-line'
@@ -627,7 +655,7 @@ export function ManifestEditor({
                       value={row.unit}
                       disabled={disabled}
                       spellCheck={false}
-                      maxLength={64}
+                      maxLength={200}
                       placeholder="caddy"
                       onChange={(e) => patch(row.key, { unit: e.target.value })}
                     />

@@ -26,12 +26,15 @@ export function SettingsPage({
   onSaved,
   onRerunSetup,
   onManifestSaved,
+  onManifestDirty,
 }: {
   mode: "live" | "mock" | "local";
   stationError: string | null;
   onSaved: () => void;
   onRerunSetup: () => void;
   onManifestSaved: () => void;
+  /** 有未保存的服务清单修改时通知外层，切页要先确认 */
+  onManifestDirty: (dirty: boolean) => void;
 }) {
   const [form, setForm] = useState<Settings>(loadSettings());
   const [test, setTest] = useState<{
@@ -345,6 +348,7 @@ export function SettingsPage({
           mode={mode}
           stationError={stationError}
           onSaved={onManifestSaved}
+          onDirtyChange={onManifestDirty}
         />
       </div>
     </div>

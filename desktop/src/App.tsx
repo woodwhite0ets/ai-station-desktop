@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BootScreen } from './boot/BootScreen'
 import { Sidebar, type PageKey } from './components/Sidebar'
 import { useStation } from './lib/useStation'
@@ -11,6 +11,7 @@ import { SettingsPage } from './pages/Settings'
 import { SetupWizard, clearSetupDone, isSetupNeeded } from './pages/Setup'
 import { TitleBar } from './components/TitleBar'
 import { isTauri, notify } from './lib/tauri'
+import { hasNoUnit } from './lib/serviceState'
 
 export default function App() {
   // 每次启动都放一遍开机动画；?noboot 供开发 / 截图时跳过。
@@ -19,6 +20,23 @@ export default function App() {
   const [setupDone, setSetupDone] = useState(() => !isSetupNeeded())
   const [page, setPage] = useState<PageKey>('overview')
   const [runningSelftest, setRunningSelftest] = useState(false)
+  // 服务清单有未保存修改时，离开设置页要先过一次确认（别静默丢）
+  const [manifestDirty, setManifestDirty] = useState(false)
+  const [pendingPage, setPendingPage] = useState<PageKey | null>(null)
+
+  // 导航只有这一个入口：读最新值用 ref，托盘回调里的旧闭包也不会绕过守卫
+  const pageRef = useRef(page)
+  pageRef.current = page
+  const manifestDirtyRef = useRef(manifestDirty)
+  manifestDirtyRef.current = manifestDirty
+  const navigate = useCallback((next: PageKey) => {
+    if (next === pageRef.current) return
+    if (pageRef.current === 'settings' && manifestDirtyRef.current) {
+      setPendingPage(next)
+      return
+    }
+    setPage(next)
+  }, [])
 
   const station = useStation()
   // 多站聚合：书签列表变了（新增/删除/切换）就重建
@@ -34,7 +52,7 @@ export default function App() {
     let off: (() => void) | undefined
     void import('@tauri-apps/api/event').then(({ listen }) =>
       listen('run-selftest', () => {
-        setPage('health')
+        navigate('health')
         void runSelftest()
       }).then((unlisten) => {
         off = unlisten
@@ -48,9 +66,10 @@ export default function App() {
   const prevBad = useRef<boolean | null>(null)
   useEffect(() => {
     if (station.mode !== 'live') return
-    // 没有 systemd 单元的条目（kind=cmd）恒 active=false，不能算「服务未运行」
+    // 没有 systemd 单元的条目恒 active=false，不能算「服务未运行」。
+    // 「有没有单元」只认 serviceState.hasNoUnit 这一处判定，别再就地写 kind === 'cmd'。
     const downServices = station.services.items
-      .filter((it) => it.active === false && it.kind !== 'cmd')
+      .filter((it) => it.active === false && !hasNoUnit(it))
       .map((it) => it.id)
     const failed = station.selftest.failed
     const bad = downServices.length > 0 || failed > 0
@@ -61,6 +80,22 @@ export default function App() {
     }
     prevBad.current = bad
   }, [station.mode, station.services.items, station.selftest.failed])
+
+  useEffect(() => {
+    if (!pendingPage) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPendingPage(null)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [pendingPage])
+
+  const leaveSettings = () => {
+    const next = pendingPage
+    setPendingPage(null)
+    setManifestDirty(false)
+    if (next) setPage(next)
+  }
 
   const runSelftest = async () => {
     setRunningSelftest(true)
@@ -90,7 +125,7 @@ export default function App() {
       <div className="flex min-h-0 flex-1">
       <Sidebar
         page={page}
-        onNavigate={setPage}
+        onNavigate={navigate}
         mode={station.mode}
         hostname={station.overview.hostname}
         uptimeSec={station.overview.uptimeSec}
@@ -109,7 +144,7 @@ export default function App() {
             </span>
             <button
               className="mono ml-auto text-[11px] text-accent underline-offset-4 hover:underline"
-              onClick={() => setPage('settings')}
+              onClick={() => navigate('settings')}
             >
               连工作站 ›
             </button>
@@ -124,7 +159,7 @@ export default function App() {
             </span>
             <button
               className="mono ml-auto text-[11px] text-accent underline-offset-4 hover:underline"
-              onClick={() => setPage('settings')}
+              onClick={() => navigate('settings')}
             >
               去设置 ›
             </button>
@@ -140,7 +175,7 @@ export default function App() {
               mode={station.mode}
               probes={probes}
               onSaveLinks={(next) => void station.saveLinks(next)}
-              onOpenSettings={() => setPage('settings')}
+              onOpenSettings={() => navigate('settings')}
               fleet={{
                 rows: fleet.rows,
                 online: fleet.online,
@@ -169,6 +204,7 @@ export default function App() {
                 void station.refresh()
               }}
               onManifestSaved={() => void station.refresh()}
+              onManifestDirty={setManifestDirty}
               onRerunSetup={() => {
                 clearSetupDone()
                 setSetupDone(false)
@@ -178,6 +214,44 @@ export default function App() {
         </div>
       </main>
       </div>
+
+      {pendingPage ? (
+        <div
+          className="fixed inset-0 z-40 flex items-center justify-center bg-ground/70 p-6"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="unsaved-title"
+          onClick={() => setPendingPage(null)}
+        >
+          <div
+            className="crop relative w-full max-w-[420px] border border-line-2 bg-panel px-4 py-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <p className="meta text-[9.5px] tracking-[0.16em]">UNSAVED</p>
+            <p id="unsaved-title" className="mt-2 font-serif text-[15px] font-light text-ink">
+              有未保存的服务清单修改
+            </p>
+            <p className="mt-1.5 text-[12px] leading-relaxed text-muted">
+              离开设置页会丢弃这些修改。要保留就先回「设置 → 服务清单」点保存。
+            </p>
+            <div className="mt-3 flex items-center gap-2 border-t border-line pt-3">
+              <button
+                className="cut bg-accent px-3 py-1 text-[12px] text-ground hover:bg-white"
+                onClick={() => setPendingPage(null)}
+              >
+                留在这页
+              </button>
+              <button
+                className="cut border border-err/50 px-3 py-1 text-[12px] text-err hover:bg-err-dim"
+                onClick={leaveSettings}
+              >
+                离开并丢弃
+              </button>
+              <span className="meta ml-auto">Esc 取消</span>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   )
 }

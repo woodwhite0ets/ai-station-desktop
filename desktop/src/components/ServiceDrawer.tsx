@@ -3,7 +3,7 @@ import { Loader2, RotateCcw, X } from 'lucide-react'
 import { StationClient, loadSettings } from '../api/client'
 import type { ServiceItem } from '../api/types'
 import { StatusDot } from './StatusDot'
-import { itemHealth } from '../lib/serviceState'
+import { hasNoUnit, itemHealth } from '../lib/serviceState'
 
 /* 受控运维入口（契约 §7）：
    只看日志、只重启白名单内的服务。黑名单在前端也标出来，
@@ -12,7 +12,8 @@ import { itemHealth } from '../lib/serviceState'
 const DENY_PREFIXES = ['ssh', 'sshd', 'wg-quick@', 'wireguard', 'network', 'systemd-networkd', 'firewalld', 'ufw', 'docker.socket', 'containerd']
 
 export function restartForbidden(item: ServiceItem): string | null {
-  if (item.kind === 'cmd') return '命令行探针没有可重启的单元'
+  // 「有没有单元」只认 hasNoUnit，避免和 serviceState 的第二真源
+  if (hasNoUnit(item)) return '该条目没有 systemd 单元，无可重启的对象'
   if (!item.unit) return '该条目没有可重启的单元'
   const base = item.unit.replace(/\.service$/, '').toLowerCase()
   const id = item.id.toLowerCase()
