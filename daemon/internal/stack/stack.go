@@ -67,6 +67,11 @@ type Recipe struct {
 	Verify        []Check  `json:"verify"`
 	Notes         string   `json:"notes"`
 	Uninstall     *Step    `json:"uninstall"`
+
+	// builtin 标记配方来源：内置配方（编译进二进制）允许 command 判据，
+	// 用户目录的配方不允许——配方目录属于运维信任边界，但「写一个 JSON 就获得
+	// 执行能力」这个口子不能开（契约 §2.4）。不序列化。
+	builtin bool
 }
 
 // Detect 说清「怎么判断它已经在本机上了」。四条依据可以任意组合，至少给一条。
@@ -177,7 +182,13 @@ var (
 	idPattern    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
 	repoPattern  = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`)
 	portMapRegex = regexp.MustCompile(`^\d{1,5}:\d{1,5}$`)
+	// packagePattern 是 uv-tool / npm-global 包名的白名单：首字符字母或数字，
+	// 其余只允许字母、数字与 . _ @ / -；允许一个前导 @（npm 的 @scope/name）。
+	// 空格、引号、; | & $ ` 之类一律不过。
+	packagePattern = regexp.MustCompile(`^@?[A-Za-z0-9][A-Za-z0-9._@/-]*$`)
 )
+
+const maxPackageLen = 128
 
 // Load 先读内置配方，再按顺序读用户目录（同 id 覆盖内置），最后统一校验。
 // 用户目录不存在不算错误——「没装额外的配方」是常态。
@@ -215,7 +226,7 @@ func (s *Set) loadFS(fsys fs.FS, dir, label string) error {
 		}
 		name := filepath.Base(path)
 		isStack := strings.Contains(filepath.ToSlash(path), "/stacks/")
-		if err := s.addBytes(label+":"+name, b, isStack); err != nil {
+		if err := s.addBytes(label+":"+name, b, isStack, true); err != nil {
 			return err
 		}
 		return nil
@@ -235,7 +246,7 @@ func (s *Set) loadDir(dir string) error {
 		if err != nil {
 			return err
 		}
-		if err := s.addBytes(filepath.Join(dir, e.Name()), b, false); err != nil {
+		if err := s.addBytes(filepath.Join(dir, e.Name()), b, false, false); err != nil {
 			return err
 		}
 	}
@@ -253,14 +264,14 @@ func (s *Set) loadDir(dir string) error {
 		if err != nil {
 			return err
 		}
-		if err := s.addBytes(filepath.Join(stacksDir, se.Name()), sb, true); err != nil {
+		if err := s.addBytes(filepath.Join(stacksDir, se.Name()), sb, true, false); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *Set) addBytes(file string, b []byte, isStack bool) error {
+func (s *Set) addBytes(file string, b []byte, isStack, builtin bool) error {
 	if isStack {
 		var st Stack
 		if err := json.Unmarshal(b, &st); err != nil {
@@ -279,6 +290,7 @@ func (s *Set) addBytes(file string, b []byte, isStack bool) error {
 	if r.SchemaVersion != SchemaVersion {
 		return &ValidationError{File: file, Field: "schemaVersion", Msg: fmt.Sprintf("只认 %d，实际 %d", SchemaVersion, r.SchemaVersion)}
 	}
+	r.builtin = builtin
 	s.Recipes[r.ID] = &r
 	return nil
 }
@@ -390,7 +402,7 @@ func (r *Recipe) validate() error {
 		return &ValidationError{File: file, Field: "verify", Msg: "至少要有一条验收判据"}
 	}
 	for i, c := range r.Verify {
-		if err := c.validate(); err != nil {
+		if err := c.validate(r.builtin); err != nil {
 			return &ValidationError{File: file, Field: fmt.Sprintf("verify[%d]", i), Msg: err.Msg}
 		}
 	}
@@ -420,7 +432,7 @@ func (d Detect) Candidates() []string {
 	return out
 }
 
-func (c Check) validate() *ValidationError {
+func (c Check) validate(allowCommand bool) *ValidationError {
 	switch c.Kind {
 	case "tcp":
 		if c.Port < 1 || c.Port > 65535 {
@@ -434,6 +446,11 @@ func (c Check) validate() *ValidationError {
 			return &ValidationError{Field: "kind", Msg: "http 判据要带合法 expectStatus"}
 		}
 	case "command":
+		if !allowCommand {
+			// 用户目录的配方不放执行能力：写一个 JSON 就能让 daemon 跑任意 argv
+			// 的口子不开（契约 §2.4）。内置配方（编译进二进制）不受此限。
+			return &ValidationError{Field: "kind", Msg: "command 判据只允许内置配方；用户配方请改用 tcp / http"}
+		}
 		if len(c.Argv) == 0 {
 			return &ValidationError{Field: "kind", Msg: "command 判据要带 argv"}
 		}
@@ -476,6 +493,14 @@ func (s Step) validate(field string, needImage bool) *ValidationError {
 	case InstallerUVTool, InstallerNpmGlobal:
 		if strings.TrimSpace(s.Package) == "" {
 			return &ValidationError{Field: field, Msg: s.Installer + " 要给出包名（package）"}
+		}
+		// 包名会进日志、计划、界面，M6 还要拿它构造 argv：形状必须在加载时卡住，
+		// 不接受空白、shell 元字符与超长串（契约 §2.3）。
+		if len(s.Package) > maxPackageLen {
+			return &ValidationError{Field: field, Msg: fmt.Sprintf("%s 的 package 太长（上限 %d 字符）", s.Installer, maxPackageLen)}
+		}
+		if !packagePattern.MatchString(s.Package) {
+			return &ValidationError{Field: field, Msg: s.Installer + " 的 package 只允许字母、数字与 . _ @ / -（可带一个前导 @；不能有空格或 shell 元字符），实际 " + s.Package}
 		}
 	case InstallerPaths:
 		if len(s.Paths) == 0 {

@@ -7,13 +7,15 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 )
 
-// Detector 是探测外部世界的四个口子。做成可注入的结构体，测试里就不用
-// 假装本机装了 systemd / docker / 某个二进制，也不真去连端口、发 HTTP。
+// Detector 是探测外部世界的四个口子（加两个本机路径入口）。做成可注入的结构体，
+// 测试里就不用假装本机装了 systemd / docker / 某个二进制，也不真去连端口、发 HTTP。
 type Detector struct {
 	LookPath func(string) (string, error)
 	Run      func(ctx context.Context, name string, args ...string) (string, error)
@@ -22,6 +24,11 @@ type Detector struct {
 	// 报「跳过」，不发请求——测试里忘注入不会变成一次真网络调用。
 	HTTP    func(ctx context.Context, url string) (status int, body string, err error)
 	Timeout time.Duration
+	// Stat 判「这个绝对路径在不在」。nil 时退回 LookPath（仍需可执行位），
+	// 测试里不注入就不会凭空去看真机的文件系统。
+	Stat func(path string) error
+	// Home 用来展开候选里的 ~；空则不展开（如实报「不知道 HOME」）。
+	Home string
 }
 
 // NewDetector 是默认实现：真去看 PATH、真去跑 systemctl / docker、
@@ -60,7 +67,30 @@ func NewDetector() *Detector {
 			return resp.StatusCode, strings.TrimSpace(string(body)), nil
 		},
 		Timeout: 2 * time.Second,
+		Stat: func(path string) error {
+			info, err := os.Stat(path)
+			if err != nil {
+				return err
+			}
+			if info.IsDir() {
+				return fmt.Errorf("%s 是目录，不是可执行文件", path)
+			}
+			return nil
+		},
+		Home: homeDir(),
 	}
+}
+
+// homeDir 只用于展开配方里的 ~：daemon 可能以 root 跑用户装的组件，
+// 因此 HOME 优先，其次才是 os.UserHomeDir（它看的是当前 uid）。
+func homeDir() string {
+	if h := strings.TrimSpace(os.Getenv("HOME")); h != "" {
+		return h
+	}
+	if h, err := os.UserHomeDir(); err == nil {
+		return h
+	}
+	return ""
 }
 
 // Status 是一个组件的现状。Installed 只认「装过」的证据：
@@ -108,22 +138,28 @@ func (d *Detector) recipeStatus(ctx context.Context, r *Recipe, role string) Sta
 	if cands := r.Detect.Candidates(); len(cands) > 0 {
 		judged = true
 		for _, cand := range cands {
-			path, err := d.LookPath(cand)
-			if err != nil {
+			path, isPath, expandable := d.candidatePath(cand)
+			if !expandable {
+				st.Evidence = append(st.Evidence, "路径 "+cand+" 无法展开（不知道 HOME）")
+				continue
+			}
+			resolved, ok := d.locate(path, isPath)
+			if !ok {
+				if isPath {
+					st.Evidence = append(st.Evidence, "路径 "+path+" 不存在")
+				} else {
+					st.Evidence = append(st.Evidence, "二进制 "+cand+" 不在 PATH")
+				}
 				continue
 			}
 			installed = true
-			st.Evidence = append(st.Evidence, "二进制 "+path)
+			st.Evidence = append(st.Evidence, "二进制 "+resolved)
 			if len(r.Detect.VersionArgs) > 0 {
-				if out, err := d.Run(ctx, path, r.Detect.VersionArgs...); err == nil && out != "" {
+				if out, err := d.Run(ctx, resolved, r.Detect.VersionArgs...); err == nil && out != "" {
 					st.Version = firstLine(out)
 				}
 			}
 			break
-		}
-		if !installed {
-			// 候选全不在：逐个点名，别只说「没找到」——用户要知道查了哪些名字
-			st.Evidence = append(st.Evidence, "二进制 "+strings.Join(cands, " / ")+" 不在 PATH")
 		}
 	}
 
@@ -187,6 +223,47 @@ func (d *Detector) recipeStatus(ctx context.Context, r *Recipe, role string) Sta
 	}
 	st.Installed = installed
 	return st
+}
+
+// candidatePath 把配方里的候选展开成可查的目标：`~/…` 和任何含 / 的都算路径，
+// 其余算 PATH 里的名字。返回 expandable=false 表示 ~ 展不开（不知道 HOME）。
+func (d *Detector) candidatePath(cand string) (path string, isPath, expandable bool) {
+	switch {
+	case cand == "~":
+		if d.Home == "" {
+			return "", true, false
+		}
+		return d.Home, true, true
+	case strings.HasPrefix(cand, "~/"):
+		if d.Home == "" {
+			return "", true, false
+		}
+		return filepath.Join(d.Home, cand[2:]), true, true
+	case strings.ContainsRune(cand, '/'):
+		return cand, true, true
+	default:
+		return cand, false, true
+	}
+}
+
+// locate 找出候选到底在哪：正路径走 Stat（不需要可执行位，存在即算装过；
+// 本机的 orca-ide 就是 2 KB 启动器 + 符号链接），裸名字走 PATH 查找并拿回绝对路径。
+// 返回的 resolved 用于取证与取版本，所以不能把裸名字原样当路径用。
+func (d *Detector) locate(path string, isPath bool) (string, bool) {
+	if isPath && d.Stat != nil {
+		if err := d.Stat(path); err != nil {
+			return "", false
+		}
+		return path, true
+	}
+	if d.LookPath == nil {
+		return "", false
+	}
+	resolved, err := d.LookPath(path)
+	if err != nil {
+		return "", false
+	}
+	return resolved, true
 }
 
 func (d *Detector) timeout() time.Duration {

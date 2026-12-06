@@ -10,7 +10,7 @@
   "dependsOn": ["ai-stationd"],
   "detect": {
     "binary": "ov",
-    "binaries": ["openviking-server"],
+    "binaries": ["~/.local/bin/ov", "~/.local/share/uv/tools/openviking/bin/openviking-server", "openviking-server"],
     "port": 1933,
     "versionArgs": ["--version"]
   },
@@ -25,9 +25,15 @@
     {
       "kind": "tcp",
       "port": 1933
+    },
+    {
+      "kind": "http",
+      "url": "http://127.0.0.1:1933/health",
+      "expectStatus": 200,
+      "bodyContains": "\"healthy\":true"
     }
   ],
-  "notes": "uv tool 装出来的 Python 环境含依赖，本机实测约 900 MB（不含知识库数据本身）；服务默认监听 1933。",
+  "notes": "uv tool 装出来的 Python 环境含依赖，本机实测约 900 MB（不含知识库数据本身）；服务默认监听 1933，/health 返回 {\"status\":\"ok\",\"healthy\":true,...} 才算验收过。",
   "uninstall": {
     "installer": "uv-tool",
     "package": "openviking"

@@ -157,11 +157,16 @@ func DescribeInstall(steps []Step) string {
 		case InstallerPaths:
 			parts = append(parts, "删除路径 "+strings.Join(st.Paths, " "))
 		case InstallerManual:
-			doc := st.Doc
-			if doc == "" {
-				doc = st.Why
+			// doc（去哪装）与 why（为什么人工 / 装完怎么起）是两个信息，不能互相
+			// 覆盖：用户需要的是可操作的下一步，而不是一个链接。
+			switch {
+			case st.Why != "" && st.Doc != "":
+				parts = append(parts, "人工："+st.Why+"（出处 "+st.Doc+"）")
+			case st.Why != "":
+				parts = append(parts, "人工："+st.Why)
+			default:
+				parts = append(parts, "人工："+st.Doc)
 			}
-			parts = append(parts, "人工："+doc)
 		default:
 			parts = append(parts, st.Installer)
 		}

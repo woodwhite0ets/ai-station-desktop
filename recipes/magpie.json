@@ -10,6 +10,7 @@
   "dependsOn": ["ai-stationd"],
   "detect": {
     "binary": "magpie",
+    "binaries": ["~/.local/bin/magpie", "~/.local/libexec/magpie"],
     "port": 3430
   },
   "install": [
@@ -24,5 +25,5 @@
       "port": 3430
     }
   ],
-  "notes": "key 与上游路由只进 magpie 自己的配置文件，不进配方、不进 plan/status 输出。magpie 没有干净的版本子命令（`--version` 先打一行带代理变量的启动日志），所以配方不取版本——状态里只按二进制与 3430 端口说话。"
+  "notes": "key 与上游路由只进 magpie 自己的配置文件，不进配方、不进 plan/status 输出。magpie 没有干净的版本子命令（`--version` 先打一行带代理变量的启动日志），所以配方不取版本。验收只用 tcp：它的 HTTP 面要 key（无 key 的 /health 返 401，正文随部署与认证模式变），拿它当判据会假阴性；所以这条 tcp 只证明「3430 有人应答」，真正「是它」由 detect 的二进制判据保证。"
 }

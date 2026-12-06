@@ -15,8 +15,13 @@
 （Orca 桌面客户端自带 `orca-ide`，magpie 是单二进制），本产品只负责探测它们是否在位、以及把它们接起来。
 **想在本机跑模型**不是默认路径：那要 `--stack models`（Ollama / Qdrant / LiteLLM / Open WebUI），需要 GPU 或够用的内存；
 另有 `expose`（Caddy 反代 + HTTPS）与 `backup`（restic）两个加项档。
-配方是数据不是脚本（installer 七种枚举，仍无 shell 字符串），怎么搭配见
+配方是数据不是脚本（installer 七种枚举，仍无 shell 字符串，包名走白名单形状校验），怎么搭配见
 [`docs/STACK-CONTRACT.md`](docs/STACK-CONTRACT.md)；真的按计划装（`apply`）是下一步 M6。
+
+**两件容易踩的事写在这里**：① 验收不只看到「端口有人应达」——`openviking` 与 `orca` 的判据是
+`http` + `bodyContains`（`"healthy":true` / `Orca Web`），`tcp` 只当次要判据；② 给组件判定「装没装」时
+不能只靠 PATH：`detect` 同时写绝对路径候选（支持 `~`），否则 unit 的 PATH 不全时会把装好的东西报成没装。
+用户目录（`--recipes`）加的配方不能写 `verify.kind=command`——那个执行口只对内建配方开。
 
 **它解决一件很具体的事**：家里或办公室那台常开的 Linux 上跑着一堆东西（SSH、容器、模型网关、知识库、反向代理……），你想知道「谁在线、还剩多少磁盘、昨天那次自检过没过、nginx 最近报什么错」时，得挨个 `ssh` 上去敲 `systemctl` / `docker ps` / `journalctl`。这个项目把它们收进一个窗口。
 

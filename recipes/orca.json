@@ -10,7 +10,7 @@
   "dependsOn": ["ai-stationd"],
   "detect": {
     "binary": "orca-ide",
-    "binaries": ["/opt/Orca/resources/bin/orca-ide"],
+    "binaries": ["/opt/Orca/resources/bin/orca-ide", "/usr/bin/orca-ide", "~/.local/bin/orca-ide"],
     "port": 6768,
     "versionArgs": ["--version"]
   },
@@ -18,13 +18,19 @@
     {
       "installer": "manual",
       "doc": "https://github.com/stablyai/orca",
-      "why": "装 Orca 官方客户端后自带 orca-ide（桌面端把宿主二进制放在自己的 resources/bin 下），再 orca-ide serve --port 6768（或用它的配对流程）；上游没有公开的无人值守安装方式，这里如实标人工。"
+      "why": "上游没有公开的无人值守安装方式：装 Orca 官方客户端后自带 orca-ide（桌面端把宿主二进制放在自己的 resources/bin 下），再 `orca-ide serve --port 6768`（或用它的配对流程）把 host 起起来。"
     }
   ],
   "verify": [
     {
       "kind": "tcp",
       "port": 6768
+    },
+    {
+      "kind": "http",
+      "url": "http://127.0.0.1:6768/",
+      "expectStatus": 200,
+      "bodyContains": "Orca Web"
     }
   ],
   "notes": "桌面客户端另算：本机参照是 /opt/Orca（约 610 MB）+ PATH 上的 orca-ide 符号链接，宿主端口 6768。注册成 user 级 unit 依赖上游的配对流程，本产品不替它写 unit。",

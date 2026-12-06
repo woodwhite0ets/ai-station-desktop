@@ -86,10 +86,22 @@ AI Station 现在的边界是「只读观测 + 白名单动作」：装完只得
 | 字段 | 含义 | 判定 |
 | --- | --- | --- |
 | `binary` | PATH 里的可执行名 | 找到 = 在位；`versionArgs` 给了就顺手取版本 |
-| `binaries` | 额外的候选可执行文件（可给绝对路径） | 任一找到 = 在位。用于上游不统一的情形：Orca 桌面端把 `orca-ide` 放在自己的 `resources/bin` 下，PATH 上不一定有 |
+| `binaries` | 额外候选（PATH 名或路径，路径可写 `~`） | 依次尝试，任一命中 = 在位；`~/…` 按 `HOME` 展开；正路径按「存在」判（不要求可执行位，2 KB 的启动器也算） |
 | `unit` + `unitScope` | unit 名；`system`（默认）/ `user` | `systemctl [--user] is-active` = `active` 才算在位 |
 | `container` | docker 容器名 | `docker inspect -f {{.State.Running}}` = `true` |
 | `port` | 回环端口 | **只作证据，不作「已装」判据**（可能是别的进程） |
+
+**PATH 决定结果 —— 这是个真坑**：裸名字（`binary` / `binaries` 里不带 `/` 的项）只能靠
+daemon **进程自己的** PATH 找。把 `~/.local/bin` 从 PATH 去掉，同一台装好的机器就会从 4/4 掉到 2/4；
+而 `scripts/bootstrap.sh` 生成的 unit 是 `User=root` 且**不带 `Environment=PATH`**，优先级比
+`packaging/ai-stationd.service` 低。所以：
+
+> 配方只要知道「东西装在哪」，就应该同时给**绝对路径候选**（支持 `~`），裸名字只当兜底。
+> 例：`magpie` 给 `~/.local/bin/magpie` 与 `~/.local/libexec/magpie`；`openviking` 给
+> `~/.local/bin/ov` 与 uv tool 的 bin 目录；`orca` 给 `/opt/Orca/resources/bin/orca-ide`。
+
+证据文案也分开：裸名字缺说「二进制 x 不在 PATH」，路径缺说「路径 x 不存在」——
+对路径说「不在 PATH」会把人引到错的排查方向。
 
 本机没有 systemd / docker 时，对应判据**如实说「跳过」**，不假装「未安装」——
 这与 `docs/API-CONTRACT.md` §10 的 `skip` 语义一致。
@@ -104,9 +116,13 @@ AI Station 现在的边界是「只读观测 + 白名单动作」：装完只得
 | `uv-tool` | `package` | 执行 `uv tool install <package>`（卸载是 `uv tool uninstall <package>`）。前提是本机已有 `uv`；没有 = 前提缺失，**不去替用户装 uv** |
 | `npm-global` | `package` | 执行 `npm i -g <package>`（卸载是 `npm rm -g <package>`）。前提是 `npm` 在 PATH 上；没有 = 前提缺失，**不去替用户装 node** |
 | `paths` | `paths` | 只用于卸载：删这些路径 |
-| `manual` | `doc` 或 `why` | 上游没有无人值守方式时如实标「人工」，plan 里单独计数，M6 不执行 |
+| `manual` | `doc` 或 `why` | 上游没有无人值守方式时如实标「人工」，plan 里单独计数，M6 不执行。两个都给时**都会出现**：`doc` 说去哪装，`why` 说为什么人工 / 装完怎么起（例：orca 的 `orca-ide serve --port 6768`），不许一个盖掉另一个 |
 
 `uv-tool` 与 `npm-global` 都只吃结构化包名，**不带 shell**：没有 `sh -c`，包名不拼接、不经过 shell 解释。
+包名形状在**加载时**就卡住（它会进日志、计划、界面，M6 还要拿它构造 argv）：
+`^@?[A-Za-z0-9][A-Za-z0-9._@/-]*$`（允许一个前导 `@` 以支持 npm 的 `@scope/name`），
+长度上限 128；带空格、`;`、`|`、`$`、反引号、换行或超长的包名直接让该配方加载失败并给出原因，
+**不静默跳过**。这条规则与「不带 shell」是配套的，不是可选项。
 
 `format` 只能是 `bin` / `tar.gz` / `tar.zst` / `tar.xz`。`{arch}` 按 `archMap` 映射
 （Orca 用 `x64`、Ollama 用 `amd64`、Qdrant 用 `x86_64` —— 各家命名不统一，映射写在配方里）。
@@ -115,9 +131,17 @@ AI Station 现在的边界是「只读观测 + 白名单动作」：装完只得
 
 **「命令返回 0」不算完成，验收过了才算。** 判据三种：
 
-- `{"kind":"tcp","port":N}` — 回环端口可连；
+- `{"kind":"tcp","port":N}` — 回环端口可连（**最弱的一条**：只证明「有人占着这个端口」）；
 - `{"kind":"http","url":"…","expectStatus":200,"bodyContains":"\"ok\":true"}` — 状态码对**且**响应体含指定片段（`bodyContains` 用来挡「404 页 / 静态站 / 别人的服务冒充」）；
 - `{"kind":"command","argv":["restic","version"],"expectExit":0}` — 跑一条固定 argv（不走 shell）。
+
+判据强度：**能用 `http` + `bodyContains` 就不要只用 `tcp`**。默认档里的实证：`openviking`
+`GET /health` → 200 且含 `"healthy":true`；`orca` `GET /` → 200 且含 `Orca Web`。`tcp` 留作次要判据。
+
+**来源决定能不能用 `command`**：`command` 判据只允许**内置配方**（编译进二进制的 `recipes/`）。
+用户目录（`--recipes <dir>` / `AI_STATION_RECIPES`）里的配方写 `command` → 加载被拒并给出原因。
+理由：配方目录属于**运维信任边界**，但「往目录里放一个 JSON 就能让 daemon 跑任意 argv」这个
+口子不能开；用户要验自己的组件就用 `tcp` / `http`，或者去改内置配方并提交 PR。
 
 ### 2.5 档位 `recipes/stacks/<id>.json`
 
@@ -148,7 +172,8 @@ ai-stationd stack status [--stack orca] [--recipes DIR] [--json]
 
 ## 4. 安全边界（不可协商）
 
-1. **配方里没有任何 shell 字符串**。installer 是枚举，参数是结构化字段；用户加配方不能扩出新的执行能力。
+1. **配方里没有任何 shell 字符串**。installer 是枚举，参数是结构化字段（形状也有白名单：包名见 §2.3）；
+   用户加配方不能扩出新的执行能力——包括 `verify.kind=command`，它只对内置配方开放（§2.4）。
 2. **执行面（M6）也不走 shell**：`exec.CommandContext(argv...)`，没有 `sh -c`，不拼接。
 3. **root 只按需拿**：`requiresRoot` 的组件由一次性提权会话执行（`sudo` 一条固定命令），
    daemon 自身仍按 `packaging/ai-stationd.service` 里的最小 caps 运行，不常驻 root。
