@@ -87,6 +87,32 @@ location /     { proxy_pass http://127.0.0.1:4190; proxy_set_header Host $host; 
 
 运维动作需要权限：system 单元要 root，user 单元要同一用户的会话总线；权限不足时按 `available: false` + `reason` 返回，不报 5xx。
 
+## 5.2 用 systemd 常驻（推荐形态）
+
+`packaging/ai-stationd.service` 的默认形态是 **「工作站主人的用户身份 + 两个环境能力」**，不是 root：
+
+```ini
+User=<你的用户>
+Environment=HOME=/home/<你的用户>
+Environment=XDG_RUNTIME_DIR=/run/user/<uid>
+Environment=PATH=/home/<你的用户>/.local/bin:...
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+ProtectSystem=full
+```
+
+两个实测结论决定了这套写法：
+
+| 写法 | 自检结果 | 原因 |
+|---|---|---|
+| `User=root` + `ProtectSystem=strict` | 15 / 28 通过 | `/data` 变只读（自检写不了锁文件）+ root 没有用户会话总线 |
+| `User=<用户>` + 环境能力 + `ProtectSystem=full` | **25 / 28** | 剩余 3 项是真实状况（报告过期、清单漏记、git 有改动） |
+
+也就是说：**能力只给 `wg` 需要的两项，身份仍是用户**——这样 `systemctl --user`、`XDG_RUNTIME_DIR`、
+自检脚本里的 `$HOME/.local/bin/*` 全都按真实环境工作。
+
+> root 跑也行，但必须自己补 `Environment=HOME=` 和 `PATH=`，并且接受「依赖用户会话的检查会失败」。
+
 ## 5.3 WireGuard 状态为什么需要权限
 
 `/api/wireguard` 靠 `wg show <if> dump` 读实时握手与流量，这需要 **NET_ADMIN**。三种跑法：

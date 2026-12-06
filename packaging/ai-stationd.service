@@ -1,36 +1,49 @@
 # ai-stationd — AI Station Desktop 的 Linux 守护进程
+#
 # 安装：
 #   sudo install -m 0755 ai-stationd /usr/local/bin/ai-stationd
-#   sudo install -d -m 0755 /etc/ai-station
-#   sudo install -m 0600 config/config.example.json /etc/ai-station/config.json
-#   sudoedit /etc/ai-station/config.json      # 填 servicesPath / selftestBin / token
-#   sudo cp packaging/ai-stationd.service /etc/systemd/system/
+#   sudo -u <你的用户> /usr/local/bin/ai-stationd --init      # 生成 ~/.config/ai-station/config.json
+#   sudoedit /etc/systemd/system/ai-stationd.service         # 改下面的 User/Group/Environment
 #   sudo systemctl enable --now ai-stationd
+#
+# 为什么是「用户身份 + 两个环境能力」而不是 root：
+#   1. 自检脚本是用户环境里的工具（依赖 HOME/PATH、`systemctl --user`、XDG 运行时）；
+#      用 root 跑会大面积误报（实测 28 项里 13 项失败，切回用户身份后只剩真实问题）。
+#   2. 只有读 `wg show` 需要额外权限，AmbientCapabilities 会把它一起传给 wg 子进程，
+#      不需要给守护进程完整 root。
 [Unit]
-Description=AI Station daemon (read-only workstation control plane)
-Documentation=https://github.com/woodwhite0ets/ai-station-desktop
+Description=AI Station daemon (workstation control plane)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-# 读 `wg show` 需要 NET_ADMIN。默认用 root（最省事）；
-# 想跑非特权用户就把 User= 改成目标用户，并取消下面两行的注释（环境能力会传给 wg 子进程）：
-# User=ai-station
-# AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
-User=root
-ExecStart=/usr/local/bin/ai-stationd --config /etc/ai-station/config.json
+User=REPLACE_WITH_YOUR_USER
+Group=REPLACE_WITH_YOUR_USER
+Environment=HOME=/home/REPLACE_WITH_YOUR_USER
+# systemctl --user 需要它；UID 用 `id -u <你的用户>` 查
+Environment=XDG_RUNTIME_DIR=/run/user/REPLACE_WITH_YOUR_UID
+Environment=PATH=/home/REPLACE_WITH_YOUR_USER/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# 只给「读 WireGuard 状态」这一点权限
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+
+ExecStart=/usr/local/bin/ai-stationd
 Restart=on-failure
 RestartSec=3
-# 只读采集：禁掉写入类系统调用会给 wg/systemctl 调用添麻烦，这里只做基本收紧
+
 NoNewPrivileges=true
-ProtectSystem=strict
-ProtectHome=read-only
+# full 而不是 strict：用户的自检脚本/外部工具会写工作站自己的数据目录，
+# strict 会让整个文件系统只读（实测：自检写锁文件直接失败）
+ProtectSystem=full
 PrivateTmp=true
 ProtectKernelTunables=true
 ProtectControlGroups=true
-# 需要读 /proc 与 netlink，不做 RestrictAddressFamilies 收窄
-ReadWritePaths=/etc/ai-station
 
 [Install]
 WantedBy=multi-user.target
+
+# 只想省事也可以改成 root 跑，但要接受两点：
+#   · 自检里依赖用户会话的检查会失败（systemctl --user / XDG 运行时）
+#   · 需要显式注入 Environment=HOME=<用户家目录> 和 PATH，否则脚本找到不自己的命令
