@@ -10,11 +10,29 @@
 bash scripts/bootstrap.sh --from-github <owner>/<repo>
 ```
 
-它就做完了：从公开 Release 下载 `ai-stationd` → 装到 `/usr/local/bin` → 生成配置 → 注册 systemd → 探活。
+它就做完了：从公开 Release 下载 `ai-stationd` → 装到 `/usr/local/bin` → 生成配置 → 端口预检 → 注册 systemd → 探活。
 
 - **不需要 GitHub token**：公开仓的 Release 资产匿名可下。
 - **不需要自己造令牌**：省略 `--token` 时脚本生成 32 字节随机串（hex）写进配置，**只打印这一次**。
 - **默认只监听 `127.0.0.1:7777`**：只有本机（或同机反代）能连，这是安全默认。
+- **端口被占用会直接失败**：第 1 步就按 `addr` 试连一次，被别的进程占着就报出占用者（`ss -ltnp` 片段）并**非零退出**，不会把「装好了」误报给你。
+
+### 没有 systemd 的机器（容器、WSL 默认、精简发行版）
+
+第 4 步会跳过服务注册，**daemon 不会自动跑起来**，需要你手动前台启动（Ctrl-C 停止，日志就打在这个终端里）：
+
+```bash
+sudo /usr/local/bin/ai-stationd --config ~/.config/ai-station/config.json
+```
+
+再开一个终端（或把它放后台 `&`），验证：
+
+```bash
+curl -s 127.0.0.1:7777/api/health      # 应返回 {"ok":true,...}
+```
+
+这种机器上 bootstrap 的收尾会写「装好，但 daemon 还没在跑」而不是「完成」—— 不装假成功。
+开机自启需要你自己写 init / 守护脚本（`--no-service` 同理）。
 
 ### 要让别的机器连上
 
@@ -24,7 +42,7 @@ bash scripts/bootstrap.sh --from-github <owner>/<repo>
 bash scripts/bootstrap.sh --from-github <owner>/<repo> --addr 0.0.0.0:7777
 ```
 
-配置已存在时脚本**不覆盖**它；后来想改监听地址，编辑 `~/.config/ai-station/config.json` 的 `addr` 后 `sudo systemctl restart ai-stationd`。
+配置已存在时脚本**不覆盖**它；后来想改监听地址，编辑 `~/.config/ai-station/config.json` 的 `addr` 后重启 daemon（有 systemd 时 `sudo systemctl restart ai-stationd`；没有 systemd 时 Ctrl-C 停掉前台那个 `ai-stationd` 再重新启动）。
 
 ### 已经有仓库时
 
@@ -37,11 +55,11 @@ sudo bash scripts/bootstrap.sh --stack orca       # 同上，并套用参考清�
 
 | 步骤 | 内容 | 失败时 |
 |---|---|---|
-| 1 环境检查 | 架构、用户、监听地址、令牌、systemd 是否可用 | 缺 root 会直接告诉你用 sudo |
+| 1 环境检查 | 架构、用户、监听地址、令牌、systemd 是否可用，**端口预检**（已有 `ai-stationd` 在应答算幂等，别人占用算失败） | 缺 root 会直接告诉你用 sudo；端口被占报出占用者并**非零退出** |
 | 2 装二进制 | 复制到 `/usr/local/bin/ai-stationd`（本地 `dist-bin/` 优先，其次 `--from-github` / `AI_STATION_BINARY_URL`） | 没有二进制会提示先 `just release-daemon`；下到 404 页面会被 ELF 校验拦住 |
 | 3 生成配置 | `~/.config/ai-station/{config.json,links.json}`，权限 0600，**已存在不覆盖**；令牌缺失时自动生成并打印一次 | 无 python3 时按同一 schema 直接写 |
-| 4 注册服务 | `/etc/systemd/system/ai-stationd.service` + `enable --now` | `--no-service` 或无 systemd 时只打印手动启动命令 |
-| 5 探活 | `curl` 或 `wget` 请求 `/api/health` | 两种工具都没有时提示用浏览器确认 |
+| 4 注册服务 | `/etc/systemd/system/ai-stationd.service` + `enable --now` | `--no-service` 或无 systemd 时只打印手动启动命令（daemon 不会自动跑） |
+| 5 探活 | 请求 `/api/health`，**必须拿到 `"ok":true` 才算成功** | 脚本启动了 daemon 却探不到：打印 daemon 实际输出（有 systemd → `journalctl`；没有 → 抓一次前台 stderr）并**非零退出**；脚本没启动 daemon 时明说「还没在跑」并给出启动命令 |
 
 常用开关：`--dry-run`（只打印，不需要任何二进制源也能走完）、`--no-service`（容器/无 systemd）、
 `--user`、`--addr`、`--token`（不传就自动生成）、`--from-github <owner/repo>`、`--github-tag`、
@@ -70,6 +88,8 @@ sudo bash scripts/bootstrap.sh --stack orca       # 同上，并套用参考清�
 | 5 | 装完却以 **64** 退出 | Arch 的 `hostname` 不支持 `-I`，`set -e` 把成功当失败，且打印空 IP | 三级兜底取 IP，赋值不再致命 |
 | 6 | 下载到 404 页面 | 327 字节 HTML 被当成二进制装进去 | 校验 ELF 魔数，失败即中止（且不留产物） |
 | 7 | 要用户自己造令牌 | 命令里挂 `--token "$(head -c16 /dev/urandom \| base64)"`，照看不懂也照不对 | 省略 `--token` 就自动生成 32 字节 hex，写进配置并只打印一次 |
+| 8 | 端口被别的服务占了 | 照常打印「完成」+ exit 0，探活失败只给一条跑不了的 `journalctl -u ai-stationd` | 第 1 步端口预检：报出占用者并非零退出；探活必须拿到 `"ok":true`，否则打印 daemon 实际输出并失败 |
+| 9 | 机器没有 systemd | 跳过服务注册后没人启动 daemon，照 README 的 `curl` 直接 connection refused | README / 本文都补了「手动前台启动」分支；脚本收尾改说「装好，但 daemon 还没在跑」而不是「完成」 |
 
 顺带确认两条「没有也能跑」的路径：**没有 python3** → 按固定 schema 写配置；**没有 systemd** → 跳过服务注册并打印手动启动命令。
 
@@ -120,6 +140,7 @@ sudo firewall-cmd --permanent --add-port=7777/tcp && sudo firewall-cmd --reload
 curl -s 127.0.0.1:7777/api/health            # {"ok":true,...}
 curl -s 127.0.0.1:7777/api/services | head   # 有清单用清单，没有自动发现
 curl -s 127.0.0.1:7777/api/selftest | head   # 外部命令优先，否则内置四项
+# 有 systemd 时再加这一条（没有 systemd 的机器没有 systemctl，直接看前台输出）
 systemctl status ai-stationd --no-pager      # 服务在跑
 ```
 
@@ -143,6 +164,9 @@ systemctl status ai-stationd --no-pager      # 服务在跑
 | 现象 | 原因 / 处理 |
 |---|---|
 | 探活失败但服务在跑 | `--addr` 写成 `0.0.0.0` 时探活会自动改探 127.0.0.1；端口冲突改 `--addr` |
+| `端口 7777 已被占用` | 别的进程已经在 7777 上监听（bootstrap 会贴出 `ss -ltnp` 的占用行）：停掉它，或 `--addr 127.0.0.1:<另一个端口>` |
+| `curl` 报 connection refused | 多半是本机没有 systemd，daemon 没被启动：`sudo ai-stationd --config ~/.config/ai-station/config.json` 前台跑起来再试（脚本没启动 daemon 时不会假报「完成」） |
+| daemon 起不来 / 日志在哪 | 有 systemd 时：`journalctl -u ai-stationd -n 50 --no-pager`；没有 systemd 时：没有 `journalctl`，看前台启动那个终端的输出 |
 | 桌面端连不上 | 地址是否带端口、防火墙是否放行、daemon 是否绑了 `0.0.0.0` |
 | 界面全是「未运行」 | 本机没有 systemd：`/api/services` 会返回 `available:false` 说明 |
 | 重启按钮是灰的 | SSH / WireGuard / 网络栈在黑名单里，需到本机终端处理 |
