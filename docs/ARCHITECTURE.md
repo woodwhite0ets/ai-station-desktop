@@ -140,7 +140,7 @@ ai-station-desktop/
 - **验收**：干净 `ubuntu:24.04` 容器里从零装到 `stack status` 全 ✓、`verify` 全过、`/api/services` 全部可见。
 
 ### M7（只读版已落地）：桌面端「装配」页
-- 侧栏「装配」：档位选择（`GET /api/stack/list`）→ 计划表（`GET /api/stack`，点一行展开验收判据）→ 现状明细（`GET /api/stack/status`，证据原文 + 逐条 verify），附「复制计划为纯文本」。
+- 侧栏「装配」：档位选择（`GET /api/stack` 的 `availableStacks`，与计划同一次请求）→ 计划表（同一响应的 `steps`，点一行展开验收判据）→ 现状明细（`GET /api/stack/status`，证据原文 + 逐条 verify），附「复制计划为纯文本」。
 - **这一版没有 apply**：「开始装配」是禁用按钮，并写清 M6 之前的手工出路；页面上没有任何会动系统的操作。降级四种：旧 daemon（404）、配方不合法（400，显示 daemon 原文）、连不上 / 本机模式（复用 `failures.ts` 口径，不放假数据）、空档位列表。
 
 ---

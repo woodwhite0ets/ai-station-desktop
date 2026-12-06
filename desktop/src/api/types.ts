@@ -315,18 +315,15 @@ export type ManifestSaveResult = {
 /** 谁生成的这份数据、按哪版配方契约；schemaVersion 不认就别渲染（不猜、不降级） */
 export type StackGenerator = { name: string; version: string; schemaVersion: number }
 
-/** 档位清单的一行（契约 §13 `GET /api/stack/list`） */
-export type StackInfo = {
+/** 可选档位的一行（契约 §13 `GET /api/stack` 的 `availableStacks[]`）。
+    它只回答「有哪些档位、哪个是默认」；组件规模看同一响应的 `steps`。 */
+export type AvailableStack = {
   id: string
   title: string
   desc: string
-  /** 档位文件里写明的组件数（不展开 dependsOn 闭包） */
-  componentCount: number
   /** 恰有一个 true：契约的默认档（当前 orca） */
   isDefault: boolean
 }
-
-export type StackListResponse = { generator: StackGenerator; stacks: StackInfo[] }
 
 /** required / recommended / optional 来自档位文件；dependency = 档位没写、被 dependsOn 补进来的 */
 export type StackRole = 'required' | 'recommended' | 'optional' | 'dependency'
@@ -353,7 +350,14 @@ export type StackViewComponent = { id: string; title: string; role: StackRole }
 
 export type StackView = { id: string; title: string; desc: string; components: StackViewComponent[] }
 
-export type StackPlanResponse = { generator: StackGenerator; stack: StackView; steps: StackStep[] }
+export type StackPlanResponse = {
+  generator: StackGenerator
+  /** 档位选择器就吃这一段：与计划同一次请求，省一次往返 */
+  availableStacks: AvailableStack[]
+  /** 本次请求实际生效的档位（`stack` 参数缺省时就是默认档） */
+  stack: StackView
+  steps: StackStep[]
+}
 
 /** 状态里的档位引用：只要 id 与标题 */
 export type StackRef = { id: string; title: string }

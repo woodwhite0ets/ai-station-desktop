@@ -11,7 +11,6 @@ import type {
   Overview,
   SelftestResult,
   ServiceLogs,
-  StackListResponse,
   StackPlanResponse,
   StackStatusResponse,
   ToolsResponse,
@@ -253,21 +252,14 @@ export class StationClient {
     )
   }
 
-  /* 装配（契约 §13）：三个端点全部只读，没有 apply。
-     清单是纯计算（不探测），status 是探测类（daemon 侧 10 秒缓存），超时给宽一点。 */
+  /* 装配（契约 §13）：两个端点全部只读，没有 apply。
+     plan 是纯计算（不探测，返回里还带着档位清单 availableStacks），
+     status 是探测类（daemon 侧 10 秒缓存），超时给宽一点。 */
 
-  /** 有哪些档位可选：只读配方文件，不探测、不缓存 */
-  stackList() {
-    return this.request<StackListResponse>('/api/stack/list', undefined, 15_000)
-  }
-
-  /** 装配计划：有序步骤 + 代价 + 验收判据；生成它不碰系统 */
-  stackPlan(stackId: string) {
-    return this.request<StackPlanResponse>(
-      `/api/stack?stack=${encodeURIComponent(stackId)}`,
-      undefined,
-      20_000,
-    )
+  /** 装配计划 + 可选档位：一次请求喂完「选哪个档位」和「这个档位的计划」；生成它不碰系统 */
+  stackPlan(stackId?: string) {
+    const query = stackId ? `?stack=${encodeURIComponent(stackId)}` : ''
+    return this.request<StackPlanResponse>(`/api/stack${query}`, undefined, 20_000)
   }
 
   /** 逐组件现状 + 验收结论：真探测（PATH / systemctl / docker / 端口 / 固定 argv），比其它 GET 慢 */
