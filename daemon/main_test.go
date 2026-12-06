@@ -92,11 +92,24 @@ func newTestServer(t *testing.T, cfg settings.Config) *server {
 	}
 	s.acts.LogPath = filepath.Join(actionsDir, "actions.log")
 	s.acts.Env = actions.Env{
-		LookPath: func(string) (string, error) { return "", exec.ErrNotFound },
+		// 默认替身：sudo/apt-get/systemctl 在 PATH 里（真实工作站通常如此），
+		// curl/node/git 没装；/run/systemd/system 存在，单元文件不存在。
+		LookPath: func(bin string) (string, error) {
+			switch bin {
+			case "sudo", "apt-get", systemctlName:
+				return "/usr/bin/" + bin, nil
+			}
+			return "", exec.ErrNotFound
+		},
 		ReadFile: func(string) ([]byte, error) { return nil, os.ErrNotExist },
-		Stat:     func(string) (os.FileInfo, error) { return nil, os.ErrNotExist },
-		Geteuid:  func() int { return 1000 },
-		Getenv:   func(string) string { return "" },
+		Stat: func(p string) (os.FileInfo, error) {
+			if p == "/run/systemd/system" {
+				return fakeDirInfo{}, nil
+			}
+			return nil, os.ErrNotExist
+		},
+		Geteuid: func() int { return 1000 },
+		Getenv:  func(string) string { return "" },
 		LookupUser: func() (string, string, string, string, error) {
 			return "tester", "1000", "/home/tester", "tester", nil
 		},
@@ -122,6 +135,19 @@ func dockerPorts(n int) string {
 	}
 	return strings.Join(parts, ", ")
 }
+
+// systemctlName 是 PATH 里必须能找到的 systemctl（hasSystemd 的前提之一）。
+const systemctlName = "systemctl"
+
+// fakeDirInfo 让 /run/systemd/system 看起来存在（hasSystemd 的前提）。
+type fakeDirInfo struct{}
+
+func (fakeDirInfo) Name() string       { return "system" }
+func (fakeDirInfo) Size() int64        { return 0 }
+func (fakeDirInfo) Mode() os.FileMode  { return os.ModeDir | 0o755 }
+func (fakeDirInfo) ModTime() time.Time { return time.Time{} }
+func (fakeDirInfo) IsDir() bool        { return true }
+func (fakeDirInfo) Sys() any           { return nil }
 
 type fakeUnitActive struct{}
 
@@ -805,14 +831,14 @@ func TestDoctorEndpoint(t *testing.T) {
 	}
 
 	first := get()
-	if len(first.Checks) != 14 {
-		t.Fatalf("检查项=%d，期望 14", len(first.Checks))
+	if len(first.Checks) != 15 {
+		t.Fatalf("检查项=%d，期望 15", len(first.Checks))
 	}
 	if first.Platform.OS != "linux" || first.Platform.User != "tester" {
 		t.Fatalf("platform=%+v", first.Platform)
 	}
 	sum := first.Summary.OK + first.Summary.Warn + first.Summary.Fail + first.Summary.Skip
-	if sum != 14 {
+	if sum != 15 {
 		t.Fatalf("计数和=%d", sum)
 	}
 	if first.Summary.Ready {
@@ -914,12 +940,6 @@ func TestActionsEndpoint(t *testing.T) {
 		}
 		return nil, os.ErrNotExist
 	}
-	s.acts.Env.LookPath = func(bin string) (string, error) {
-		if bin == "systemctl" {
-			return "/usr/bin/systemctl", nil
-		}
-		return "", exec.ErrNotFound
-	}
 	h := s.routes()
 
 	w := do(t, h, "GET", "/api/actions", "127.0.0.1:5555", nil, "")
@@ -943,6 +963,10 @@ func TestActionsEndpoint(t *testing.T) {
 			VerifyCheckID   string   `json:"verifyCheckId"`
 			Available       bool     `json:"available"`
 			BlockedReason   string   `json:"blockedReason"`
+			Privilege       *struct {
+				Mode   string `json:"mode"`
+				Detail string `json:"detail"`
+			} `json:"privilege"`
 		} `json:"actions"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
@@ -952,7 +976,7 @@ func TestActionsEndpoint(t *testing.T) {
 		t.Fatalf("空闲时 running 必须是 null：%+v", got.Running)
 	}
 	wantIDs := []string{"install.curl", "install.node", "install.git",
-		"set.token", "set.listen-loopback", "enable.autostart"}
+		"set.token", "set.listen-loopback", "enable.autostart", "enable.privileged"}
 	if len(got.Actions) != len(wantIDs) {
 		t.Fatalf("动作数=%d，期望 %d", len(got.Actions), len(wantIDs))
 	}
@@ -969,21 +993,33 @@ func TestActionsEndpoint(t *testing.T) {
 		}
 	}
 
-	// 替身里 curl 没装（体检 warn），但进程不是 root：挡住并说明权限。
+	// 替身里 curl 没装（体检 warn），进程不是 root 且没有提权规则：
+	// 需要 root 的动作必须挡住，并指向 enable.privileged。
 	curl := got.Actions[0]
 	if curl.Available {
-		t.Fatalf("非 root 时 install.curl 应当 available:false：%+v", curl)
+		t.Fatalf("非 root + 无提权规则时 install.curl 应当 available:false：%+v", curl)
 	}
-	if !strings.Contains(curl.BlockedReason, "root") {
-		t.Fatalf("blockedReason 应说明权限：%q", curl.BlockedReason)
+	if curl.Privilege == nil || curl.Privilege.Mode == "" {
+		t.Fatalf("needsRoot 动作必须带 privilege 字段：%+v", curl)
+	}
+	if !strings.Contains(curl.BlockedReason, "enable.privileged") {
+		t.Fatalf("blockedReason 应指向 enable.privileged：%q", curl.BlockedReason)
+	}
+	// 非 root 动作不该有 privilege 字段。
+	if got.Actions[3].Privilege != nil {
+		t.Fatalf("set.token 不该带 privilege：%+v", got.Actions[3].Privilege)
+	}
+	// enable.privileged 自己：体检里 sudo-rule 是 skip（替身没接 sudo 探针）→ 可用。
+	if priv := got.Actions[6]; !priv.Available || priv.NeedsRoot {
+		t.Fatalf("enable.privileged 应当可用且 needsRoot:false：%+v", priv)
 	}
 	// 监听地址已是回环：动作显示「不用再跑」。
 	if listen := got.Actions[4]; listen.Available || !strings.Contains(listen.BlockedReason, "回环") {
 		t.Fatalf("listen-addr 已是回环时应当不可用：%+v", listen)
 	}
-	// 替身里没有 systemd：注册开机自启不可用。
-	if auto := got.Actions[5]; auto.Available || !strings.Contains(auto.BlockedReason, "systemd") {
-		t.Fatalf("没有 systemd 时 enable.autostart 应当不可用：%+v", auto)
+	// 单元文件不在、也没有提权规则：注册开机自启不可用，且说明缺的是单元文件。
+	if auto := got.Actions[5]; auto.Available || !strings.Contains(auto.BlockedReason, "单元文件") {
+		t.Fatalf("单元文件缺失时 enable.autostart 应当不可用：%+v", auto)
 	}
 	// 目录接口不产生子进程。
 	if n := s.acts.Runner; n == nil {
@@ -1296,8 +1332,8 @@ func TestSelfCheckFailsWhenVerifyIDMissing(t *testing.T) {
 	cfg := testConfig(t)
 	s := newTestServer(t, cfg) // 真实 doctor 装配，14 条全在，SelfCheck 已通过
 	all := s.CheckIDs()
-	if len(all) != 14 {
-		t.Fatalf("真实体检返回 %d 条，期望 14", len(all))
+	if len(all) != 15 {
+		t.Fatalf("真实体检返回 %d 条，期望 15", len(all))
 	}
 	ids := make([]string, 0, len(all))
 	for _, id := range all {
@@ -1312,5 +1348,68 @@ func TestSelfCheckFailsWhenVerifyIDMissing(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "install.node") {
 		t.Fatalf("错误信息应点名是哪条动作：%v", err)
+	}
+}
+
+// enable.privileged：契约 §11 的 prepared 形状（只生成，不写盘、不安装）。
+func TestEnablePrivilegedEndpoint(t *testing.T) {
+	cfg := testConfig(t)
+	s := newTestServer(t, cfg)
+	h := s.routes()
+	s.acts.Env.LookPath = func(bin string) (string, error) {
+		switch bin {
+		case "apt-get", "sudo":
+			return "/usr/bin/" + bin, nil
+		case "systemctl":
+			return "/usr/bin/systemctl", nil
+		}
+		return "", exec.ErrNotFound
+	}
+	s.acts.Runner = func(context.Context, []string) (int, []byte, error) {
+		t.Fatal("enable.privileged 不该跑任何子进程")
+		return 0, nil, nil
+	}
+
+	w := do(t, h, "POST", "/api/actions/enable.privileged/run", "127.0.0.1:5555",
+		map[string]string{"Content-Type": "application/json"}, `{"confirm":true}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d（%s）", w.Code, w.Body.String())
+	}
+	var res struct {
+		ID       string `json:"id"`
+		OK       bool   `json:"ok"`
+		Prepared *struct {
+			Path           string `json:"path"`
+			Mode           string `json:"mode"`
+			Content        string `json:"content"`
+			InstallCommand string `json:"installCommand"`
+			RevertCommand  string `json:"revertCommand"`
+		} `json:"prepared"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.ID != "enable.privileged" || !res.OK || res.Prepared == nil {
+		t.Fatalf("响应=%+v", res)
+	}
+	p := res.Prepared
+	if p.Path != actions.SudoersPath || p.Mode != actions.SudoFileMode {
+		t.Fatalf("prepared.path=%q mode=%q", p.Path, p.Mode)
+	}
+	if strings.Contains(p.Content, "ALL") || strings.Contains(p.Content, "*") {
+		t.Fatalf("prepared.content 里不许有 ALL 或通配：\n%s", p.Content)
+	}
+	if !strings.Contains(p.Content, "Cmnd_Alias "+actions.SudoAlias) {
+		t.Fatalf("prepared.content 缺 Cmnd_Alias：\n%s", p.Content)
+	}
+	if !strings.Contains(p.InstallCommand, "<<'EOF'") || p.RevertCommand == "" {
+		t.Fatalf("install/revert 命令不全：%q / %q", p.InstallCommand, p.RevertCommand)
+	}
+
+	// 远程触发必须被来源门挡住（它只生成授权内容）。
+	w = do(t, h, "POST", "/api/actions/enable.privileged/run", "192.168.1.50:41234",
+		map[string]string{"Content-Type": "application/json"}, `{"confirm":true}`)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("远程触发返回 %d，期望 403（%s）", w.Code, w.Body.String())
 	}
 }

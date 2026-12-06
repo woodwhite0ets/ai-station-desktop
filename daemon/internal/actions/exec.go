@@ -104,7 +104,7 @@ func (s *Service) SelfCheck() error {
 
 // Catalog 返回 GET /api/actions：目录 + 当前在跑的那个动作。全程不产生子进程。
 func (s *Service) Catalog() Response {
-	env := s.env()
+	env := s.envWithPrivilege()
 	resp := Response{Actions: make([]Action, 0, len(Specs()))}
 
 	s.mu.Lock()
@@ -132,7 +132,7 @@ func (s *Service) Run(ctx context.Context, id string, src Source) (Result, error
 		return Result{}, &Failure{
 			Status:  http.StatusNotFound,
 			Message: "没有这个动作：" + TruncateForMessage(id),
-			Detail:  "动作 id 只认契约 §11 表格里的六个常量，不接受任何其它取值。",
+			Detail:  "动作 id 只认契约 §11 表格里的七个常量，不接受任何其它取值。",
 		}
 	}
 	// 来源门：needsRoot（要管理员权限）与 localOnly（会把远程客户端自己锁在门外）
@@ -146,7 +146,7 @@ func (s *Service) Run(ctx context.Context, id string, src Source) (Result, error
 		}
 		return Result{}, &Failure{Status: http.StatusForbidden, Message: message, Detail: detail}
 	}
-	env := s.env()
+	env := s.envWithPrivilege()
 	startedAt := env.Now()
 	if !s.claim(spec.ID, startedAt) {
 		return Result{}, &Failure{
@@ -211,9 +211,10 @@ func (s *Service) Run(ctx context.Context, id string, src Source) (Result, error
 // execute 顺序跑完所有步骤；任一步失败就停下（后面的步骤不再跑），并把事实写回 res。
 func (s *Service) execute(ctx context.Context, env Env, res *Result, steps []Step) (bool, string) {
 	secret := ""
+	var prepared *SudoRule
 	for _, st := range steps {
 		start := env.Now()
-		out, stepSecret, code, note, failed := s.runStep(ctx, env, st)
+		out, stepSecret, stepPrepared, code, note, failed := s.runStep(ctx, env, st)
 		entry := StepResult{
 			Title:      st.Title,
 			Argv:       argvOf(st),
@@ -233,6 +234,9 @@ func (s *Service) execute(ctx context.Context, env Env, res *Result, steps []Ste
 		if stepSecret != "" {
 			secret = stepSecret
 		}
+		if stepPrepared != nil {
+			prepared = stepPrepared
+		}
 		if failed {
 			if note != "" {
 				return false, note
@@ -243,39 +247,82 @@ func (s *Service) execute(ctx context.Context, env Env, res *Result, steps []Ste
 			return false, "「" + st.Title + "」失败"
 		}
 	}
-	// 只有整条动作成功才把一次性明文交出去（set.token 只有一个步骤）。
+	// 只有整条动作成功才把一次性内容交出去（这两个动作都只有一个步骤）。
 	res.Secret = secret
+	res.Prepared = prepared
 	return true, ""
 }
 
 // runStep 跑一步：Apply 是 daemon 自己的文件操作，否则是一条常量 argv 的子进程。
-func (s *Service) runStep(ctx context.Context, env Env, st Step) (out []byte, secret string, code int, note string, failed bool) {
+func (s *Service) runStep(ctx context.Context, env Env, st Step) (out []byte, secret string, prepared *SudoRule, code int, note string, failed bool) {
 	if st.Apply != nil {
 		applied, err := st.Apply(env)
 		if err != nil {
-			return []byte(applied.Output), "", 1, "这一步失败：" + err.Error(), true
+			return []byte(applied.Output), "", nil, 1, "这一步失败：" + err.Error(), true
 		}
-		return []byte(applied.Output), applied.Secret, 0, "", false
+		return []byte(applied.Output), applied.Secret, applied.Prepared, 0, "", false
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, "", -1, "总预算 " + s.totalTimeout().String() + " 已用完，这一步没有开始", true
+		return nil, "", nil, -1, "总预算 " + s.totalTimeout().String() + " 已用完，这一步没有开始", true
 	}
 	stepCtx, cancel := context.WithTimeout(ctx, s.stepTimeout())
 	code, out, err := s.Runner(stepCtx, st.Argv)
 	stepTimedOut := stepCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil
 	totalTimedOut := ctx.Err() != nil
 	cancel()
+	needsPrivilege := needsPrivilegeHelp(st.Argv, out)
 	switch {
 	case totalTimedOut:
-		return out, "", code, "总预算 " + s.totalTimeout().String() + " 用完：这一步连同它的进程组被中止", true
+		return out, "", nil, code, "总预算 " + s.totalTimeout().String() + " 用完：这一步连同它的进程组被中止", true
 	case stepTimedOut:
-		return out, "", code, "这一步超过 " + s.stepTimeout().String() + "，连同进程组被中止", true
+		return out, "", nil, code, "这一步超过 " + s.stepTimeout().String() + "，连同进程组被中止", true
 	case err != nil:
-		return out, "", code, "启动失败：" + err.Error(), true
+		return out, "", nil, code, "启动失败：" + err.Error(), true
 	case code != 0:
-		return out, "", code, "退出码 " + strconv.Itoa(code), true
+		note := "退出码 " + strconv.Itoa(code)
+		if needsPrivilege {
+			note += "；" + privilegeHelp
+		}
+		return out, "", nil, code, note, true
 	}
-	return out, "", 0, "", false
+	return out, "", nil, 0, "", false
+}
+
+// privilegeHelp 是 sudo -n 失败时给用户的可执行文案（原始 stderr 已经留在 output 里，不吞）。
+const privilegeHelp = "需要先装提权规则：动作 enable.privileged 会给你一条 sudo 命令与安装方式" +
+	"（daemon 从不自己提权），装好这条规则再重跑"
+
+// needsPrivilegeHelp 判断这条失败是不是「sudo 拿不到密码/没被授权」。
+func needsPrivilegeHelp(argv []string, out []byte) bool {
+	if len(argv) == 0 || argv[0] != "sudo" {
+		return false
+	}
+	text := string(out)
+	for _, marker := range []string{
+		"a password is required",
+		"a terminal is required",
+		"no tty present",
+		"not allowed to execute",
+		"may not run sudo",
+		"is not in the sudoers file",
+	} {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// envWithPrivilege 把体检里 sudo-rule 的结论翻成提权状态，注入规划用的 Env。
+func (s *Service) envWithPrivilege() Env {
+	env := s.env()
+	var ck CheckSnapshot
+	found := false
+	if s.Verifier != nil {
+		ck, found = s.Verifier.Snapshots()["sudo-rule"]
+	}
+	env.Privilege = privilegeOf(env.Geteuid(), ck, found)
+	return env
 }
 
 func argvOf(st Step) []string {

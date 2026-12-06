@@ -169,29 +169,29 @@ func buildUnit(env Env) (unitSpec, error) {
 // unitState 返回要写的单元内容，以及「不能写」的原因（既有文件内容不同）。
 //
 // 绝不静默覆盖用户自己改过的单元：内容不同就把差异摘要摆出来，让人自己决定。
-func unitState(env Env) (unitSpec, string) {
+func unitState(env Env) (unitSpec, []byte, string) {
 	spec, err := buildUnit(env)
 	if err != nil {
-		return unitSpec{}, err.Error()
+		return unitSpec{}, nil, err.Error()
 	}
 	existing, readErr := env.ReadFile(env.UnitPath)
 	switch {
 	case readErr == nil:
 		if !bytes.Equal(existing, spec.content) {
-			return spec, "已存在 " + env.UnitPath + "，内容与本次模板不同，没有覆盖。" +
+			return spec, existing, "已存在 " + env.UnitPath + "，内容与本次模板不同，没有覆盖。" +
 				"请手工处理（备份或删除后重跑这条动作）。差异摘要：" + diffSummary(existing, spec.content)
 		}
+		return spec, existing, ""
 	case errors.Is(readErr, fs.ErrNotExist):
-		// 没有既有单元，正常写
+		return spec, nil, ""
 	default:
-		return unitSpec{}, "读不到既有单元 " + env.UnitPath + "：" + readErr.Error()
+		return unitSpec{}, nil, "读不到既有单元 " + env.UnitPath + "：" + readErr.Error()
 	}
-	return spec, ""
 }
 
 // applyUnit 把单元文件写进 /etc/systemd/system（既有内容不同就失败，不覆盖）。
 func applyUnit(env Env) (Applied, error) {
-	spec, problem := unitState(env)
+	spec, _, problem := unitState(env)
 	if problem != "" {
 		return Applied{}, errors.New(problem)
 	}

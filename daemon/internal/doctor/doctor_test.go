@@ -1,6 +1,7 @@
 package doctor
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"strings"
@@ -44,6 +45,10 @@ type fixture struct {
 	tools   toolchain.Response
 	// toolsCached=false 模拟 /api/tools 还没扫过（doctor 必须 skip，不能自己跑）
 	toolsCached bool
+	// 提权规则：sudoRule=nil 表示生成不出来；sudoList 是 `sudo -n -l` 的假输出。
+	sudoRule    *SudoRule
+	sudoList    []byte
+	sudoListErr error
 	cfg         settings.Config
 	readCall    int // ReadFile 调用计数（缓存测试用）
 }
@@ -68,7 +73,7 @@ func baseFixture() *fixture {
 		{ID: "crush", Category: toolchain.CatAgent},
 		{ID: "node", Category: toolchain.CatRuntime},
 	}
-	return &fixture{
+	f := &fixture{
 		goos:   "linux",
 		goarch: "amd64",
 		read: map[string][]byte{
@@ -95,8 +100,23 @@ func baseFixture() *fixture {
 		tools:       toolchain.Response{Available: true, Items: agents},
 		toolsCached: true,
 		cfg:         cfg,
+		sudoRule: &SudoRule{
+			Path:     "/etc/sudoers.d/ai-stationd",
+			Content:  sudoFixtureContent,
+			SHA256:   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			Commands: []string{"/usr/bin/apt-get update", "/usr/bin/apt-get install -y curl"},
+			Alias:    "AI_STATION_OPS",
+		},
+		sudoList: []byte("User ubuntu may run the following commands on ubuntu:\n    (root) NOPASSWD: AI_STATION_OPS\n"),
 	}
+	// 基线是「规则已装且与当前生成一致」：文件可读，内容相同。
+	f.read["/etc/sudoers.d/ai-stationd"] = []byte(sudoFixtureContent)
+	f.stat["/etc/sudoers.d/ai-stationd"] = fakeInfo{name: "ai-stationd", mode: 0o440}
+	return f
 }
+
+// sudoFixtureContent 是基线里那份「已装且一致」的规则内容。
+const sudoFixtureContent = "# test\nCmnd_Alias AI_STATION_OPS = /usr/bin/apt-get update, /usr/bin/apt-get install -y curl\nubuntu ubuntu = (root) NOPASSWD: AI_STATION_OPS\n"
 
 func (f *fixture) checker() *Checker {
 	return &Checker{Cfg: f.cfg, Probes: Probes{
@@ -127,7 +147,14 @@ func (f *fixture) checker() *Checker {
 		CachedTools: func() (toolchain.Response, bool) {
 			return f.tools, f.toolsCached
 		},
-		Now: func() time.Time { return fixedNow },
+		SudoRule: func() (SudoRule, bool) {
+			if f.sudoRule == nil {
+				return SudoRule{}, false
+			}
+			return *f.sudoRule, true
+		},
+		SudoList: func() ([]byte, error) { return f.sudoList, f.sudoListErr },
+		Now:      func() time.Time { return fixedNow },
 	}}
 }
 
@@ -320,12 +347,12 @@ func fixCommand(f *Fix) string {
 	return f.Command
 }
 
-// TestChecksAreComplete 守住契约 §10 的 14 条固定 id 与顺序。
+// TestChecksAreComplete 守住契约 §10 的 15 条固定 id 与顺序。
 func TestChecksAreComplete(t *testing.T) {
 	want := []string{
 		"os", "systemd", "container", "wsl", "runtime-user",
 		"curl", "docker", "node", "git", "agent-cli",
-		"token", "listen-addr", "services", "selftest",
+		"token", "listen-addr", "services", "selftest", "sudo-rule",
 	}
 	res := baseFixture().checker().Run()
 	if len(res.Checks) != len(want) {
@@ -355,8 +382,8 @@ func TestSummaryAndReady(t *testing.T) {
 	// 全部达标：ready 为 true
 	f := baseFixture()
 	res := f.checker().Run()
-	if res.Summary.OK != 14 || res.Summary.Warn != 0 || res.Summary.Fail != 0 || res.Summary.Skip != 0 {
-		t.Fatalf("全达标时 summary=%+v，期望 14 ok", res.Summary)
+	if res.Summary.OK != 15 || res.Summary.Warn != 0 || res.Summary.Fail != 0 || res.Summary.Skip != 0 {
+		t.Fatalf("全达标时 summary=%+v，期望 15 ok", res.Summary)
 	}
 	if !res.Summary.Ready {
 		t.Fatalf("全达标时 ready 应为 true")
@@ -415,7 +442,7 @@ func TestCacheTenSeconds(t *testing.T) {
 	if c.ProbeCount() != 2 {
 		t.Fatalf("缓存过期后探测次数=%d，期望 2", c.ProbeCount())
 	}
-	if len(third.Checks) != 14 {
+	if len(third.Checks) != 15 {
 		t.Fatalf("重新探测后检查项=%d", len(third.Checks))
 	}
 
@@ -456,7 +483,7 @@ func TestNonLinuxDoesNotCrash(t *testing.T) {
 	f.paths = map[string]string{}
 	f.tools = toolchain.Response{Available: true, Items: []toolchain.Tool{{ID: "claude", Category: toolchain.CatAgent}}}
 	res := f.checker().Run()
-	if len(res.Checks) != 14 {
+	if len(res.Checks) != 15 {
 		t.Fatalf("检查项=%d", len(res.Checks))
 	}
 	if got := findCheck(t, res, "os"); got.Status != StatusSkip {
@@ -534,5 +561,104 @@ func TestClassifyHost(t *testing.T) {
 		if loop != tc.loop || all != tc.all {
 			t.Fatalf("classifyHost(%q)=%v,%v 期望 %v,%v", tc.host, loop, all, tc.loop, tc.all)
 		}
+	}
+}
+
+// TestSudoRuleCheck 守住第 15 条（提权规则）的四态与 code：
+// 没装 → skip，装好 → ok，更宽/过期 → warn 并列出多出来的部分。
+func TestSudoRuleCheck(t *testing.T) {
+	const path = "/etc/sudoers.d/ai-stationd"
+	pwErr := errors.New("exit status 1")
+	pwOut := []byte("sudo: a password is required\n")
+
+	cases := []struct {
+		name       string
+		mutate     func(*fixture)
+		want       Status
+		wantCode   string
+		wantDetail string
+		wantNot    string
+	}{
+		{name: "文件可读且与当前生成一致 → ok", want: StatusOK, wantCode: "installed", wantDetail: "与当前生成一致"},
+		{name: "文件可读但内容被改过 → warn(stale)", mutate: func(f *fixture) {
+			f.read[path] = []byte("# 用户手改过\nCmnd_Alias AI_STATION_OPS = /usr/bin/apt-get update\nubuntu ubuntu = (root) NOPASSWD: AI_STATION_OPS\n")
+		}, want: StatusWarn, wantCode: "stale", wantDetail: "内容与当前生成的不同"},
+		{name: "sudo -l 里只有我们那条别名 → ok", mutate: func(f *fixture) {
+			delete(f.read, path) // 0440 root:root 时读不到，只能靠 sudo -l
+			f.sudoList = []byte("User ubuntu may run the following commands on ubuntu:\n    (root) NOPASSWD: AI_STATION_OPS\n")
+		}, want: StatusOK, wantCode: "installed", wantDetail: "只允许 2 条固定命令"},
+		{name: "规则更宽（ALL）→ warn(wider) 且列出多的", mutate: func(f *fixture) {
+			delete(f.read, path)
+			f.sudoList = []byte("User ubuntu may run the following commands on ubuntu:\n    (root) NOPASSWD: AI_STATION_OPS, ALL\n")
+		}, want: StatusWarn, wantCode: "wider", wantDetail: "更宽"},
+		{name: "规则更宽（通配）→ warn(wider)", mutate: func(f *fixture) {
+			delete(f.read, path)
+			f.sudoList = []byte("User ubuntu may run the following commands on ubuntu:\n    (root) NOPASSWD: /usr/bin/apt-get *\n")
+		}, want: StatusWarn, wantCode: "wider", wantDetail: "更宽"},
+		{name: "展开成同样的命令 → ok", mutate: func(f *fixture) {
+			delete(f.read, path)
+			f.sudoList = []byte("User ubuntu may run the following commands on ubuntu:\n" +
+				"    (root) NOPASSWD: /usr/bin/apt-get update, /usr/bin/apt-get install -y curl\n")
+		}, want: StatusOK, wantCode: "installed"},
+		{name: "多出别的命令 → warn(wider) 且列出来", mutate: func(f *fixture) {
+			delete(f.read, path)
+			f.sudoList = []byte("User ubuntu may run the following commands on ubuntu:\n" +
+				"    (root) NOPASSWD: /usr/bin/apt-get update, /usr/bin/apt-get install -y curl, /bin/bash\n")
+		}, want: StatusWarn, wantCode: "wider", wantDetail: "/bin/bash"},
+		{name: "没装规则（sudo 要密码）→ skip(missing)", mutate: func(f *fixture) {
+			delete(f.read, path)
+			delete(f.stat, path)
+			f.sudoList, f.sudoListErr = pwOut, pwErr
+		}, want: StatusSkip, wantCode: "missing", wantDetail: "enable.privileged"},
+		{name: "文件在但 sudo -n 仍要密码 → warn(stale)", mutate: func(f *fixture) {
+			delete(f.read, path)
+			f.sudoList, f.sudoListErr = pwOut, pwErr
+		}, want: StatusWarn, wantCode: "stale", wantDetail: "看不到生效的 NOPASSWD 规则"},
+		{name: "生成不出规则 → skip(missing)", mutate: func(f *fixture) {
+			f.sudoRule = nil
+		}, want: StatusSkip, wantCode: "missing", wantDetail: "生成不出提权规则"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := baseFixture()
+			if tc.mutate != nil {
+				tc.mutate(f)
+			}
+			got := findCheck(t, f.checker().Run(), "sudo-rule")
+			if got.Status != tc.want {
+				t.Fatalf("status=%q，期望 %q（detail=%q）", got.Status, tc.want, got.Detail)
+			}
+			if got.Code != tc.wantCode {
+				t.Fatalf("code=%q，期望 %q（detail=%q）", got.Code, tc.wantCode, got.Detail)
+			}
+			if tc.wantDetail != "" && !strings.Contains(got.Detail, tc.wantDetail) {
+				t.Fatalf("detail=%q，应包含 %q", got.Detail, tc.wantDetail)
+			}
+			if got.Detail == "" {
+				t.Fatal("detail 不能为空")
+			}
+		})
+	}
+}
+
+// 没接上 sudo 探针时必须 skip，绝不真跑 sudo（测试默认就是这个状态）。
+func TestSudoRuleWithoutProbes(t *testing.T) {
+	cfg := settings.Defaults()
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	c := &Checker{Cfg: cfg, Probes: Probes{
+		GOOS: "linux", GOARCH: "amd64",
+		ReadFile: func(string) ([]byte, error) { return nil, os.ErrNotExist },
+		Stat:     func(string) (os.FileInfo, error) { return nil, os.ErrNotExist },
+		LookPath: func(string) (string, error) { return "", exec.ErrNotFound },
+		Geteuid:  func() int { return 1000 },
+		Getenv:   func(string) string { return "tester" },
+		Username: func() (string, error) { return "tester", nil },
+		Now:      func() time.Time { return fixedNow },
+	}}
+	got := findCheck(t, c.Run(), "sudo-rule")
+	if got.Status != StatusSkip || got.Code != "missing" {
+		t.Fatalf("没有探针时应 skip/missing，实际 %+v", got)
 	}
 }

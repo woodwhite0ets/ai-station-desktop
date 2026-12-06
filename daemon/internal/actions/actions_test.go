@@ -3,6 +3,8 @@ package actions
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -96,7 +98,7 @@ func (fakeDirInfo) ModTime() time.Time { return time.Time{} }
 func (fakeDirInfo) IsDir() bool        { return true }
 func (fakeDirInfo) Sys() any           { return nil }
 
-// defaultChecks 是一份「什么都还差」的体检：六个动作的 verifyCheckId 全在 warn / ok 上。
+// defaultChecks 是一份「什么都还差」的体检：每个动作的 verifyCheckId 都在 warn / ok 上。
 func defaultChecks() map[string]CheckSnapshot {
 	return map[string]CheckSnapshot{
 		"curl":        {ID: "curl", Title: "curl 或 wget 可用", Status: "warn", Detail: "PATH 里没有 curl 也没有 wget"},
@@ -105,6 +107,9 @@ func defaultChecks() map[string]CheckSnapshot {
 		"token":       {ID: "token", Title: "访问令牌（跨机访问必需）", Status: "warn", Detail: "回环 + 无 token"},
 		"listen-addr": {ID: "listen-addr", Title: "监听地址收敛到回环", Status: "ok", Detail: "监听 127.0.0.1:7777"},
 		"systemd":     {ID: "systemd", Title: "systemd 可用（服务状态可判定）", Status: "ok", Detail: "systemd 可用"},
+		// 基线：用户已经装过提权规则（没有它，需要 root 的四个动作会以「没有可用的提权规则」挡住）。
+		"sudo-rule": {ID: "sudo-rule", Title: "提权规则（sudoers 片段）", Status: "ok", Code: "installed",
+			Detail: "提权规则已装（/etc/sudoers.d/ai-stationd，sha256 0123456789abcdef…）：sudo -n 只允许 5 条固定命令"},
 	}
 }
 
@@ -168,6 +173,33 @@ func newHarness(t *testing.T) *harness {
 
 func (h *harness) local() Source { return Source{Addr: "127.0.0.1:54321"} }
 
+// sudoBins 只解析 sudo / apt-get / systemctl：curl/node/git 仍然「没装」，
+// 这样需要 root 的安装动作才真的会去执行（并走 sudo 前缀）。
+func sudoBins() func(string) (string, error) {
+	return func(bin string) (string, error) {
+		switch bin {
+		case "sudo", "apt-get":
+			return "/usr/bin/" + bin, nil
+		case "systemctl":
+			return "/usr/bin/systemctl", nil
+		}
+		return "", exec.ErrNotFound
+	}
+}
+
+// debianBins 是「Debian 机器上该有的绝对路径」替身（规则渲染与 sudo 执行都用它）。
+func debianBins() func(string) (string, error) {
+	return func(bin string) (string, error) {
+		switch bin {
+		case "apt-get", "pacman", "dnf", "git", "curl", "node", "sudo":
+			return "/usr/bin/" + bin, nil
+		case "systemctl":
+			return "/usr/bin/systemctl", nil
+		}
+		return "", exec.ErrNotFound
+	}
+}
+
 // setCfg 改服务手里的配置快照（测试里模拟「配置文件里已经是 0.0.0.0」这类现场）。
 func (h *harness) setCfg(mut func(*settings.Config)) {
 	h.svc.mu.Lock()
@@ -220,6 +252,7 @@ func TestCatalogShape(t *testing.T) {
 		{"set.token", GroupConfig, false, true, "token"},
 		{"set.listen-loopback", GroupConfig, false, true, "listen-addr"},
 		{"enable.autostart", GroupConfig, true, false, "systemd"},
+		{"enable.privileged", GroupConfig, false, false, "sudo-rule"},
 	}
 	if len(resp.Actions) != len(want) {
 		t.Fatalf("动作数=%d，期望 %d", len(resp.Actions), len(want))
@@ -253,8 +286,8 @@ func TestCatalogShape(t *testing.T) {
 // 红线 5：每个 verifyCheckId 都必须真的在 doctor 的 14 条里。
 func TestVerifyChecksExistInDoctor(t *testing.T) {
 	ids := realDoctorIDs(t)
-	if len(ids) != 14 {
-		t.Fatalf("体检返回了 %d 条检查，期望 14：%v", len(ids), ids)
+	if len(ids) != 15 {
+		t.Fatalf("体检返回了 %d 条检查，期望 15：%v", len(ids), ids)
 	}
 	if err := ValidateVerifyIDs(ids); err != nil {
 		t.Fatalf("动作引用了体检里没有的检查: %v", err)
@@ -315,7 +348,7 @@ func realDoctorIDs(t *testing.T) []string {
 			Now:      time.Now,
 		},
 	}
-	ids := make([]string, 0, 14)
+	ids := make([]string, 0, 15)
 	for _, c := range checker.Run().Checks {
 		ids = append(ids, c.ID)
 	}
@@ -647,7 +680,8 @@ func TestDistroDispatch(t *testing.T) {
 		if v.Available {
 			t.Fatalf("未知发行版必须 available:false：%+v", v)
 		}
-		if v.BlockedReason != "不认识的发行版，请手动安装" {
+		// needsRoot 的动作会在后面追加「提权状态：…」，所以断言前缀。
+		if !strings.HasPrefix(v.BlockedReason, "不认识的发行版，请手动安装") {
 			t.Fatalf("blockedReason=%q", v.BlockedReason)
 		}
 		if _, f := h.run("install.node"); f == nil || f.Status != 409 {
@@ -661,7 +695,7 @@ func TestDistroDispatch(t *testing.T) {
 	t.Run("没有 os-release", func(t *testing.T) {
 		h := newHarness(t)
 		h.svc.Env.ReadFile = func(string) ([]byte, error) { return nil, os.ErrNotExist }
-		if v := h.view("install.git"); v.Available || v.BlockedReason != "不认识的发行版，请手动安装" {
+		if v := h.view("install.git"); v.Available || !strings.HasPrefix(v.BlockedReason, "不认识的发行版，请手动安装") {
 			t.Fatalf("读不到 os-release 也算未知发行版：%+v", v)
 		}
 	})
@@ -1206,4 +1240,361 @@ func waitProcessGone(pid int, within time.Duration) bool {
 		time.Sleep(20 * time.Millisecond)
 	}
 	return false
+}
+
+// ---------- 14. 提权通道：sudoers 片段 ----------
+
+func TestSudoRuleContentIsPrecise(t *testing.T) {
+	h := newHarness(t)
+	h.svc.Env.LookPath = debianBins()
+	rule, err := RenderSudoRule(h.svc.env())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rule.Path != SudoersPath || rule.Mode != "0440" {
+		t.Fatalf("path=%q mode=%q", rule.Path, rule.Mode)
+	}
+	if strings.Contains(rule.Content, "ALL") {
+		t.Fatalf("规则里出现了 ALL（不允许）：\n%s", rule.Content)
+	}
+	if strings.Contains(rule.Content, "*") {
+		t.Fatalf("规则里出现了通配 *（不允许）：\n%s", rule.Content)
+	}
+	if !strings.Contains(rule.Content, "Cmnd_Alias "+SudoAlias+" = ") {
+		t.Fatalf("缺少 Cmnd_Alias 定义：\n%s", rule.Content)
+	}
+	if !strings.Contains(rule.Content, "tester") {
+		t.Fatalf("缺少 daemon 用户：\n%s", rule.Content)
+	}
+	if !strings.HasPrefix(rule.Content, "# 由 ai-stationd 生成") {
+		t.Fatalf("缺少来源说明：\n%s", rule.Content)
+	}
+	wantCmds := []string{
+		"/usr/bin/apt-get update",
+		"/usr/bin/apt-get install -y curl",
+		"/usr/bin/apt-get install -y nodejs npm",
+		"/usr/bin/apt-get install -y git",
+		"/usr/bin/systemctl daemon-reload",
+		"/usr/bin/systemctl enable --now ai-stationd.service",
+	}
+	if strings.Join(rule.Commands, " | ") != strings.Join(wantCmds, " | ") {
+		t.Fatalf("命令清单=%v，期望 %v", rule.Commands, wantCmds)
+	}
+	for _, cmd := range rule.Commands {
+		if !strings.HasPrefix(cmd, "/") {
+			t.Fatalf("命令不是绝对路径：%q", cmd)
+		}
+		if !strings.Contains(rule.Content, cmd) {
+			t.Fatalf("规则内容里缺少命令 %q", cmd)
+		}
+	}
+	// sha256 必须和内容对得上（事后核对文件就靠它）。
+	sum := sha256.Sum256([]byte(rule.Content))
+	if hex.EncodeToString(sum[:]) != rule.SHA256 {
+		t.Fatalf("sha256=%s 与内容不符", rule.SHA256)
+	}
+	// 安装 / 收回命令都是给人复制的，含 heredoc 与固定路径。
+	if !strings.Contains(rule.InstallCommand, "sudo install -m 0440 /dev/stdin "+SudoersPath) ||
+		!strings.Contains(rule.InstallCommand, "<<'EOF'") || !strings.HasSuffix(rule.InstallCommand, "EOF") {
+		t.Fatalf("installCommand 形状不对：%q", rule.InstallCommand)
+	}
+	if rule.RevertCommand != "sudo rm -f "+SudoersPath {
+		t.Fatalf("revertCommand=%q", rule.RevertCommand)
+	}
+	// 主机字段写本机主机名，不是 ALL。
+	host, _ := os.Hostname()
+	if host != "" && !strings.Contains(rule.Content, host) {
+		t.Fatalf("规则里应绑定本机主机名 %q：\n%s", host, rule.Content)
+	}
+}
+
+func TestSudoRuleOmitsUnresolvableCommands(t *testing.T) {
+	// 认不出发行版：三条装包命令不进规则，systemctl 的两条仍在，并给出说明。
+	h := newHarness(t)
+	h.svc.Env.ReadFile = func(p string) ([]byte, error) {
+		if p == osReleasePath {
+			return []byte("ID=alpine\n"), nil
+		}
+		return os.ReadFile(p)
+	}
+	rule, err := RenderSudoRule(h.svc.env())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range rule.Commands {
+		if strings.Contains(cmd, "apt-get") || strings.Contains(cmd, "pacman") || strings.Contains(cmd, "dnf") {
+			t.Fatalf("认不出发行版时不该有装包命令：%v", rule.Commands)
+		}
+	}
+	if len(rule.Commands) != 2 {
+		t.Fatalf("应只剩 systemctl 的两条命令：%v", rule.Commands)
+	}
+	if len(rule.Omitted) == 0 || !strings.Contains(strings.Join(rule.Omitted, "；"), "认不出发行版") {
+		t.Fatalf("omitted 应说明原因：%v", rule.Omitted)
+	}
+
+	// 一条都解析不到 → 不生成空规则。
+	h2 := newHarness(t)
+	h2.svc.Env.ReadFile = func(string) ([]byte, error) { return nil, os.ErrNotExist }
+	h2.svc.Env.LookPath = func(string) (string, error) { return "", exec.ErrNotFound }
+	if _, err := RenderSudoRule(h2.svc.env()); err == nil {
+		t.Fatal("一条命令都解析不到时必须报错，不生成空规则")
+	}
+	v := h2.view("enable.privileged")
+	if v.Available {
+		t.Fatalf("生成不出规则时不该 available：%+v", v)
+	}
+}
+
+func TestEnablePrivilegedReturnsPrepared(t *testing.T) {
+	h := newHarness(t)
+	h.svc.Env.LookPath = debianBins()
+	res, f := h.run("enable.privileged")
+	if f != nil {
+		t.Fatalf("不该失败：%+v", f)
+	}
+	if !res.OK || res.Skipped {
+		t.Fatalf("应当生成成功：%+v", res)
+	}
+	if res.Prepared == nil {
+		t.Fatal("响应里必须有 prepared")
+	}
+	p := res.Prepared
+	if p.Path != SudoersPath || p.Mode != "0440" || p.Content == "" || p.InstallCommand == "" || p.RevertCommand == "" {
+		t.Fatalf("prepared 字段不全：%+v", p)
+	}
+	// 只生成内容：步骤输出里不能声称"已安装"，也不能写盘。
+	out := res.Steps[0].Output
+	if !strings.Contains(out, "没有写盘") || !strings.Contains(out, "allow") && false {
+		_ = out
+	}
+	if !strings.Contains(out, "没有写盘") {
+		t.Fatalf("步骤输出应说明没有写盘：%q", out)
+	}
+	for _, cmd := range []string{"apt-get update", SudoAlias} {
+		if !strings.Contains(out, cmd) && !strings.Contains(p.Content, cmd) {
+			t.Fatalf("输出或内容里应包含 %q", cmd)
+		}
+	}
+	if len(res.Steps[0].Argv) != 0 {
+		t.Fatalf("生成规则不该有 argv（不是子进程）：%v", res.Steps[0].Argv)
+	}
+	// 幂等：体检说规则已装且一致 → 跳过。
+	h2 := newHarness(t)
+	h2.svc.Env.LookPath = debianBins()
+	h2.svc.Env.Geteuid = func() int { return 1000 }
+	h2.verifier.checks["sudo-rule"] = CheckSnapshot{ID: "sudo-rule", Title: "提权规则", Status: "ok",
+		Code: "installed", Detail: "已装且一致"}
+	again, f := h2.run("enable.privileged")
+	if f != nil || !again.Skipped {
+		t.Fatalf("规则已装且一致时应跳过：%+v / %+v", again, f)
+	}
+}
+
+// ---------- 15. 提权通道：执行路径 ----------
+
+func TestSudoPrefixOnRootActions(t *testing.T) {
+	h := newHarness(t)
+	h.svc.Env.Geteuid = func() int { return 1000 }
+	h.svc.Env.LookPath = func(bin string) (string, error) {
+		switch bin {
+		case "sudo":
+			return "/usr/bin/sudo", nil
+		case "apt-get":
+			return "/usr/bin/apt-get", nil
+		case systemctlBin:
+			return "/usr/bin/systemctl", nil
+		}
+		return "", exec.ErrNotFound
+	}
+	res, f := h.run("install.curl")
+	if f != nil {
+		t.Fatalf("不该失败：%+v", f)
+	}
+	if len(res.Steps) != 2 {
+		t.Fatalf("步骤数=%d：%+v", len(res.Steps), res.Steps)
+	}
+	want := [][]string{
+		{"sudo", "-n", "--", "apt-get", "update"},
+		{"sudo", "-n", "--", "apt-get", "install", "-y", "curl"},
+	}
+	for i, w := range want {
+		if strings.Join(res.Steps[i].Argv, " ") != strings.Join(w, " ") {
+			t.Fatalf("第 %d 步 argv=%v，期望 %v", i, res.Steps[i].Argv, w)
+		}
+	}
+
+	// enable.autostart：单元文件已存在且一致时才走 sudo（写文件不在授权里）。
+	h2 := newHarness(t)
+	h2.svc.Env.Geteuid = func() int { return 1000 }
+	h2.svc.Env.LookPath = func(bin string) (string, error) {
+		switch bin {
+		case "sudo":
+			return "/usr/bin/sudo", nil
+		case systemctlBin:
+			return "/usr/bin/systemctl", nil
+		}
+		return "", exec.ErrNotFound
+	}
+	spec, err := buildUnit(h2.svc.env())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h2.svc.Env.UnitPath, spec.content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h2.runner.fn = func(ctx context.Context, argv []string) (int, []byte, error) {
+		for _, a := range argv {
+			if a == "is-enabled" {
+				return 1, nil, nil // 没 enable 过 → 走正常步骤
+			}
+		}
+		return 0, nil, nil
+	}
+	res2, f2 := h2.run("enable.autostart")
+	if f2 != nil {
+		t.Fatalf("不该失败：%+v", f2)
+	}
+	if !res2.OK || res2.Skipped {
+		t.Fatalf("应当执行：%+v", res2)
+	}
+	if strings.Join(res2.Steps[0].Argv, " ") != "sudo -n -- systemctl daemon-reload" {
+		t.Fatalf("autostart 第一步应是 sudo 的 daemon-reload：%v", res2.Steps[0].Argv)
+	}
+
+	// 单元文件不存在 → 不写盘、也不假装能写（提权规则只授权 systemctl）。
+	h3 := newHarness(t)
+	h3.svc.Env.Geteuid = func() int { return 1000 }
+	h3.svc.Env.LookPath = debianBins()
+	if v := h3.view("enable.autostart"); v.Available || !strings.Contains(v.BlockedReason, "单元文件") {
+		t.Fatalf("单元文件缺失时应挡住并说明：%+v", v)
+	}
+}
+
+func TestSudoFailureIsActionable(t *testing.T) {
+	h := newHarness(t)
+	h.svc.Env.Geteuid = func() int { return 1000 }
+	h.svc.Env.LookPath = func(bin string) (string, error) {
+		switch bin {
+		case "sudo":
+			return "/usr/bin/sudo", nil
+		case "apt-get":
+			return "/usr/bin/apt-get", nil
+		}
+		return "", exec.ErrNotFound
+	}
+	const stderr = "sudo: a password is required\n"
+	h.runner.fn = func(ctx context.Context, argv []string) (int, []byte, error) {
+		return 1, []byte(stderr), nil
+	}
+	res, f := h.run("install.curl")
+	if f != nil {
+		t.Fatalf("sudo 失败是执行过的事实（200 + ok:false），不该是「没能开始」：%+v", f)
+	}
+	if res.OK {
+		t.Fatal("sudo 失败必须 ok:false")
+	}
+	if !strings.Contains(res.Steps[0].Output, "a password is required") {
+		t.Fatalf("原始 stderr 必须留在 output 里：%q", res.Steps[0].Output)
+	}
+	if !strings.Contains(res.Error, "enable.privileged") {
+		t.Fatalf("error 应指向 enable.privileged：%q", res.Error)
+	}
+}
+
+func TestPrivilegeThreeStates(t *testing.T) {
+	// 1) 进程本身是 root
+	h := newHarness(t) // 默认 Geteuid=0
+	if v := h.view("install.curl"); v.Privilege == nil || v.Privilege.Mode != PrivilegeRoot {
+		t.Fatalf("root 进程应为 mode=root：%+v", v.Privilege)
+	}
+
+	// 2) 提权规则已装（非 root）
+	h2 := newHarness(t)
+	h2.svc.Env.LookPath = sudoBins()
+	h2.svc.Env.Geteuid = func() int { return 1000 }
+	v := h2.view("install.curl")
+	if v.Privilege == nil || v.Privilege.Mode != PrivilegeRule {
+		t.Fatalf("规则已装应为 mode=rule：%+v", v.Privilege)
+	}
+	if !v.Available {
+		t.Fatalf("规则已装 + 体检缺失时应当 available：%+v", v)
+	}
+
+	// 3) 没有规则
+	h3 := newHarness(t)
+	h3.svc.Env.LookPath = sudoBins()
+	h3.svc.Env.Geteuid = func() int { return 1000 }
+	h3.verifier.checks["sudo-rule"] = CheckSnapshot{ID: "sudo-rule", Title: "提权规则", Status: "skip",
+		Code: "missing", Detail: "没有提权规则：sudo -n 仍然需要密码"}
+	v3 := h3.view("install.curl")
+	if v3.Available || v3.Privilege == nil || v3.Privilege.Mode != PrivilegeNone {
+		t.Fatalf("没有规则时应 available:false + mode=none：%+v", v3)
+	}
+	if !strings.Contains(v3.BlockedReason, "enable.privileged") {
+		t.Fatalf("blockedReason 应指向 enable.privileged：%q", v3.BlockedReason)
+	}
+	// 三个状态都必须能在目录里区分出来。
+	if h.view("install.curl").Privilege.Mode == v3.Privilege.Mode {
+		t.Fatal("root 与 none 必须能区分")
+	}
+}
+
+// ---------- 16. 回归：没有任何「自己提权」的路径 ----------
+
+func TestNoSelfEscalationInSource(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeCalls := []string{"WriteAtomically", "os.WriteFile", "os.OpenFile", "os.Create", "os.MkdirAll", "os.Remove"}
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		b, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := string(b)
+		for _, bad := range []string{"Setuid", "setuid", "syscall.Setgid", "Setgroups"} {
+			if strings.Contains(src, bad) {
+				t.Fatalf("%s 里出现了 %q：daemon 不许自己提权", name, bad)
+			}
+		}
+		for _, line := range strings.Split(src, "\n") {
+			if !strings.Contains(line, "SudoersPath") {
+				continue
+			}
+			for _, call := range writeCalls {
+				if strings.Contains(line, call) {
+					t.Fatalf("%s 里有一行既提到 SudoersPath 又调用写盘函数：%s", name, strings.TrimSpace(line))
+				}
+			}
+		}
+	}
+	// 整个包里只有 root 动作会走 "sudo -n --"，前缀是编译期常量。
+	if strings.Join(sudoPrefix, " ") != "sudo -n --" {
+		t.Fatalf("提权前缀必须固定为 sudo -n --，实际 %v", sudoPrefix)
+	}
+}
+
+// 回归：没有 sudoers 时，需要 root 的动作不会「悄悄不用 sudo 直接跑」。
+func TestRootActionsNeverRunWithoutPrefix(t *testing.T) {
+	h := newHarness(t)
+	h.svc.Env.Geteuid = func() int { return 1000 }
+	h.svc.Env.LookPath = func(bin string) (string, error) {
+		if bin == "sudo" {
+			return "/usr/bin/sudo", nil
+		}
+		return "", exec.ErrNotFound
+	}
+	if _, f := h.run("install.git"); f != nil {
+		t.Fatalf("不该失败：%+v", f)
+	}
+	for _, call := range h.runner.called() {
+		if len(call) == 0 || call[0] != "sudo" {
+			t.Fatalf("非 root 执行必须走 sudo 前缀，实际 %v", call)
+		}
+	}
 }

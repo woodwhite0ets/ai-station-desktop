@@ -217,7 +217,9 @@
 - `/api/selftest` 断言**现在是否正常**（磁盘水位、SSH 存活…），结论是 OK / FAIL；
 - `/api/doctor` 逐项说明**装了没 / 配了没 / 会不会出问题**，每一项都给出「怎么补」的一句话；能一条命令补上的再附上命令。
 
-**硬边界**：只读，且**不产生任何子进程**。只读文件、`/proc`、系统状态与 `PATH`；`agent-cli` 那一条也只读 `/api/tools` 白名单扫描的缓存——那套扫描会执行固定参数的 `--version`，属于 `/api/tools` 的既有能力，**doctor 绝不触发它**。**daemon 不执行 `fix.command`**，它只是给用户复制的文本。
+**硬边界**：只读。只读文件、`/proc`、系统状态与 `PATH`；`agent-cli` 那一条只读 `/api/tools` 白名单扫描的缓存——那套扫描会执行固定参数的 `--version`，属于 `/api/tools` 的既有能力，**doctor 不触发它**。**daemon 不执行 `fix.command`**，它只是给用户复制的文本。
+
+**唯一的子进程例外是第 15 条 `sudo-rule`**：它执行 `sudo -n -l`（只读列举自己的 sudo 权限、参数固定、3 秒超时），用来判断用户装的那份提权规则是否生效、是否比需要的更宽。除此之外 doctor 一个子进程都不产生。
 
 ```json
 {
@@ -243,12 +245,13 @@
 ```
 
 ### 字段口径
-- `status` ∈ `ok` | `warn` | `fail` | `skip`；判定只有这三条，互斥且合起来覆盖下面 14 条的全部情形：
+- `status` ∈ `ok` | `warn` | `fail` | `skip`；判定只有这三条，互斥且合起来覆盖下面 15 条的全部情形：
   - `skip` = **本机不存在这个前提**（非 Linux 系统、没有 systemd、没装 docker、没配 `selftestBin`、工具扫描还没跑过）：**必须有 `detail` 解释**，不算就绪度缺口；
   - `warn` = **系统能用，但不符合建议**——前提存在却跑得不理想（在容器里、在 WSL 里、以 root 跑、监听所有网卡），**或**可选 / 有兜底的依赖与配置缺失（node / git 没装、一个 AI agent 都没装、`servicesPath` 未配但能自动发现、清单解析成功但 0 条）；
   - `fail` = **必需前提缺失或配置指向的东西坏了**（curl 与 wget 都没有、清单读不出或不是合法 JSON、`selftestBin` 指向的命令不存在或不可执行），**或会造成数据不安全**（监听非回环且无 token）；
   - `ok` = 已达要求。
 - `group` ∈ `platform` | `deps` | `config`，前端按这三组显示，组内按下面的固定顺序。
+- `code`（可选，程序用）：目前只有 `sudo-rule` 给——`installed`（已装且与当前生成一致）/ `wider`（比需要的更宽）/ `stale`（文件在但内容不一致或没生效）/ `missing`（没装或生成不出来）。动作目录据此决定「需要 root 的动作」能不能亮。
 - `fix` 可缺省（`ok` / `skip` 通常没有）。给了 `fix` 就一定有 `summary`；`command` 可缺省，表示「没有一条命令能代劳，只能人工改配置」，前端不要渲染空代码框。
 - `fix.command` 必须是**一行能直接粘进终端**的命令：Debian 系给 `apt-get`、Arch 给 `pacman`、Fedora 给 `dnf`；探测不到发行版、或只有一句说明（例如「见官方文档」）时**只给 `summary`**，绝不把中文说明塞进 `command`。
 - `fix.command` 含 `sudo` 时，`summary` 必须点明量级（「需要管理员权限，会修改系统」）。
@@ -256,7 +259,7 @@
 - 探测不到的字段留空字符串或 `false`（例如非 Linux 上的 `kernel`），不编造。
 - 结果缓存 **10 秒**（探测成本与 `/api/tools` 的 60 秒、`/api/services` 的 3 秒不同），缓存期内连续请求不再重新探测。配置项（`token` / `addr` / `servicesPath`…）由 daemon 启动时读一次，**改配置要重启 daemon**，与 10 秒缓存无关。
 
-### 14 条检查（id 固定，v1 不增不减）
+### 15 条检查（id 固定，v1 不增不减）
 
 | # | group | id | 达到要求 | 不满足 |
 | --- | --- | --- | --- | --- |
@@ -274,6 +277,7 @@
 | 12 | config | `listen-addr` | 回环地址（默认 `127.0.0.1:7777`） | `0.0.0.0` / `::`（或其它非回环地址）→ `warn`：只应在前置了反代或内网防火墙时这样开 |
 | 13 | config | `services` | 配置了 `servicesPath` 且能解析出 > 0 条 | 未配置 / 文件不存在 → `warn`：可选配置缺失，会自动发现兜底（但用户可能以为配了）；文件读不出或不是合法 JSON → `fail`：配置坏了，退回自动发现、配的条目等于没生效；能解析但 0 条 → `warn`：清单是空的，等于没配 |
 | 14 | config | `selftest` | 配置了 `selftestBin` 且文件存在、可执行 | 未配置 → `skip`（走内置四项：磁盘水位、内存水位、SSH 存活、容器运行时）；配置了但文件不存在/不可执行 → `fail` |
+| 15 | config | `sudo-rule` | 用户装了提权规则（`/etc/sudoers.d/ai-stationd`），`sudo -n -l` 里只有那几条固定命令，且与当前生成的一致 | 没装 → `skip`（没装不是故障，只是「不能一键」）+ `code: missing`；规则更宽（`ALL` / 通配 / 多出别的命令）→ `warn` + `code: wider`，`detail` 列出多出来的部分；规则文件在但内容与当前生成的不同（手改过、二进制路径或主机名变了）→ `warn` + `code: stale`；生成不出规则（认不出发行版 / 命令解析不到绝对路径）→ `skip` + `code: missing` |
 
 这张表就是三条判据的完整实例化（没有第四种语义）：每一条的「不满足」列都能归到 `skip`（本机无此前提）、`warn`（能用但不合建议 / 可选依赖缺失）或 `fail`（必需前提缺失 / 配置坏了 / 数据不安全）之一。
 
@@ -293,7 +297,8 @@
 - **超时杀整个进程组**：`Setpgid` 后 `kill(-pgid, SIGTERM)`，宽限期后 `kill(-pgid, SIGKILL)`。只杀父进程会留下持有 `/var/lib/dpkg/lock-frontend` 的孤儿 `dpkg`，之后每次装包都失败在「Could not get lock」。
 - **动作不绑在请求的 ctx 上**：`context.WithoutCancel(r.Context())` + 自己的预算。客户端断开（刷新、关标签）不会中断正在跑的 `apt-get`——装到一半被杀比慢更危险。
 - **每步输出只保留尾部 8 KiB**（`MaxOutputBytes`）。
-- **每个动作都必须有一条 `verifyCheckId`，且该 id 必须存在于 §10 的 14 条检查里**；daemon 启动时断言，对不上直接起不来（`log.Fatalf`）。**这是有意的取舍**：一项纯代码一致性错误（例如有人把 doctor 的 `node` 改名）会让 daemon 在启动时崩（crash-loop），而不是带着一条没有依据的「能改系统」的动作继续跑；自己的 bug 要早暴露。`main_test.go` 里的装配测试用真实 doctor 检查集跑这条断言，所以 CI 会先红。
+- **daemon 从不自己提权**：需要 root 的动作在非 root 进程里只走 `sudo -n -- <固定 argv>`（前缀编译期常量，`-n` 表示绝不交互）。能不能走取决于用户是否装了一次性授权的那份 sudoers 片段（见下面「提权通道」）；没装就 `available:false` + 一条可复制的手工命令，绝不偷偷换别的提权手段（没有 setuid、没有 setgid、没有任何「写 sudoers」的代码路径）。
+- **每个动作都必须有一条 `verifyCheckId`，且该 id 必须存在于 §10 的 15 条检查里**；daemon 启动时断言，对不上直接起不来（`log.Fatalf`）。**这是有意的取舍**：一项纯代码一致性错误（例如有人把 doctor 的 `node` 改名）会让 daemon 在启动时崩（crash-loop），而不是带着一条没有依据的「能改系统」的动作继续跑；自己的 bug 要早暴露。`main_test.go` 里的装配测试用真实 doctor 检查集跑这条断言，所以 CI 会先红。
 - **零第三方依赖**：只用标准库。
 
 ### 跨站防护（`POST /api/actions/{id}/run` 专有）
@@ -350,7 +355,12 @@
 - `check-missing`（`install.*` / `set.*`）：**该检查是 `warn` 或 `fail` 才 `true`**——已经 `ok` 的动作不必再跑；检查是 `skip` 则此路不通。
 - `check-present`（`enable.autostart`）：**该检查是 `ok` 才 `true`**——它消费的是「有没有 systemd」这个前提，而不是「已经注册好了」。是否已经 enabled/active 在 `POST` 时判定（见「幂等」）。
 
-**非 root 部署是刻意降级，不是 bug**：`packaging/ai-stationd.service` 推荐的部署是工作站用户身份，而 `install.*` 与 `enable.autostart` 要 root。这时它们恒为 `available:false`，`blockedReason` 给出「以 root 启动 daemon，或手工执行 `<命令>`」。daemon **从不自己提权**（不做 `sudo`、不做 setuid）：一个能自己提权的守护进程等于把「执行面收成有限集合」这件事作废。想一键装包，就用 root 起 daemon（代价是自检里依赖用户会话的项会失败）；不想用 root，就把这四条当「给你命令」用。
+**非 root 部署是刻意降级，不是 bug**：`packaging/ai-stationd.service` 推荐的部署是工作站用户身份，需要 root 的动作那时只有两条路：
+
+1. **装一次提权规则**（`enable.privileged` → 复制 `installCommand` 执行一次）→ 三个 `install.*` 真的能一键；`enable.autostart` 还要求单元文件已经按 `packaging/ai-stationd.service` 装好（写 `/etc/systemd/system` 不在规则授权里，daemon 也不会用 `tee`/`install` 这类写文件命令去绕）。规则只授权那几条固定命令（Debian 六条、Arch/Fedora 五条），删文件即收回。
+2. **不装**（或用完就删）→ 它们恒为 `available:false`，`blockedReason` 给出「以 root 启动 daemon，或手工执行 `<命令>`」。
+
+daemon **从不自己提权**（不做 `sudo` 提权之外的任何手段、不做 setuid、不写 sudoers）：一个能自己提权的守护进程等于把「执行面收成有限集合」作废。想彻底不用规则，就用 root 起 daemon（代价：自检里依赖用户会话的项会失败）。
 
 ### `POST /api/actions/{id}/run`
 请求体只有 `{"confirm": true}`：没有 `confirm: true` → `400`（原样只认这一个字段，其它字段一律忽略）。请求还必须满足上面「跨站防护」的三条。
@@ -376,6 +386,7 @@
 - **`argv` 为空数组**表示这一步不是子进程，而是 daemon 自己做的文件操作（写 `config.json`、写 systemd 单元）；此时 `output` 里说明它做了什么。它们同样计入 `steps`，不假装是命令。
 - `truncated: true` 表示这一步的输出超过 8 KiB，`output` 只保留尾部。
 - 成功后**自动重跑对应体检并回填 `verify`**，用户不用再点一次体检。`verify.status` 取值同 §10，`detail` 是那条检查的解释；改了配置的动作会追加「配置文件已写盘，daemon 重启后生效」。
+- **`prepared`（只在 `enable.privileged` 成功时出现）**：`{path, mode, content, sha256, installCommand, revertCommand, omitted}`，内容与口径见下面「提权通道」。它**不会被自动安装，也不会被写盘**。
 - **`secret`（只在 `set.token` 成功时出现一次）**：明文 token 放在响应顶层的 `secret` 字段，界面应一次性展示 + 提供复制，并明写「只显示这一次」。`steps[].output`、`verify`、审计日志、`GET /api/actions` 与任何后续接口都**不会**再出现它。
 
 状态码（判定顺序就是这个顺序：`404` → `415` → `403`（跨站守卫）→ `400`（缺 confirm）→ `403`（来源不是本机）→ `409` → `200`）：
@@ -391,7 +402,7 @@
 
 错误体统一是 `{"error": "一句话", "detail": "为什么，怎么办"}`。
 
-### 六个动作（v1 就这六个，id 固定）
+### 七个动作（v1 就这七个，id 固定）
 
 | id | 干什么 | `needsRoot` | 只允许本机 | 幂等判定（已做好就不执行） | `verifyCheckId` | `requiresRestart` |
 |---|---|---|---|---|---|---|
@@ -401,10 +412,11 @@
 | `set.token` | 生成 32 字节随机 token 写进 `config.json` | 否 | 否* | 已有非空 token → 跳过 | `token` | **是** |
 | `set.listen-loopback` | 把 `addr` 改回 `127.0.0.1:<原端口>` | 否 | 是 | 已是回环 → 跳过 | `listen-addr` | **是** |
 | `enable.autostart` | 注册 systemd 单元并 `enable --now` | 是 | 是 | 已 enabled 且 active → 跳过 | `systemd` | 否 |
+| `enable.privileged` | **生成**提权用的 sudoers 片段（不写盘、不安装） | 否 | 是 | 体检 `sudo-rule` 是 `ok` 且与当前生成一致 → 跳过 | `sudo-rule` | 否 |
 
 \* `set.token` 没有单独的来源门：没有 token 时鉴权中间件本来就只允许回环（见文首鉴权说明），有 token 时它又会被幂等判定跳过。
 
-- 幂等命中时返回 `200` + `ok: true` + `"skipped": true` + `skipReason`，`steps` 为空数组：**跳过就是跳过，不假装执行过**，也不写审计日志。
+- 幂等命中时返回 `200` + `ok: true` + `"skipped": true` + `skipReason`，`steps` 为空数组：**跳过就是跳过，不假装执行过**，也不写审计日志。`enable.privileged` 的幂等依据是体检 `sudo-rule` 为 `ok`（装好且与当前生成一致）。
 - `install.*` 的判定顺序是「已装好 → 认得出发行版 → 有权限」，所以真机上已经装好的依赖会显示「已是 ok，不用再跑」，而不是「进程没有权限」。
 - **`set.token`**：读现有 `config.json` 的全部字段 → 只改 `token` → 原子写（同目录临时文件 → `fsync` → `rename`）→ **权限强制 `0600`**（不沿用旧权限位：旧文件是 0644 时新 token 会被同机其它用户读到）。token 是 32 字节随机数的十六进制（64 位），**明文只在那一次响应的 `secret` 字段里出现**，步骤输出只说路径与长度。`AI_STATION_TOKEN` 环境变量存在时该动作 `available: false`（改文件不会生效）。
 - **`set.listen-loopback`**：保留原端口（解析不出或越界时用 `7777`），只把主机部分换成 `127.0.0.1`。它**只接受本机来源**：远程触发等于把远程客户端自己锁在门外。`AI_STATION_ADDR` 环境变量存在时同理不可用。
@@ -413,6 +425,55 @@
   - 内容一致时只补齐 enable（保留既有权限位）。
   - 没有 systemd（`/run/systemd/system` 不存在或没有 `systemctl`）时 `available: false`，不猜。
   - 填充前校验每个字段只含 `[A-Za-z0-9._@/-]`：被手改过的 `/etc/passwd` 不能往 root 拥有的单元里塞换行与额外指令。
+
+### 提权通道（`enable.privileged` + `sudo -n`）
+**这条规则是用户对系统的一次性授权**：daemon 只生成内容，安装那一下必须由用户以 root 自己做。
+
+`enable.privileged` 只做一件事——把「这台机器上、按当前发行版与真实二进制路径该长什么样」的 sudoers 片段渲染出来：
+
+```json
+{
+  "id": "enable.privileged",
+  "ok": true,
+  "prepared": {
+    "path": "/etc/sudoers.d/ai-stationd",
+    "mode": "0440",
+    "content": "# 由 ai-stationd 生成（…）：这是用户对系统的一次性授权。\n…\nCmnd_Alias AI_STATION_OPS = /usr/bin/apt-get update, /usr/bin/apt-get install -y curl, /usr/bin/apt-get install -y nodejs npm, /usr/bin/apt-get install -y git, /usr/bin/systemctl daemon-reload, /usr/bin/systemctl enable --now ai-stationd.service\nwoodwhite woodwhite = (root) NOPASSWD: AI_STATION_OPS\n",
+    "sha256": "…",
+    "installCommand": "sudo install -m 0440 /dev/stdin /etc/sudoers.d/ai-stationd <<'EOF'\n…\nEOF",
+    "revertCommand": "sudo rm -f /etc/sudoers.d/ai-stationd",
+    "omitted": []
+  }
+}
+```
+
+生成口径（逐条都是硬约束）：
+
+- **不出现 `ALL`、不出现通配 `*`**：连主机字段都写本机主机名（`ID=…` 与 `hostname` 一致）而不是 `ALL`；主机名或用户名改过，规则会失配——那时 `sudo -n` 失败、体检给 `warn(stale)`，重新生成即可。
+- **每条命令都是绝对路径**：用 `exec.LookPath` 解析（`apt-get` / `pacman` / `dnf` / `systemctl`）后写进规则；**解析不到的动作就不进规则**，并在 `prepared.omitted` 与步骤输出里说明原因（认不出发行版、找不到包管理器…）。一条都解析不到时直接报错，不生成空规则。
+- 装包命令按发行版族给（Debian：`apt-get update` + 三条 `apt-get install -y <pkg…>`；Arch：`pacman -S --noconfirm <pkg…>`；Fedora：`dnf install -y <pkg…>`）；开机自启给 `systemctl daemon-reload` 与 `systemctl enable --now ai-stationd.service`。
+- 内容在返回前做**语法自证**（不需要 `visudo`）：不含 `ALL` / `*`、每条命令以 `/` 开头、每段 token 只含 `[A-Za-z0-9._@/:=+-]`、以换行结尾。
+- **绝不写 `/etc/sudoers.d`**：本进程没有任何向这个路径写文件的代码路径（`go test` 有源码扫描用例守这条），响应里的 `installCommand` 只是给用户复制的文本。
+
+装好之后，需要 root 的动作在非 root 进程里执行 `sudo -n -- <固定 argv>`。**规则没装/不匹配时**：`sudo` 立刻失败（`-n` 不交互），动作返回 `200` + `ok:false`，`steps[].output` 里保留**原始 stderr**（例如 `sudo: a password is required`），`error` 指向 `enable.privileged`。`GET /api/actions` 里每个需要 root 的动作都带 `privilege` 字段，把三种状态分开：
+
+| `privilege.mode` | 含义 | 行为 |
+| --- | --- | --- |
+| `root` | daemon 本身以 root 运行 | 直接执行，不需要规则 |
+| `rule` | 用户装了提权规则（体检 `sudo-rule` 为 `ok`，或 `warn` 但通道仍能用） | 走 `sudo -n --`；`warn` 时 `privilege.detail` 说明更宽/过期 |
+| `none` | 没有可用的规则 | `available:false`，`blockedReason` 指向 `enable.privileged` |
+
+需要 root 的动作**不可用**时，`blockedReason` 末尾还会带一句「提权状态：进程本身是 root / 已装提权规则（sudo -n）/ 未装提权规则（见动作 enable.privileged）」，三种状态在文本里也能一眼分辨。
+
+**收回授权**就是删掉那个文件：`sudo rm -f /etc/sudoers.d/ai-stationd`（`prepared.revertCommand`）。删掉之后四个需要 root 的动作立刻回到 `available:false` + 「手工执行」的降级行为。
+
+**威胁模型（写清楚，别让这条通道看起来比它实际更强）**：
+
+- **能写 `/etc/sudoers.d/` 的人本来就有 root**（那是 root:root 的目录，写它需要 root 或等价权限）。所以这份片段不是「给用户开了新口子」，而是把「用户本来就能用 root 做的事」收窄成几条固定命令：Debian 系是 `apt-get update` + 三条 `apt-get install -y …`，Arch/Fedora 是三条对应包管理器的装包命令，再加 `systemctl daemon-reload` 与 `systemctl enable --now ai-stationd.service`。
+- 规则生效期间，daemon 这个进程（以及能调用它的人）可以**免密**执行上面这六条。所以：daemon 的 token 与来源门仍然是必要的（§11 前文与 §10 的 `token` 检查），否则「能点按钮的人」= 「能免密跑这六条命令的人」。
+- `apt-get install -y` 本身能从仓库装包，这已经是相当宽的权限（安装一个恶意包等于任意代码执行）。这是「真一键」的代价，所以默认**不安装**、由用户自己决定；不想承担就把文件删掉，回到「给你命令」。
+- daemon 侧仍是固定 `argv` + 固定前缀：没有任何「把用户输入拼进命令」的路径，规则内容也不接受任何调用方输入。
+- 规则文件与 `sudo -n -l` 的核对结果会进体检（第 15 条）；daemon 启动日志会打**期望的 sha256**（能读到文件时同时打实际值），事后 `sha256sum /etc/sudoers.d/ai-stationd` 一比就知道有没有被改过。
 
 ### 装包命令按发行版分派（只认三种）
 读 `/etc/os-release` 的 `ID` 与 `ID_LIKE`：

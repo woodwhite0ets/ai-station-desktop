@@ -6,7 +6,11 @@
 //   - 不走 shell：只用 exec.CommandContext(name, args...)；
 //   - 需要 root 的动作只接受本机回环来源；
 //   - 同一时刻只有一个动作在跑，总预算 300 秒、单步 120 秒、每步只留尾部 8 KiB；
-//   - 每个动作的 verifyCheckId 必须在体检（internal/doctor）的 14 条里，启动即断言。
+//   - 每个动作的 verifyCheckId 必须在体检（internal/doctor）的检查里，启动即断言。
+//
+// 提权：daemon **从不自己提权**。需要 root 的动作在非 root 进程里走
+// `sudo -n -- <固定 argv>`；能不能走取决于用户是否装了一次性授权的那份
+// sudoers 片段（动作 enable.privileged 只生成内容，绝不写 /etc/sudoers.d）。
 //
 // 本包不做任何「调用方影响命令」的事：请求体只允许 {"confirm": true}，
 // 它甚至不会进入规划函数——规划函数只读本机事实（PATH / 配置文件 / os-release）。
@@ -54,6 +58,9 @@ const (
 	// WhenPresent：体检说这项能力具备（ok）才跑得动——注册 systemd 单元属于这一类，
 	// 它消费的是「有没有 systemd」这个前提，而不是「已经做好了」。
 	WhenPresent When = "check-present"
+	// WhenNotOK：只要体检不是 ok 就有意义——生成提权规则属于这一类：
+	// 没装（skip）要生成，装得不对/更宽（warn）也要重新生成，已是 ok 就不用。
+	WhenNotOK When = "check-not-ok"
 )
 
 // Applied 是一步「daemon 自己做的事」的结果。
@@ -63,6 +70,8 @@ const (
 type Applied struct {
 	Output string
 	Secret string
+	// Prepared 只在 enable.privileged 那一步填：准备就绪的 sudoers 片段，交给用户自己安装。
+	Prepared *SudoRule
 }
 
 // Step 是计划里的一步。
@@ -84,7 +93,7 @@ type Plan struct {
 	Blocked string
 }
 
-// Spec 是动作目录里的一项。六个动作的 Spec 全部编译在二进制里。
+// Spec 是动作目录里的一项。七个动作的 Spec 全部编译在二进制里。
 type Spec struct {
 	ID        string
 	Title     string
@@ -120,10 +129,15 @@ type Env struct {
 	LookupUser func() (name, uid, home, group string, err error)
 	// Executable 返回当前二进制的真实路径（单元文件的 ExecStart 用它，不硬编码）。
 	Executable func() (string, error)
-	Rand       io.Reader
-	Now        func() time.Time
+	// Hostname 是 sudoers 片段里主机字段的值（写本机主机名，不写 ALL）。
+	Hostname func() (string, error)
+	Rand     io.Reader
+	Now      func() time.Time
 	// UnitPath 是 enable.autostart 写的单元文件；生产是固定路径，测试可换。
 	UnitPath string
+	// Privilege 是这次调用的提权状态（root / rule / none），由 Service 从体检推导后注入；
+	// 直接调用 Plan 的测试可以留空（= 按 none 处理）。
+	Privilege Privilege
 }
 
 // withDefaults 补齐生产实现（测试只覆盖关心的那几个）。
@@ -148,6 +162,9 @@ func (e Env) withDefaults() Env {
 	}
 	if e.Executable == nil {
 		e.Executable = defaultExecutable
+	}
+	if e.Hostname == nil {
+		e.Hostname = os.Hostname
 	}
 	if e.Rand == nil {
 		e.Rand = defaultRand
@@ -174,6 +191,9 @@ type Action struct {
 	VerifyCheckID   string   `json:"verifyCheckId"`
 	Available       bool     `json:"available"`
 	BlockedReason   string   `json:"blockedReason"`
+	// Privilege 只对 needsRoot 的动作出现，把「凭什么能提权」说清楚：
+	// root（进程本身是 root）/ rule（提权规则已装）/ none（没有规则）。
+	Privilege *PrivilegeView `json:"privilege,omitempty"`
 }
 
 // Running 是正在跑的那个动作；前端据此禁用所有按钮。
@@ -221,6 +241,9 @@ type Result struct {
 	// Secret 只在 set.token 成功时出现一次（明文 token），界面应提示「只显示这一次」。
 	// 不进审计、不进 steps[].output、不进 verify、后续任何接口都不再返回。
 	Secret string `json:"secret,omitempty"`
+	// Prepared 只在 enable.privileged 成功时出现：准备就绪的 sudoers 片段 + 安装/收回命令。
+	// 它不会被自动安装，也不会被写盘。
+	Prepared *SudoRule `json:"prepared,omitempty"`
 }
 
 // Failure 描述一次「没能开始」的请求：Status 直接给 HTTP 状态码，Message/Detail 都是人话。
@@ -238,6 +261,8 @@ type CheckSnapshot struct {
 	Title  string
 	Status string // ok / warn / fail / skip
 	Detail string
+	// Code 是给程序看的细分结论（目前只有 sudo-rule 用：installed / wider / stale / missing）。
+	Code string
 }
 
 // Verifier 是动作目录需要的体检能力。
@@ -248,6 +273,45 @@ type Verifier interface {
 	CheckIDs() []string
 	// Recheck 强制重探一条；cfg 非 nil 时按这份配置跑（刚写盘、daemon 还没重启）。
 	Recheck(id string, cfg *settings.Config) (CheckSnapshot, bool)
+}
+
+// 提权状态（契约 §11）：三种取值就是 GET /api/actions 里 privilege.mode 的全部可能。
+const (
+	PrivilegeRoot = "root" // 进程本身就是 root
+	PrivilegeRule = "rule" // 用户装了一次性提权规则，走 sudo -n --
+	PrivilegeNone = "none" // 没有规则，也只能给出命令
+)
+
+// Privilege 是「凭什么能提权」的结论。
+type Privilege struct {
+	Mode   string
+	Status string // 体检 sudo-rule 的 status（root 模式下固定 ok）
+	Detail string
+}
+
+// PrivilegeView 是 GET /api/actions 里暴露的那一份。
+type PrivilegeView struct {
+	Mode   string `json:"mode"`
+	Detail string `json:"detail"`
+}
+
+// privilegeOf 从「进程 euid + 体检 sudo-rule 结论」推导提权状态。
+//
+// warn 仍然算 rule：规则可能更宽或与当前生成的不同，但 sudo -n 能不能跑不能靠猜，
+// 真跑挂了会在执行时以 ok:false + 原始 stderr 说明（不吞输出）。
+func privilegeOf(euid int, ck CheckSnapshot, found bool) Privilege {
+	if euid == 0 {
+		return Privilege{Mode: PrivilegeRoot, Status: "ok", Detail: "daemon 本身以 root 运行，直接执行，不需要提权规则"}
+	}
+	if !found {
+		return Privilege{Mode: PrivilegeNone, Detail: "体检里没有 sudo-rule 这一项，无法判断提权规则是否可用"}
+	}
+	switch ck.Status {
+	case "ok", "warn":
+		return Privilege{Mode: PrivilegeRule, Status: ck.Status, Detail: ck.Detail}
+	default:
+		return Privilege{Mode: PrivilegeNone, Status: ck.Status, Detail: ck.Detail}
+	}
 }
 
 // Source 是一次请求的来源。
@@ -286,7 +350,7 @@ func (s Source) Explain() string {
 	return "来源 " + addr + " 不是回环地址：会修改系统的动作只接受本机（127.0.0.1 / ::1）请求。请在工作站本机操作。"
 }
 
-// Specs 返回动作目录：v1 就这六个，id 固定（契约 §11 的表格）。
+// Specs 返回动作目录：v1 就这七个，id 固定（契约 §11 的表格）。
 func Specs() []Spec {
 	return []Spec{
 		{
@@ -339,6 +403,16 @@ func Specs() []Spec {
 			Plan:     autostartPlan,
 			Precheck: autostartPrecheck,
 		},
+		{
+			ID: "enable.privileged", Title: "生成提权规则", Group: GroupConfig,
+			Summary: "生成一份精确的 sudoers 片段：用户 sudo 装一次之后，装包与开机自启才能真正一键" +
+				"（daemon 从不自己提权，只请求这一次授权）",
+			// 它只生成内容、不改系统；但内容与授权相关，只让本机触发。
+			LocalOnly:     true,
+			DependsOn:     []string{},
+			VerifyCheckID: "sudo-rule", AvailableWhen: WhenNotOK,
+			Plan: privilegedPlan,
+		},
 	}
 }
 
@@ -383,6 +457,7 @@ func ValidateVerifyIDs(known []string) error {
 
 // view 把 Spec + 本机事实 + 体检结论收成 GET /api/actions 里的一项。
 func (sp Spec) view(env Env, checks map[string]CheckSnapshot) Action {
+	env = env.withDefaults()
 	a := Action{
 		ID: sp.ID, Title: sp.Title, Summary: sp.Summary, Group: sp.Group,
 		NeedsRoot: sp.NeedsRoot, Undoable: sp.Undoable, RequiresRestart: sp.RequiresRestart,
@@ -391,12 +466,24 @@ func (sp Spec) view(env Env, checks map[string]CheckSnapshot) Action {
 	if a.DependsOn == nil {
 		a.DependsOn = []string{}
 	}
+
+	// 提权状态：root / rule / none，三种都要能区分（契约 §11）。
+	sudoCK, hasSudo := checks["sudo-rule"]
+	env.Privilege = privilegeOf(env.Geteuid(), sudoCK, hasSudo)
+	if sp.NeedsRoot {
+		a.Privilege = &PrivilegeView{Mode: env.Privilege.Mode, Detail: env.Privilege.Detail}
+	}
+
 	plan := sp.Plan(env)
 	switch {
 	case plan.Blocked != "":
 		a.Available, a.BlockedReason = false, plan.Blocked
 	case plan.Skip:
 		a.Available, a.BlockedReason = false, plan.SkipReason
+	case sp.NeedsRoot && env.Privilege.Mode == PrivilegeNone:
+		// 没有提权通道就别让按钮亮起来：daemon 从不自己提权。
+		a.Available = false
+		a.BlockedReason = "没有可用的提权规则（" + env.Privilege.Detail + "）：动作 enable.privileged 会给你一条 sudo 命令，装好之后这条才能一键执行"
 	default:
 		ck, ok := checks[sp.VerifyCheckID]
 		switch {
@@ -407,6 +494,11 @@ func (sp Spec) view(env Env, checks map[string]CheckSnapshot) Action {
 			if ck.Status != "ok" {
 				a.Available = false
 				a.BlockedReason = "体检显示「" + ck.Title + "」不满足：" + ck.Detail
+			}
+		case sp.AvailableWhen == WhenNotOK:
+			if ck.Status == "ok" {
+				a.Available = false
+				a.BlockedReason = "体检显示已经就绪，不用再生成：" + ck.Detail
 			}
 		default:
 			switch ck.Status {
@@ -419,5 +511,21 @@ func (sp Spec) view(env Env, checks map[string]CheckSnapshot) Action {
 			}
 		}
 	}
+	// needsRoot 的动作：blockedReason 里也带上「凭什么能提权」，root / 已装规则 / 没装规则
+	// 三种状态一眼可辨（available 时看 privilege 字段）。
+	if sp.NeedsRoot && !a.Available && a.BlockedReason != "" {
+		a.BlockedReason += privilegeSuffix(env.Privilege.Mode)
+	}
 	return a
+}
+
+func privilegeSuffix(mode string) string {
+	switch mode {
+	case PrivilegeRoot:
+		return "；提权状态：进程本身是 root"
+	case PrivilegeRule:
+		return "；提权状态：已装提权规则（sudo -n）"
+	default:
+		return "；提权状态：未装提权规则（见动作 enable.privileged）"
+	}
 }

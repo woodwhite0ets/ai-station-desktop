@@ -6,7 +6,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -116,6 +118,7 @@ func main() {
 	}
 
 	srv := newServer(cfg)
+	logSudoRuleSummary()
 	// 红线 5：每个动作都必须有一条能在体检里查到的依据，否则进程不该起来。
 	if err := srv.acts.SelfCheck(); err != nil {
 		log.Fatalf("动作目录自检失败: %v", err)
@@ -408,11 +411,53 @@ func (s *server) handleTools(w http.ResponseWriter, r *http.Request) {
 // newDoctorChecker 装配体检器：只把工具扫描的**缓存读口**交给它，
 // doctor 因此不会产生子进程（契约 §10）。
 func newDoctorChecker(cfg settings.Config, tools *toolchain.Scanner) *doctor.Checker {
-	probes := doctor.Probes{}
+	probes := doctor.Probes{
+		// 提权规则：应该长什么样由 internal/actions 渲染，能不能用由 `sudo -n -l` 自证。
+		// 这是 doctor 里唯一会跑子进程的一条（只读列举，参数固定）。
+		SudoRule: sudoRuleProbe,
+		SudoList: doctor.DefaultSudoList,
+	}
 	if tools != nil {
 		probes.CachedTools = tools.Cached
 	}
 	return &doctor.Checker{Cfg: cfg, Probes: probes}
+}
+
+// sudoRuleProbe 把 actions 的渲染结果翻成 doctor 要核对的快照。
+func sudoRuleProbe() (doctor.SudoRule, bool) {
+	rule, err := actions.RenderSudoRule(actions.Env{})
+	if err != nil {
+		return doctor.SudoRule{}, false
+	}
+	return doctor.SudoRule{
+		Path:     rule.Path,
+		Content:  rule.Content,
+		SHA256:   rule.SHA256,
+		Commands: rule.Commands,
+		Alias:    actions.SudoAlias,
+	}, true
+}
+
+// logSudoRuleSummary 把「我们期望的 sha256」打进启动日志：事后 sudo sha256sum 一比，
+// 就知道 /etc/sudoers.d/ai-stationd 有没有被人改过。能读到文件时顺带打实际值。
+func logSudoRuleSummary() {
+	rule, err := actions.RenderSudoRule(actions.Env{})
+	if err != nil {
+		log.Printf("提权规则：生成不出来（%v）", err)
+		return
+	}
+	log.Printf("提权规则 %s（%s）期望 sha256=%s，允许 %d 条固定命令", rule.Path, rule.Mode, rule.SHA256, len(rule.Commands))
+	b, readErr := os.ReadFile(rule.Path)
+	if readErr != nil {
+		log.Printf("提权规则：文件当前不可读（%v）——以工作站用户运行时它是 0440 root:root，属正常", readErr)
+		return
+	}
+	actual := sha256.Sum256(b)
+	if hex.EncodeToString(actual[:]) == rule.SHA256 {
+		log.Printf("提权规则：文件实际 sha256 与期望一致")
+		return
+	}
+	log.Printf("提权规则：文件实际 sha256=%x，与期望不一致（被改过，或二进制路径/主机名变了）", actual)
 }
 
 // handleDoctor 返回只读体检结果：只读文件 / /proc / PATH 与工具扫描缓存，
@@ -436,7 +481,7 @@ func (s *server) handleActionRun(w http.ResponseWriter, r *http.Request) {
 	if !actions.Known(id) {
 		writeJSON(w, http.StatusNotFound, map[string]string{
 			"error":  "没有这个动作：" + actions.TruncateForMessage(id),
-			"detail": "动作 id 只认契约 §11 表格里的六个常量，不接受任何其它取值。",
+			"detail": "动作 id 只认契约 §11 表格里的七个常量，不接受任何其它取值。",
 		})
 		return
 	}
@@ -569,7 +614,9 @@ func truncateHeader(v string) string {
 // ---------- 动作目录的体检来源（actions.Verifier） ----------
 
 func snapshotOf(c doctor.Check) actions.CheckSnapshot {
-	return actions.CheckSnapshot{ID: c.ID, Title: c.Title, Status: string(c.Status), Detail: c.Detail}
+	return actions.CheckSnapshot{
+		ID: c.ID, Title: c.Title, Status: string(c.Status), Detail: c.Detail, Code: c.Code,
+	}
 }
 
 // Snapshots 返回缓存的体检结论：目录接口不为它重新探测。
