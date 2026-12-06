@@ -28,6 +28,9 @@ const ICON_MAP: Record<string, typeof Terminal> = {
 
 const PROBE_TO_DOT: Record<LinkProbe, DotState> = { ok: 'ok', fail: 'fail', skip: 'skip' }
 
+// 一个分组先摆 8 张，再多就折叠——启动台是「常用入口」，不是资源清单
+const GROUP_LIMIT = 8
+
 export function openExternal(url: string) {
   // Tauri 2 外壳走原生 opener；纯 Web 预览回退新标签页（见 lib/tauri.ts）。
   void openExternalUrl(url)
@@ -63,6 +66,7 @@ export function QuickLinks({
   stationHost: string
 }) {
   const [hint, setHint] = useState<string | null>(null)
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   const emptyGroup = (): LinksFile => ({
     groups: [{ id: 'local', title: '本机入口', items: [] }],
   })
@@ -72,21 +76,25 @@ export function QuickLinks({
     const base = links.groups.length > 0 ? links : emptyGroup()
     const existing = new Set(base.groups.flatMap((g) => g.items.map((it) => it.url)))
     const host = stationHost || 'localhost'
+    // 一个服务一张卡：多个端口时选一个网页端口，别把 nginx 的 8 个端口都列出来
+    const preferred = [443, 80, 3000, 8080, 8000, 5000, 5173]
     const proposals: LinkItem[] = []
+    const seenUrl = new Set(existing)
     for (const svc of services) {
-      for (const port of svc.ports) {
-        // 443/80 走标准端口，别生成 http://host:443 这种看着就不对的地址
-        const url =
-          port === 443 ? `https://${host}` : port === 80 ? `http://${host}` : `http://${host}:${port}`
-        if (existing.has(url)) continue
-        proposals.push({
-          id: `${svc.id}-${port}`,
-          name: svc.id,
-          url,
-          icon: guessIcon(svc),
-          desc: `${svc.desc || svc.unit || '本机服务'} · 端口 ${port}`,
-        })
-      }
+      const ports = [...new Set(svc.ports)]
+      if (ports.length === 0) continue
+      const port = preferred.find((p) => ports.includes(p)) ?? ports[0]
+      const url =
+        port === 443 ? `https://${host}` : port === 80 ? `http://${host}` : `http://${host}:${port}`
+      if (seenUrl.has(url)) continue
+      seenUrl.add(url)
+      proposals.push({
+        id: svc.id,
+        name: svc.id,
+        url,
+        icon: guessIcon(svc),
+        desc: `${svc.desc || svc.unit || '本机服务'} · 端口 ${port}`,
+      })
     }
     if (proposals.length === 0) {
       setHint('服务清单里还没有带端口的服务，先手动添加一个。')
@@ -295,7 +303,7 @@ export function QuickLinks({
             ) : null}
 
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
-              {group.items.map((item, index) => {
+              {(expanded[group.id] ? group.items : group.items.slice(0, GROUP_LIMIT)).map((item, index) => {
                 const Icon = ICON_MAP[item.icon ?? 'link'] ?? Link2
                 const probe = probes[item.id] ?? 'skip'
                 const isDragTarget = dragOver === `${group.id}:${index}`
@@ -328,7 +336,7 @@ export function QuickLinks({
                         if (!editing && canOpen) openExternal(item.url)
                       }}
                       draggable={false}
-                      className="scan-line relative block px-3 py-3"
+                      className="scan-line relative block px-3 py-2.5"
                       title={item.url}
                     >
                       <div className="flex items-start justify-between gap-2">
@@ -343,7 +351,7 @@ export function QuickLinks({
                           title={probe === 'ok' ? '探活通过' : probe === 'fail' ? '探活失败' : '未探活'}
                         />
                       </div>
-                      <p className="mt-1.5 line-clamp-2 min-h-[2.6em] text-[11.5px] leading-[1.55] text-faint">
+                      <p className="mt-1 line-clamp-1 text-[11.5px] leading-[1.5] text-faint" title={item.desc ?? ''}>
                         {item.desc ?? item.url.replace(/^https?:\/\//, '')}
                       </p>
                       <div className="mt-2 flex items-center justify-between">
@@ -380,9 +388,21 @@ export function QuickLinks({
                 )
               })}
 
+              {!editing && group.items.length > GROUP_LIMIT ? (
+                <button
+                  onClick={() => setExpanded((e) => ({ ...e, [group.id]: !e[group.id] }))}
+                  className="hatch flex min-h-[76px] flex-col items-center justify-center gap-1 border border-dashed border-line-2 text-[12px] text-faint hover:border-line-3 hover:text-ink"
+                >
+                  {expanded[group.id] ? '收起' : `还有 ${group.items.length - GROUP_LIMIT} 个`}
+                  <span className="mono text-[10px] text-line-3">
+                    {expanded[group.id] ? '只显示常用' : '展开全部'}
+                  </span>
+                </button>
+              ) : null}
+
               {editing ? (
                 <button
-                  className="hatch flex min-h-[92px] items-center justify-center gap-1.5 border border-dashed border-line-2 text-[12px] text-faint hover:border-line-3 hover:text-ink"
+                  className="hatch flex min-h-[76px] items-center justify-center gap-1.5 border border-dashed border-line-2 text-[12px] text-faint hover:border-line-3 hover:text-ink"
                   onClick={() => setDraft({ id: '', groupId: group.id, name: '', url: '', icon: 'link' })}
                 >
                   <Plus size={12} /> 添加到「{group.title}」

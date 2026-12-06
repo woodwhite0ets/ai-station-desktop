@@ -92,18 +92,21 @@ export function SetupWizard({ onFinish }: { onFinish: () => void }) {
     return window.location.hostname
   }, [mode, customUrl])
 
-  const candidates = useMemo(
-    () =>
-      services.flatMap((svc) =>
-        svc.ports.map((port) => ({
-          key: `${svc.id}:${port}`,
-          svc,
-          port,
-          url: urlFor(host || 'localhost', port),
-        })),
-      ),
-    [services, host],
-  )
+  // 一个服务只给一张卡：优先 443/80/3000/8080 这类网页端口，避免 nginx 开 8 个端口
+  // 就在启动台上出 8 张卡。
+  const candidates = useMemo(() => {
+    const preferred = [443, 80, 3000, 8080, 8000, 5000, 5173]
+    const seen = new Set<string>()
+    return services.flatMap((svc) => {
+      const ports = [...new Set(svc.ports)]
+      if (ports.length === 0) return []
+      const port = preferred.find((p) => ports.includes(p)) ?? ports[0]
+      const url = urlFor(host || 'localhost', port)
+      if (seen.has(url)) return []
+      seen.add(url)
+      return [{ key: `${svc.id}:${port}`, svc, port, url }]
+    })
+  }, [services, host])
 
   const settingsForUse = (): Settings => ({
     baseUrl: mode === 'same-origin' ? '' : customUrl.trim(),
