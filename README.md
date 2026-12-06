@@ -11,8 +11,9 @@
 `ai-stationd`（控制面）+ `orca`（工作台 host）+ `magpie`（模型网关）+ `openviking`（知识库）；
 `ai-stationd stack status` 如实报每个组件现在装没装。
 
-**一句实话**：这四件里能自动装配的是 `ai-stationd` 与 `openviking`；`orca` 与 `magpie` 由各自官方渠道安装
-（Orca 桌面客户端自带 `orca-ide`，magpie 是单二进制），本产品只负责探测它们是否在位、以及把它们接起来。
+**一句实话**：默认档四件**全部可以从公开渠道自动装配**——控制面与本产品（GitHub Release 的
+`ai-stationd` 静态二进制）、Orca 工作台（`stablyai/orca` 的 server tarball）、Magpie 网关
+（`yetone/magpie` 的 linux 二进制）、知识库（`uv tool install openviking`）。
 **想在本机跑模型**不是默认路径：那要 `--stack models`（Ollama / Qdrant / LiteLLM / Open WebUI），需要 GPU 或够用的内存；
 另有 `expose`（Caddy 反代 + HTTPS）与 `backup`（restic）两个加项档。
 配方是数据不是脚本（installer 七种枚举，仍无 shell 字符串，包名走白名单形状校验），怎么搭配见

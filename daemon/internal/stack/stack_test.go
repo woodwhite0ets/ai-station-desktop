@@ -67,13 +67,15 @@ func TestBuiltinLoadsAndPlans(t *testing.T) {
 			t.Fatalf("%s 不在 orca 档里，不该被计划拉进来：%v", id, pos)
 		}
 	}
-	// 默认档里 orca / magpie 只能人工，openviking 走 uv tool
+	// 默认档四件都能从公开渠道自动装：orca / magpie 走 release-binary，openviking 走 uv tool
 	manual := map[string]bool{}
 	for _, s := range plan.Steps {
 		manual[s.ID] = s.Manual
 	}
-	if !manual["orca"] || !manual["magpie"] || manual["openviking"] {
-		t.Fatalf("人工标记不对（orca/magpie 人工，openviking 可自动）：%v", manual)
+	for _, id := range []string{"orca", "magpie", "openviking"} {
+		if manual[id] {
+			t.Fatalf("%s 有公开的发布资产，不该标成人工：%+v", id, manual)
+		}
 	}
 }
 
@@ -527,28 +529,26 @@ func TestUserRecipesCannotUseCommandChecks(t *testing.T) {
 }
 
 // TestManualShowsBothDocAndWhy 守住 manual 的两个信息都不能丢：doc 是去哪装，
-// why 是为什么人工 / 装完怎么起（orca 的 `orca-ide serve --port 6768` 就写在 why 里）。
+// why 是为什么人工 / 装完怎么起。默认档四件现在都能自动装，所以用配方夹具钉这条。
 func TestManualShowsBothDocAndWhy(t *testing.T) {
-	set, err := Load()
-	if err != nil {
-		t.Fatalf("加载失败：%v", err)
-	}
-	got := DescribeInstall(set.Recipes["orca"].Install)
-	if !strings.Contains(got, "orca-ide serve --port 6768") {
-		t.Fatalf("装完怎么起必须出现（why 不能被 doc 盖掉）：%s", got)
-	}
-	if !strings.Contains(got, "https://github.com/stablyai/orca") {
-		t.Fatalf("出处（doc）也要在：%s", got)
-	}
-
 	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "both.json"), `{"schemaVersion":1,"id":"both","title":"t","kind":"user","detect":{"binary":"c"},
+	  "install":[{"installer":"manual","doc":"https://example.com/get","why":"上游没有无人值守方式；装完跑 both serve --port 9000"}],
+	  "verify":[{"kind":"tcp","port":3}]}`)
 	writeFile(t, filepath.Join(dir, "onlydoc.json"), `{"schemaVersion":1,"id":"onlydoc","title":"t","kind":"user","detect":{"binary":"a"},
 	  "install":[{"installer":"manual","doc":"https://example.com/install"}],"verify":[{"kind":"tcp","port":1}]}`)
 	writeFile(t, filepath.Join(dir, "onlywhy.json"), `{"schemaVersion":1,"id":"onlywhy","title":"t","kind":"user","detect":{"binary":"b"},
 	  "install":[{"installer":"manual","why":"没有无人值守方式"}],"verify":[{"kind":"tcp","port":2}]}`)
-	set, err = Load(dir)
+	set, err := Load(dir)
 	if err != nil {
 		t.Fatalf("加载失败：%v", err)
+	}
+	got := DescribeInstall(set.Recipes["both"].Install)
+	if !strings.Contains(got, "both serve --port 9000") {
+		t.Fatalf("装完怎么起必须出现（why 不能被 doc 盖掉）：%s", got)
+	}
+	if !strings.Contains(got, "https://example.com/get") {
+		t.Fatalf("出处（doc）也要在：%s", got)
 	}
 	if got := DescribeInstall(set.Recipes["onlydoc"].Install); !strings.Contains(got, "https://example.com/install") {
 		t.Fatalf("只有 doc 时要显示 doc：%s", got)
@@ -698,9 +698,14 @@ func TestPlanTextMentionsManualAndNoExecution(t *testing.T) {
 			t.Fatalf("计划里缺组件 %s", id)
 		}
 	}
-	// 默认档里 orca / magpie 只能人工，计划必须明说（用户不能以为四件都能一键装）
-	if !strings.Contains(text, "人工") {
-		t.Fatalf("计划里要标出人工安装的组件：%s", text)
+	// 默认档四件都能自动装（orca / magpie 是公开 GitHub release），计划里不该再出现「人工」
+	if strings.Contains(text, "人工") {
+		t.Fatalf("四件都能自动装，计划里不该有「人工」：%s", text)
+	}
+	for _, want := range []string{"release 二进制 stablyai/orca", "release 二进制 yetone/magpie", "uv tool install openviking"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("计划里缺安装方式 %q：%s", want, text)
+		}
 	}
 	for _, id := range []string{"ollama", "qdrant", "open-webui"} {
 		if strings.Contains(text, id) {
@@ -768,11 +773,34 @@ func TestBuiltinStacksMatchDirection(t *testing.T) {
 		}
 	}
 
-	// 安装方式：orca / magpie 只能人工，openviking 唯一能自动装
-	for _, id := range []string{"orca", "magpie"} {
-		if !allManual(set.Recipes[id].Install) {
-			t.Fatalf("%s 没有公开的无人值守方式，必须如实标 manual：%+v", id, set.Recipes[id].Install)
+	// 安装方式：orca / magpie 走公开 release（带 sha256 校验），openviking 走 uv-tool
+	for _, c := range []struct {
+		id, repo, asset, checksum string
+	}{
+		{id: "orca", repo: "stablyai/orca", asset: "orca-server-linux-{arch}.tar.gz", checksum: "orca-server-sha256sums.txt"},
+		{id: "magpie", repo: "yetone/magpie", asset: "magpie-cli-linux-{arch}", checksum: "SHA256SUMS"},
+	} {
+		steps := set.Recipes[c.id].Install
+		if len(steps) != 1 || steps[0].Installer != InstallerReleaseBinary {
+			t.Fatalf("%s 应走 release-binary：%+v", c.id, steps)
 		}
+		s := steps[0]
+		if s.Repo != c.repo || s.Asset != c.asset || s.SHA256Asset != c.checksum {
+			t.Fatalf("%s 的 repo/asset/sha256Asset 不对：%+v", c.id, s)
+		}
+		if s.ArchMap["amd64"] == "" || s.ArchMap["arm64"] == "" {
+			t.Fatalf("%s 的 archMap 必须覆盖双架构：%+v", c.id, s.ArchMap)
+		}
+		if allManual(steps) {
+			t.Fatalf("%s 能被无人值守安装，不该算人工", c.id)
+		}
+	}
+	// tar 里的可执行文件与解包方式必须写进 notes（版本号顶层目录的坑不能只记在 PR 里）
+	if !strings.Contains(set.Recipes["orca"].Install[0].Notes, "strip-components") {
+		t.Fatalf("orca 的顶层目录带版本号，notes 必须写清解包要剥一层：%+v", set.Recipes["orca"].Install[0])
+	}
+	if set.Recipes["magpie"].Install[0].Format != "bin" {
+		t.Fatalf("magpie 是裸二进制，format 应为 bin：%+v", set.Recipes["magpie"].Install[0])
 	}
 	ov := set.Recipes["openviking"].Install
 	if len(ov) != 1 || ov[0].Installer != InstallerUVTool || ov[0].Package != "openviking" {

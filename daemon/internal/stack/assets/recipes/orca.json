@@ -3,22 +3,28 @@
   "id": "orca",
   "title": "Orca 工作台（host）",
   "kind": "user",
-  "desc": "常开站的工作台：仓库、worktree、终端和 agent 会话都在 host 上，Windows 客户端只是 UI。orca 档的主轴组件；它由 Orca 官方客户端提供，本产品只负责探测与接线。",
+  "desc": "常开站的工作台：仓库、worktree、终端和 agent 会话都在 host 上，Windows 客户端只是 UI。orca 档的主轴组件，装的是 stablyai/orca 发布的 server-only tarball。",
   "requiresRoot": false,
-  "sizeMB": 610,
+  "sizeMB": 178,
   "ports": [6768],
   "dependsOn": ["ai-stationd"],
   "detect": {
     "binary": "orca-ide",
-    "binaries": ["/opt/Orca/resources/bin/orca-ide", "/usr/bin/orca-ide", "~/.local/bin/orca-ide"],
+    "binaries": ["~/.local/bin/orca-ide", "/opt/Orca/resources/bin/orca-ide", "/usr/bin/orca-ide"],
     "port": 6768,
     "versionArgs": ["--version"]
   },
   "install": [
     {
-      "installer": "manual",
-      "doc": "https://github.com/stablyai/orca",
-      "why": "上游没有公开的无人值守安装方式：装 Orca 官方客户端后自带 orca-ide（桌面端把宿主二进制放在自己的 resources/bin 下），再 `orca-ide serve --port 6768`（或用它的配对流程）把 host 起起来。"
+      "installer": "release-binary",
+      "repo": "stablyai/orca",
+      "asset": "orca-server-linux-{arch}.tar.gz",
+      "archMap": { "amd64": "x64", "arm64": "arm64" },
+      "sha256Asset": "orca-server-sha256sums.txt",
+      "format": "tar.gz",
+      "extractTo": "~/.local/opt/orca",
+      "link": "~/.local/bin/orca-ide",
+      "notes": "实测 v1.4.292（ubuntu:24.04 容器）：tarball 里只有唯一顶层目录 orca-server-1.4.292-linux-x64/，可执行文件是它下面的 bin/orca-ide（524 B 启动器，按自身位置定位同级的 runtimes/node 与 orcad/），所以解包要剥掉那层顶层目录（--strip-components=1），落到 ~/.local/opt/orca/{bin,orcad,out,runtimes}；解完 178 MB（含自带 node 24 运行时）。link 指向包内 bin/orca-ide：启动器会 readlink -f 自己，经符号链接也能找到正确的根。"
     }
   ],
   "verify": [
@@ -33,9 +39,9 @@
       "bodyContains": "Orca Web"
     }
   ],
-  "notes": "桌面客户端另算：本机参照是 /opt/Orca（约 610 MB）+ PATH 上的 orca-ide 符号链接，宿主端口 6768。注册成 user 级 unit 依赖上游的配对流程，本产品不替它写 unit。",
+  "notes": "两个来源都认：tarball 装到 ~/.local/opt/orca（本配方的路径），Orca 桌面客户端自带的那份在 /opt/Orca/resources/bin/orca-ide，detect 里都列。安装只要用户权限（不碰 /opt 与 /usr/local），所以 requiresRoot=false；host 端口 6768。",
   "uninstall": {
-    "installer": "manual",
-    "why": "由 Orca 官方客户端安装，卸载请走客户端自己的卸载器；本产品不删别人的目录。"
+    "installer": "paths",
+    "paths": ["~/.local/opt/orca", "~/.local/bin/orca-ide"]
   }
 }

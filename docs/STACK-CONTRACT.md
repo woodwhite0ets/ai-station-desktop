@@ -27,17 +27,18 @@ AI Station 现在的边界是「只读观测 + 白名单动作」：装完只得
 产品默认档是 `recipes/stacks/orca.json`（`--stack orca`，也是不传参数时的默认）。
 三件套一条线：**工作台 + 模型网关 + 知识库**，再加本产品自己的控制面。
 
-| # | 组件 | 角色 | 形态 | 端口 | 一句话 |
+| # | 组件 | 角色 | 形态 | 端口 | 从哪装 |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `ai-stationd` | 必需 | system | 7777 | 本控制面：探活、日志、体检、入口 |
-| 2 | `orca` | 必需 | user | 6768 | 工作台 host：仓库 / worktree / 终端 / agent 会话 |
-| 3 | `magpie` | 必需 | user | 3430 | 模型网关：客户端只认一个地址，知识库 embedding 也走它 |
-| 4 | `openviking` | 必需 | user | 1933 | 知识库 / 上下文库：文档、会话结论、项目决策都在这里 |
+| 1 | `ai-stationd` | 必需 | system | 7777 | 本控制面：GitHub Release 静态二进制 |
+| 2 | `orca` | 必需 | user | 6768 | 工作台 host：`stablyai/orca` 的 `orca-server-linux-{arch}.tar.gz`（带 sha256） |
+| 3 | `magpie` | 必需 | user | 3430 | 模型网关：`yetone/magpie` 的 `magpie-cli-linux-{arch}` 静态二进制（带 sha256） |
+| 4 | `openviking` | 必需 | user | 1933 | 知识库：`uv tool install openviking` |
 
-**一句实话**：默认档四个组件里，**能自动装配的是 `ai-stationd` 与 `openviking`**；
-`orca` 与 `magpie` 由各自的官方渠道安装（Orca 桌面客户端自带 `orca-ide`；magpie 是单二进制），
-本产品只负责探测它们是否在位、以及把它们接起来。plan 里这两个组件标成「人工」，
-不要以为四件都能一键装。
+**一句实话**：默认档四件**全部可以从公开渠道自动装配**：控制面与本产品（GitHub Release 的
+`ai-stationd` 静态二进制）、Orca 工作台（`stablyai/orca` 的 server tarball）、Magpie 网关
+（`yetone/magpie` 的 linux 二进制）、知识库（`uv tool install openviking`）。没有「只能人工」的组件。
+
+两处资产选择是实测定的，不是照名字猜的：magpie 取 `magpie-cli-linux-{arch}`（静态 Go，空容器里直接能跑、`magpie web --gateway` 就是无桌面网关），不是 GUI 版 `magpie-linux-{arch}`（实测缺 wayland/glib 起不来）；orca 取 server-only 的 `orca-server-linux-{arch}.tar.gz`，不带桌面端那套 .deb/.AppImage。
 
 **想在本机跑模型**不是默认路径：那要 `--stack models`（Ollama / Qdrant / LiteLLM / Open WebUI），
 需要 GPU 或够用的内存。其余两个加项档：`expose`（Caddy 反代 + HTTPS）、`backup`（restic）。
@@ -127,6 +128,17 @@ daemon **进程自己的** PATH 找。把 `~/.local/bin` 从 PATH 去掉，同�
 `format` 只能是 `bin` / `tar.gz` / `tar.zst` / `tar.xz`。`{arch}` 按 `archMap` 映射
 （Orca 用 `x64`、Ollama 用 `amd64`、Qdrant 用 `x86_64` —— 各家命名不统一，映射写在配方里）。
 
+`release-binary` 的三条细则（都是实测出来的，不是约定俗成）：
+
+- **`~` 会展开**：`extractTo` / `link` / `uninstall.paths` 里的 `~/…` 按**安装目标用户**的 HOME 展开。
+  例：orca 装到 `~/.local/opt/orca` + `~/.local/bin/orca-ide`；magpie 只给 `link: ~/.local/bin/magpie`。
+- **tarball 的唯一顶层目录要剥掉**：`orca-server-linux-{arch}.tar.gz` 里只有一个
+  `orca-server-<版本>-linux-<arch>/`，里面才是 `bin/orca-ide`、`orcad/`、`runtimes/`。含版本号的顶层目录不能进 `link`
+  （一升级就断），所以执行器解 tar 时要 `--strip-components=1`，解到 `extractTo`（例：`~/.local/opt/orca/bin/orca-ide`）。
+  `link` 写解包后**可执行文件的绝对路径**（放在 PATH 上）；包内相对路径（例：`bin/orca-ide`）写进 `notes`。
+- **`sha256Asset` 是校验和文件名**，文件里那一行的文件名必须与 `asset` 对得上（orca：`orca-server-sha256sums.txt`；
+  magpie：`SHA256SUMS`）。上游没提供校验和就留空，并在 `notes` 里写「上游未提供校验和」——不能假装有。
+
 ### 2.4 `verify`：装配完成的定义
 
 **「命令返回 0」不算完成，验收过了才算。** 判据三种：
@@ -205,3 +217,13 @@ ai-stationd stack status [--stack orca] [--recipes DIR] [--json]
 | **M7** | 桌面端「装配」页：选档 → plan 预览 → 复制那条 sudo 命令 → 回来刷状态 | 界面能跑完一次真实装配 |
 
 M6 / M7 的具体参数不在本文件里写死：`apply` 的 CLI 形状、日志位置、审计字段，等 M6 提案时再定。
+
+### M6 待定项（现在只记录，不实现）
+
+1. **`service` 块**：配方现在只描述「怎么装」，没有描述「怎么让它作为服务跑起来」——
+   `orca-serve` / `magpie` / `openviking` 在本机都是 systemd **user** unit。M6 需定义
+   `{ unit, exec, args, env, enable }`，由 `apply` 生成 `~/.config/systemd/user/<unit>.service`
+   并 `systemctl --user enable --now`。没有这一块，「装好了」和「跑起来了」是两件事。
+2. **`uv` / `npm` 前提检查**：`uv-tool` / `npm-global` 现在只有文档承诺「前提缺失就报缺失」，
+   M6 要先探测 `uv` / `npm` 再执行，且**不替用户装**它们。
+3. **卸载动词映射**：`uv tool uninstall` / `npm rm -g` 只在文档里，M6 的 `DescribeUninstall` 要跟着落地。
