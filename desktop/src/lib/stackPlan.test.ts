@@ -96,14 +96,15 @@ test('状态点语义：在位正常色；缺失的必需项告警色；缺失�
   assert.equal(statusDotFor(component({ present: false, role: 'dependency' })), 'skip')
 })
 
-test('三种验收判据各有一句人话，不认识的 kind 如实说', () => {
-  for (const kind of ['tcp', 'http', 'command']) {
+test('四种验收判据各有一句人话，不认识的 kind 如实说', () => {
+  for (const kind of ['tcp', 'http', 'command', 'path']) {
     const hint = verifyKindHint(kind)
     assert.ok(hint.label.length > 0 && hint.how.length > 0, `${kind} 缺说明`)
   }
   assert.match(verifyKindHint('tcp').label, /端口/)
   assert.match(verifyKindHint('http').label, /接口/)
   assert.match(verifyKindHint('command').label, /命令/)
+  assert.match(verifyKindHint('path').label, /目录/)
   assert.match(verifyKindHint('telepathy').label, /不认识/)
 })
 
@@ -111,6 +112,7 @@ test('计划里的判据行按前缀认出类型，认不出就标 other（不�
   assert.equal(verifyKindFromLine('tcp 127.0.0.1:7777 可连'), 'tcp')
   assert.equal(verifyKindFromLine('http GET http://127.0.0.1:7777/api/health → 200'), 'http')
   assert.equal(verifyKindFromLine('命令 restic version 退出码 0'), 'command')
+  assert.equal(verifyKindFromLine('目录 ~/ai-workstation/kb 存在且可读'), 'path')
   assert.equal(verifyKindFromLine('随便一句'), 'other')
 })
 

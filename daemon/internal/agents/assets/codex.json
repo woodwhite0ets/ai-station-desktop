@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "codex",
+  "title": "Codex CLI",
+  "desc": "OpenAI 的 CLI。它读 ~/.codex/config.toml 里的 model_provider / openai_base_url，接线是 TOML 合并，不是改环境变量。",
+  "detect": { "binary": "codex", "binaries": ["/usr/local/bin/codex", "~/.local/bin/codex"] },
+  "configure": {
+    "format": "toml-merge",
+    "path": "~/.codex/config.toml",
+    "set": {
+      "openai_base_url": "{{gateway.baseUrl}}/backend-api/codex",
+      "model_provider": "magpie"
+    }
+  },
+  "verify": [ { "kind": "command", "argv": ["codex", "--version"], "expectExit": 0 } ],
+  "notes": "Codex 的 base_url 要带 /backend-api/codex 子路径，所以值里占位符后面还接了字面量；model_provider 只是给这段配置起个名字，不指向具体上游。config.toml 里原有的注释与顺序保持不动。"
+}

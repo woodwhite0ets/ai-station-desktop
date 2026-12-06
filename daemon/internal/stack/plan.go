@@ -4,34 +4,39 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"ai-station-desktop/daemon/internal/agents"
 )
 
 // Plan 是一次装配的计划：有序步骤 + 人可读的代价（体积、端口、权限）。
 // 计划是纯数据计算结果——生成它不会碰系统。
 type Plan struct {
-	Stack   string     `json:"stack"`
-	Title   string     `json:"title"`
-	Desc    string     `json:"desc"`
-	Steps   []PlanStep `json:"steps"`
-	SizeMB  int        `json:"sizeMB"`
-	Sources []string   `json:"-"`
+	Stack string     `json:"stack"`
+	Title string     `json:"title"`
+	Desc  string     `json:"desc"`
+	Steps []PlanStep `json:"steps"`
+	// Agents 是尾部独立的「配置」区块：把 agent 接到网关，不是安装步。
+	Agents  []agents.PlanStep `json:"agents"`
+	SizeMB  int               `json:"sizeMB"`
+	Sources []string          `json:"-"`
 }
 
 // PlanStep 是计划里的一步。
 type PlanStep struct {
-	Order        int      `json:"order"`
-	ID           string   `json:"id"`
-	Title        string   `json:"title"`
-	Role         string   `json:"role"`
-	Kind         string   `json:"kind"`
-	RequiresRoot bool     `json:"requiresRoot"`
-	SizeMB       int      `json:"sizeMB"`
-	Ports        []int    `json:"ports"`
-	DependsOn    []string `json:"dependsOn"`
-	Installer    string   `json:"installer"`
-	Manual       bool     `json:"manual"`
-	Verify       []string `json:"verify"`
-	Notes        string   `json:"notes"`
+	Order        int          `json:"order"`
+	ID           string       `json:"id"`
+	Title        string       `json:"title"`
+	Role         string       `json:"role"`
+	Kind         string       `json:"kind"`
+	RequiresRoot bool         `json:"requiresRoot"`
+	SizeMB       int          `json:"sizeMB"`
+	Ports        []int        `json:"ports"`
+	DependsOn    []string     `json:"dependsOn"`
+	Installer    string       `json:"installer"`
+	Manual       bool         `json:"manual"`
+	Service      *ServiceSpec `json:"service,omitempty"`
+	Verify       []string     `json:"verify"`
+	Notes        string       `json:"notes"`
 }
 
 // BuildPlan 把档位展开成有序计划。
@@ -109,6 +114,7 @@ func (s *Set) BuildPlan(stackID string) (*Plan, error) {
 			DependsOn:    r.DependsOn,
 			Installer:    DescribeInstall(r.Install),
 			Manual:       allManual(r.Install),
+			Service:      r.Service,
 			Verify:       DescribeVerify(r.Verify),
 			Notes:        r.Notes,
 		}
@@ -155,7 +161,7 @@ func DescribeInstall(steps []Step) string {
 		case InstallerNpmGlobal:
 			parts = append(parts, "npm i -g "+st.Package)
 		case InstallerPaths:
-			parts = append(parts, "删除路径 "+strings.Join(st.Paths, " "))
+			parts = append(parts, "建目录 "+strings.Join(st.Paths, " "))
 		case InstallerManual:
 			// doc（去哪装）与 why（为什么人工 / 装完怎么起）是两个信息，不能互相
 			// 覆盖：用户需要的是可操作的下一步，而不是一个链接。
@@ -189,6 +195,8 @@ func DescribeVerify(checks []Check) []string {
 			out = append(out, s)
 		case "command":
 			out = append(out, "命令 "+strings.Join(c.Argv, " ")+" 退出码 0")
+		case "path":
+			out = append(out, "目录 "+c.Path+" 存在且可读")
 		default:
 			out = append(out, c.Kind)
 		}

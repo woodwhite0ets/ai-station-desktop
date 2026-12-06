@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"ai-station-desktop/daemon/internal/agents"
 )
 
 // RunCLI 处理 `ai-stationd stack <子命令>`。
@@ -49,6 +51,7 @@ func usage(w io.Writer) {
 公共选项：
   --stack <id>       档位 id（默认 orca）
   --recipes <dir>    追加一个配方目录（可重复，同 id 覆盖内置；用来搭配第三方项目）
+  --agents <dir>     追加一个 agent 配置目录（可重复；plan 尾部的「配置」区块读它）
   --json             输出 JSON
 
 示例：
@@ -61,6 +64,7 @@ func usage(w io.Writer) {
 type commonFlags struct {
 	stack   string
 	recipes multiFlag
+	agents  multiFlag
 	asJSON  bool
 }
 
@@ -78,6 +82,7 @@ func parseCommon(name string, args []string, stderr io.Writer) (*commonFlags, bo
 	fs.SetOutput(stderr)
 	fs.StringVar(&cf.stack, "stack", DefaultStackID, "档位 id")
 	fs.Var(&cf.recipes, "recipes", "追加的配方目录（可重复）")
+	fs.Var(&cf.agents, "agents", "追加的 agent 配置目录（可重复）")
 	fs.BoolVar(&cf.asJSON, "json", false, "输出 JSON")
 	if err := fs.Parse(args); err != nil {
 		return nil, false
@@ -85,6 +90,9 @@ func parseCommon(name string, args []string, stderr io.Writer) (*commonFlags, bo
 	// 环境变量也能指配方目录：装在系统里的 daemon 不方便每次带 --recipes
 	if env := strings.TrimSpace(os.Getenv("AI_STATION_RECIPES")); env != "" {
 		cf.recipes = append(cf.recipes, env)
+	}
+	if env := strings.TrimSpace(os.Getenv("AI_STATION_AGENTS")); env != "" {
+		cf.agents = append(cf.agents, env)
 	}
 	return cf, true
 }
@@ -147,6 +155,13 @@ func runPlan(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
+	// agent 接线是「配置」而不是「安装」：本版只把形状列进计划，不写任何文件。
+	agentSet, err := agents.Load(cf.agents...)
+	if err != nil {
+		fmt.Fprintf(stderr, "agent 配置有问题：%v\n", err)
+		return 1
+	}
+	plan.Agents = agentSet.PlanSteps()
 	if cf.asJSON {
 		return writeJSON(stdout, stderr, plan)
 	}
@@ -186,13 +201,51 @@ func printPlan(w io.Writer, plan *Plan) {
 		if len(s.DependsOn) > 0 {
 			fmt.Fprintf(w, "   依赖 : %s\n", strings.Join(s.DependsOn, "、"))
 		}
+		if s.Service != nil {
+			fmt.Fprintf(w, "   运行 : %s\n", describeService(s.Service))
+		}
 		fmt.Fprintf(w, "   验收 : %s\n", strings.Join(s.Verify, " · "))
 		if s.Notes != "" {
 			fmt.Fprintf(w, "   备注 : %s\n", s.Notes)
 		}
 		fmt.Fprintln(w)
 	}
-	fmt.Fprintln(w, "这是计划，不是执行：本版没有任何改动系统的动作（执行器在 M6）。")
+	if len(plan.Agents) > 0 {
+		fmt.Fprintf(w, "配置（把本机已装的 agent 接到网关，共 %d 份）\n", len(plan.Agents))
+		fmt.Fprintln(w, "  这些不是安装步：agent 由你自己的渠道装，装配只负责接线；写入在 M6，key 一律打码。")
+		for _, a := range plan.Agents {
+			fmt.Fprintf(w, "  %d. %s —— %s  [%s · %s]\n", a.Order, a.ID, a.Title, a.Format, a.Path)
+			keys := make([]string, 0, len(a.Keys))
+			for _, kv := range a.Keys {
+				keys = append(keys, kv.Key+" = "+kv.Value)
+			}
+			fmt.Fprintf(w, "     键 : %s\n", strings.Join(keys, " · "))
+		}
+		fmt.Fprintln(w)
+	}
+	fmt.Fprintln(w, "这是计划，不是执行：本版没有任何改动系统的动作（安装与接线都在 M6）。")
+}
+
+// describeService 把 service 块压成一行人话。env 里只报 PATH 是否显式写：
+// 别的环境变量可能带 key（例如 MAGPIE_WEB_KEY），不进终端。
+func describeService(svc *ServiceSpec) string {
+	if svc.Manager == ServiceNone {
+		return "不需要服务管理器（容器自带 restart 策略）"
+	}
+	line := svc.Manager + " " + svc.Unit
+	if svc.Exec != "" {
+		line += " ← " + svc.Exec
+		if len(svc.Args) > 0 {
+			line += " " + strings.Join(svc.Args, " ")
+		}
+	}
+	if svc.Env["PATH"] != "" {
+		line += "（env.PATH 已显式写）"
+	}
+	if svc.Enable {
+		line += " · enable --now"
+	}
+	return line
 }
 
 func runStatus(args []string, stdout, stderr io.Writer) int {

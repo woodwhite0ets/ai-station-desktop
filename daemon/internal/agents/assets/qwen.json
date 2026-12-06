@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "qwen",
+  "title": "Qwen Code",
+  "desc": "通义千问的 CLI（Gemini CLI 的派生）。它的 settings.json 里 model.baseUrl 指网关，是 JSON 合并。",
+  "detect": { "binary": "qwen", "binaries": ["/usr/local/bin/qwen", "~/.local/bin/qwen"] },
+  "configure": {
+    "format": "json-merge",
+    "path": "~/.qwen/settings.json",
+    "set": {
+      "model.baseUrl": "{{gateway.baseUrl}}/v1"
+    }
+  },
+  "verify": [ { "kind": "command", "argv": ["qwen", "--version"], "expectExit": 0 } ],
+  "notes": "只改 model.baseUrl 这一个键；settings.json 里已有的 modelProviders 与 mcpServers 原样保留。key 由 agent 自己的 envKey 机制管，不由装配写入。"
+}

@@ -7,22 +7,11 @@
 **一个 Windows 11 原生的「工作站控制中心」，加一个约 7 MB 的 Linux 守护进程。** 桌面端是 Tauri 2 + React + Tailwind，守护进程 `ai-stationd` 是单文件静态二进制，零运行时依赖。
 
 **装配这一层（M5 只读版）**：`ai-stationd stack plan` 把「一台干净 Linux 该装哪些组件」摊开成有序计划——
-默认档 `orca` 就是本产品主张的三件套加控制面：
-`ai-stationd`（控制面）+ `orca`（工作台 host）+ `magpie`（模型网关）+ `openviking`（知识库）；
-`ai-stationd stack status` 如实报每个组件现在装没装。
-
-**一句实话**：默认档四件**全部可以从公开渠道自动装配**——控制面与本产品（GitHub Release 的
-`ai-stationd` 静态二进制）、Orca 工作台（`stablyai/orca` 的 server tarball）、Magpie 网关
-（`yetone/magpie` 的 linux 二进制）、知识库（`uv tool install openviking`）。
-**想在本机跑模型**不是默认路径：那要 `--stack models`（Ollama / Qdrant / LiteLLM / Open WebUI），需要 GPU 或够用的内存；
-另有 `expose`（Caddy 反代 + HTTPS）与 `backup`（restic）两个加项档。
-配方是数据不是脚本（installer 七种枚举，仍无 shell 字符串，包名走白名单形状校验），怎么搭配见
-[`docs/STACK-CONTRACT.md`](docs/STACK-CONTRACT.md)；真的按计划装（`apply`）是下一步 M6。
-
-**两件容易踩的事写在这里**：① 验收不只看到「端口有人应达」——`openviking` 与 `orca` 的判据是
-`http` + `bodyContains`（`"healthy":true` / `Orca Web`），`tcp` 只当次要判据；② 给组件判定「装没装」时
-不能只靠 PATH：`detect` 同时写绝对路径候选（支持 `~`），否则 unit 的 PATH 不全时会把装好的东西报成没装。
-用户目录（`--recipes`）加的配方不能写 `verify.kind=command`——那个执行口只对内建配方开。
+默认档 `orca` 只有三件：**Orca 工作台 + magpie 模型网关 + 一个 markdown 知识库**，三件全部来自公开渠道；
+装配完还会把本机已装的 agent 接到网关上（M6）。**不装向量库、不装 embedding 模型**——知识库是文件，
+agent 直接读。`ai-stationd stack status` 如实报每个组件现在装没装。配方是数据不是脚本
+（installer 只有五种枚举），`service` 块说「装完怎么让它真在跑」，`agents/` 说「怎么把 agent 接上网关」，
+怎么搭配见 [`docs/STACK-CONTRACT.md`](docs/STACK-CONTRACT.md)；真的按计划装（`apply`）是下一步 M6。
 
 **它解决一件很具体的事**：家里或办公室那台常开的 Linux 上跑着一堆东西（SSH、容器、模型网关、知识库、反向代理……），你想知道「谁在线、还剩多少磁盘、昨天那次自检过没过、nginx 最近报什么错」时，得挨个 `ssh` 上去敲 `systemctl` / `docker ps` / `journalctl`。这个项目把它们收进一个窗口。
 

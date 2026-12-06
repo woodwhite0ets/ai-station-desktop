@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "gemini",
+  "title": "Gemini CLI",
+  "desc": "Google 的 CLI。base_url 与 key 只认环境变量，所以接线方式是往 ~/.gemini/.env 追加两行（不碰 settings.json）。",
+  "detect": { "binary": "gemini", "binaries": ["/usr/local/bin/gemini", "~/.local/bin/gemini"] },
+  "configure": {
+    "format": "env-append",
+    "path": "~/.gemini/.env",
+    "set": {
+      "GOOGLE_GEMINI_BASE_URL": "{{gateway.baseUrl}}",
+      "GEMINI_API_KEY": "{{gateway.key}}"
+    }
+  },
+  "verify": [ { "kind": "command", "argv": ["gemini", "--version"], "expectExit": 0 } ],
+  "notes": "env-append 只追加「键=值」两行，同名键已存在就跳过（幂等）；不写 export，也不改其他行。"
+}

@@ -19,26 +19,34 @@ PAIRS = [
 # 装配配方：仓库根 recipes/ 是真源，daemon 内嵌副本必须一致（否则 --stack plan 与文档分叉）
 RECIPE_FILES = [
     "recipes/ai-stationd.json",
-    "recipes/caddy.json",
-    "recipes/litellm.json",
+    "recipes/kb.json",
+    "recipes/kb-memos.json",
+    "recipes/kb-silverbullet.json",
     "recipes/magpie.json",
-    "recipes/ollama.json",
-    "recipes/open-webui.json",
-    "recipes/openviking.json",
     "recipes/orca.json",
-    "recipes/qdrant.json",
-    "recipes/restic.json",
-    "recipes/stacks/backup.json",
-    "recipes/stacks/expose.json",
     "recipes/stacks/minimal.json",
-    "recipes/stacks/models.json",
     "recipes/stacks/orca.json",
 ]
-INSTALLERS = ("package", "release-binary", "docker-image", "uv-tool", "npm-global", "paths", "manual")
-# 包名白名单（与 daemon 的 packagePattern 同一口径）：可带一个前导 @，其余只允许字母、
-# 数字与 . _ @ / -；长度上限 128。
-PACKAGE_RE = re.compile(r"^@?[A-Za-z0-9][A-Za-z0-9._@/-]*$")
-MAX_PACKAGE_LEN = 128
+# agent 配置：同样是「数据不是代码」，仓库根 agents/ 是真源，内嵌副本必须一致
+AGENT_FILES = [
+    "agents/aider.json",
+    "agents/claude.json",
+    "agents/codex.json",
+    "agents/gemini.json",
+    "agents/opencode.json",
+    "agents/qwen.json",
+]
+INSTALLERS = ("package", "release-binary", "docker-image", "paths", "manual")
+KINDS = ("system", "user", "docker", "binary", "paths")
+SERVICE_MANAGERS = ("systemd-user", "systemd-system", "none")
+MERGE_FORMATS = ("json-merge", "toml-merge", "yaml-merge", "env-append")
+# 只允许这两种网关占位符：多一种就等于多一条「从别处取值写进用户配置文件」的路径
+PLACEHOLDERS = ("{{gateway.baseUrl}}", "{{gateway.key}}")
+# service.args 里不许出现的字符（args 是分开的 argv，不经 shell，这些没有正当用途）
+FORBIDDEN_ARG_CHARS = set(" \t\n\r;&|$`<>(){}\\\"'*?!")
+KEY_RE = re.compile(r"^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$")
+UNIT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._-]{0,63}$")
+PLACEHOLDER_RE = re.compile(r"\{\{[^{}]*\}\}")
 
 JSON_FILES = [
     "config/config.example.json",
@@ -127,23 +135,6 @@ def main() -> int:
             if step.get("installer") not in INSTALLERS:
                 print(f"❌ {rel}: install[{i}].installer 非法 {step.get('installer')!r}（只能是 {'/'.join(INSTALLERS)}）")
                 failed = True
-            if step.get("installer") in ("uv-tool", "npm-global"):
-                pkg = str(step.get("package") or "")
-                if not pkg.strip():
-                    print(f"❌ {rel}: install[{i}].{step['installer']} 要给出包名（package）")
-                    failed = True
-                elif len(pkg) > MAX_PACKAGE_LEN or not PACKAGE_RE.match(pkg):
-                    print(f"❌ {rel}: install[{i}].package 非法 {pkg!r}（只允许字母/数字/. _ @ / -，上限 {MAX_PACKAGE_LEN} 字符）")
-                    failed = True
-        uninstall = data.get("uninstall") or {}
-        if uninstall.get("installer") in ("uv-tool", "npm-global"):
-            pkg = str(uninstall.get("package") or "")
-            if not pkg.strip():
-                print(f"❌ {rel}: uninstall.{uninstall['installer']} 要给出包名（package）")
-                failed = True
-            elif len(pkg) > MAX_PACKAGE_LEN or not PACKAGE_RE.match(pkg):
-                print(f"❌ {rel}: uninstall.package 非法 {pkg!r}（只允许字母/数字/. _ @ / -，上限 {MAX_PACKAGE_LEN} 字符）")
-                failed = True
         if not data.get("verify"):
             print(f"❌ {rel}: 没有验收判据（verify）")
             failed = True
@@ -151,9 +142,102 @@ def main() -> int:
             print(f"❌ {rel}: 没有探测判据（detect）")
             failed = True
 
+    # 内嵌副本不能有残留：cp 不会删除已经删掉的配方，留着就是二进制里多一份幽灵配方
+    for src_dir, dst_dir in (("recipes", "daemon/internal/stack/assets/recipes"), ("agents", "daemon/internal/agents/assets")):
+        src = root / src_dir
+        dst = root / dst_dir
+        src_names = {p.name for p in src.glob("*.json")}
+        dst_names = {p.name for p in dst.glob("*.json")} if dst.exists() else set()
+        for extra in sorted(dst_names - src_names):
+            print(f"❌ 内嵌副本有残留：{dst_dir}/{extra}（真源里已经没有它了，删掉再提交）")
+            failed = True
+        for missing in sorted(src_names - dst_names):
+            print(f"❌ 缺内嵌副本：{dst_dir}/{missing}（跑 `just sync-recipes`）")
+            failed = True
+
+    # 组件配方的形状自检：service 块与目录形态判据已经在 daemon 里做了强校验，
+    # 这里只挡最容易在评审里漏掉的那几条（枚举、绝对路径、shell 元字符）。
+    service_required = {"orca", "magpie"}
+    for rel in RECIPE_FILES:
+        if "/stacks/" in rel:
+            continue
+        data = json.loads((root / rel).read_text(encoding="utf-8"))
+        rid = data.get("id")
+        if data.get("kind") not in KINDS:
+            print(f"❌ {rel}: kind 非法 {data.get('kind')!r}（只能是 {'/'.join(KINDS)}）")
+            failed = True
+        svc = data.get("service")
+        if rid in service_required and not svc:
+            print(f"❌ {rel}: {rid} 必须写 service 块（装完要真在跑）")
+            failed = True
+        if not svc:
+            continue
+        manager = svc.get("manager")
+        if manager not in SERVICE_MANAGERS:
+            print(f"❌ {rel}: service.manager 非法 {manager!r}（只能是 {'/'.join(SERVICE_MANAGERS)}）")
+            failed = True
+            continue
+        if manager == "none":
+            continue
+        unit = svc.get("unit", "")
+        if not UNIT_RE.match(unit):
+            print(f"❌ {rel}: service.unit 非法 {unit!r}（不带路径、不带空格）")
+            failed = True
+        exe = svc.get("exec", "")
+        if not (exe.startswith("/") or exe.startswith("~/")):
+            print(f"❌ {rel}: service.exec 必须是绝对路径或以 ~/ 开头，不许裸命令名，实际 {exe!r}")
+            failed = True
+        for j, arg in enumerate(svc.get("args", []) or []):
+            if any(ch in FORBIDDEN_ARG_CHARS for ch in arg):
+                print(f"❌ {rel}: service.args[{j}] 含 shell 元字符或空白：{arg!r}")
+                failed = True
+        if not (svc.get("env") or {}).get("PATH"):
+            print(f"❌ {rel}: service.env.PATH 必须显式写出（user unit 不继承登录 shell 的 PATH）")
+            failed = True
+
+    # agent 配置自检：格式枚举、路径、点号键、占位符白名单、id 唯一
+    agent_ids = set()
+    for rel in AGENT_FILES:
+        path = root / rel
+        data = json.loads(path.read_text(encoding="utf-8"))
+        embedded = root / "daemon/internal/agents/assets" / path.name
+        if not embedded.exists():
+            print(f"❌ 缺内嵌副本：{embedded.relative_to(root)}（跑 `just sync-recipes`）")
+            failed = True
+        elif embedded.read_bytes() != path.read_bytes():
+            print(f"❌ 内嵌 agent 配置与仓库真源不一致：{rel}\n   跑 `just sync-recipes` 后再提交")
+            failed = True
+        aid = data.get("id")
+        if aid in agent_ids:
+            print(f"❌ agents: id 重复 {aid!r}")
+            failed = True
+        agent_ids.add(aid)
+        configure = data.get("configure") or {}
+        if configure.get("format") not in MERGE_FORMATS:
+            print(f"❌ {rel}: configure.format 非法 {configure.get('format')!r}")
+            failed = True
+        cpath = configure.get("path", "")
+        if not (cpath.startswith("/") or cpath.startswith("~/")):
+            print(f"❌ {rel}: configure.path 必须是绝对路径或以 ~/ 开头，实际 {cpath!r}")
+            failed = True
+        for key, value in (configure.get("set") or {}).items():
+            if not KEY_RE.match(key):
+                print(f"❌ {rel}: configure.set 的键不是合法点号路径：{key!r}")
+                failed = True
+            for ph in PLACEHOLDER_RE.findall(value):
+                if ph not in PLACEHOLDERS:
+                    print(f"❌ {rel}: configure.set[{key}] 用了不允许的占位符 {ph!r}")
+                    failed = True
+            if "{{" in PLACEHOLDER_RE.sub("", value) or "}}" in PLACEHOLDER_RE.sub("", value):
+                print(f"❌ {rel}: configure.set[{key}] 占位符没写完整：{value!r}")
+                failed = True
+        if not (configure.get("set") or {}):
+            print(f"❌ {rel}: configure.set 不能为空")
+            failed = True
+
     if failed:
         return 1
-    print("✅ 样例与配方 JSON 合法，内嵌副本与仓库真源一致")
+    print("✅ 样例、配方与 agent 配置合法，内嵌副本与仓库真源一致")
     return 0
 
 

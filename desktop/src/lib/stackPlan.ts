@@ -11,11 +11,12 @@ import type {
    理由和 verifyGuard 一样——这些话必须能被 node --test 直接钉住，
    否则同样的文案会在页面、测试和导出文本里长成三个版本。 */
 
-/** 三种验收判据各一句人话（契约 §2.4：命令返回 0 不算完成，验收过了才算） */
+/** 四种验收判据各一句人话（契约 §2.4：命令返回 0 不算完成，验收过了才算） */
 export const VERIFY_KINDS: Record<string, { label: string; how: string }> = {
   tcp: { label: '端口能连上', how: '对 127.0.0.1 建一条 TCP 连接；连不上就是没过' },
   http: { label: '接口真答话', how: '状态码要对，响应体还要含关键片段——挡住 404 页或别人的服务冒充' },
   command: { label: '命令跑得通', how: '跑配方里写死的 argv（不走 shell），退出码要符合期望' },
+  path: { label: '目录还在', how: '目录存在且可读——markdown 知识库没有端口，判据只能是目录本身' },
 }
 
 /** 判据类型的说明；不认识的 kind 如实说「不认识」，不硬套成三种之一 */
@@ -23,12 +24,13 @@ export function verifyKindHint(kind: string): { label: string; how: string } {
   return VERIFY_KINDS[kind] ?? { label: `不认识的判据：${kind}`, how: 'daemon 与界面版本不一致时会出现' }
 }
 
-/** 计划里的 verify 是压好的一行文本（`tcp …` / `http …` / `命令 …`），据此认出判据类型 */
+/** 计划里的 verify 是压好的一行文本（`tcp …` / `http …` / `命令 …` / `目录 …`），据此认出判据类型 */
 export function verifyKindFromLine(line: string): string {
   const s = line.trim()
   if (s.startsWith('tcp ')) return 'tcp'
   if (s.startsWith('http ')) return 'http'
   if (s.startsWith('命令 ')) return 'command'
+  if (s.startsWith('目录 ')) return 'path'
   return 'other'
 }
 

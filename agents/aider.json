@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "aider",
+  "title": "Aider",
+  "desc": "终端里的结对编程工具。它读 ~/.aider.conf.yml 里的 openai-api-base / openai-api-key（扁平的 YAML 键，不嵌套）。",
+  "detect": { "binary": "aider", "binaries": ["/usr/local/bin/aider", "~/.local/bin/aider"] },
+  "configure": {
+    "format": "yaml-merge",
+    "path": "~/.aider.conf.yml",
+    "set": {
+      "openai-api-base": "{{gateway.baseUrl}}/v1",
+      "openai-api-key": "{{gateway.key}}"
+    }
+  },
+  "verify": [ { "kind": "command", "argv": ["aider", "--version"], "expectExit": 0 } ],
+  "notes": "YAML 用扁平键（不写成嵌套对象），否则 aider 读不到。文件不存在就新建（0600，因为它要放 key）。"
+}

@@ -14,21 +14,21 @@ import (
 	"time"
 )
 
-// Detector 是探测外部世界的四个口子（加两个本机路径入口）。做成可注入的结构体，
-// 测试里就不用假装本机装了 systemd / docker / 某个二进制，也不真去连端口、发 HTTP。
+// Detector 是探测外部世界的几个口子。做成可注入的结构体，测试里就不用
+// 假装本机装了 systemd / docker / 某个二进制，也不真去连端口、发 HTTP、读目录。
 type Detector struct {
 	LookPath func(string) (string, error)
 	Run      func(ctx context.Context, name string, args ...string) (string, error)
 	Dial     func(network, addr string, timeout time.Duration) error
 	// HTTP 只给 verify 的 http 判据用（detect 不发 HTTP）。nil 时该判据如实
 	// 报「跳过」，不发请求——测试里忘注入不会变成一次真网络调用。
-	HTTP    func(ctx context.Context, url string) (status int, body string, err error)
+	HTTP func(ctx context.Context, url string) (status int, body string, err error)
+	// ListDir 只给目录形态的判据用（detect.dir / verify.kind=path）。
+	// 返回目录下的条目名；目录不存在或不可读就返回错误。
+	ListDir func(path string) ([]string, error)
+	// Home 用来展开配方里的 ~/，测试里固定成临时目录。
+	Home    func() (string, error)
 	Timeout time.Duration
-	// Stat 判「这个绝对路径在不在」。nil 时退回 LookPath（仍需可执行位），
-	// 测试里不注入就不会凭空去看真机的文件系统。
-	Stat func(path string) error
-	// Home 用来展开候选里的 ~；空则不展开（如实报「不知道 HOME」）。
-	Home string
 }
 
 // NewDetector 是默认实现：真去看 PATH、真去跑 systemctl / docker、
@@ -66,31 +66,32 @@ func NewDetector() *Detector {
 			}
 			return resp.StatusCode, strings.TrimSpace(string(body)), nil
 		},
-		Timeout: 2 * time.Second,
-		Stat: func(path string) error {
-			info, err := os.Stat(path)
+		ListDir: func(path string) ([]string, error) {
+			entries, err := os.ReadDir(path)
 			if err != nil {
-				return err
+				return nil, err
 			}
-			if info.IsDir() {
-				return fmt.Errorf("%s 是目录，不是可执行文件", path)
+			names := make([]string, 0, len(entries))
+			for _, e := range entries {
+				names = append(names, e.Name())
 			}
-			return nil
+			return names, nil
 		},
-		Home: homeDir(),
+		Home:    os.UserHomeDir,
+		Timeout: 2 * time.Second,
 	}
 }
 
-// homeDir 只用于展开配方里的 ~：daemon 可能以 root 跑用户装的组件，
-// 因此 HOME 优先，其次才是 os.UserHomeDir（它看的是当前 uid）。
-func homeDir() string {
-	if h := strings.TrimSpace(os.Getenv("HOME")); h != "" {
-		return h
+// expand 展开配方里的 ~/ 前缀。只有开头的 ~/ 会被展开，别处的 ~ 原样保留。
+func (d *Detector) expand(path string) string {
+	if !strings.HasPrefix(path, "~/") || d.Home == nil {
+		return path
 	}
-	if h, err := os.UserHomeDir(); err == nil {
-		return h
+	home, err := d.Home()
+	if err != nil || home == "" {
+		return path
 	}
-	return ""
+	return filepath.Join(home, path[2:])
 }
 
 // Status 是一个组件的现状。Installed 只认「装过」的证据：
@@ -135,31 +136,18 @@ func (d *Detector) recipeStatus(ctx context.Context, r *Recipe, role string) Sta
 	installed := false
 	judged := false // 有没有一条能判定「装没装」的判据真的成立
 
-	if cands := r.Detect.Candidates(); len(cands) > 0 {
-		judged = true
-		for _, cand := range cands {
-			path, isPath, expandable := d.candidatePath(cand)
-			if !expandable {
-				st.Evidence = append(st.Evidence, "路径 "+cand+" 无法展开（不知道 HOME）")
-				continue
-			}
-			resolved, ok := d.locate(path, isPath)
-			if !ok {
-				if isPath {
-					st.Evidence = append(st.Evidence, "路径 "+path+" 不存在")
-				} else {
-					st.Evidence = append(st.Evidence, "二进制 "+cand+" 不在 PATH")
-				}
-				continue
-			}
-			installed = true
-			st.Evidence = append(st.Evidence, "二进制 "+resolved)
+	if r.Detect.Binary != "" {
+		if path, err := d.LookPath(r.Detect.Binary); err == nil {
+			installed, judged = true, true
+			st.Evidence = append(st.Evidence, "二进制 "+path)
 			if len(r.Detect.VersionArgs) > 0 {
-				if out, err := d.Run(ctx, resolved, r.Detect.VersionArgs...); err == nil && out != "" {
+				if out, err := d.Run(ctx, path, r.Detect.VersionArgs...); err == nil && out != "" {
 					st.Version = firstLine(out)
 				}
 			}
-			break
+		} else {
+			judged = true
+			st.Evidence = append(st.Evidence, "二进制 "+r.Detect.Binary+" 不在 PATH")
 		}
 	}
 
@@ -204,6 +192,39 @@ func (d *Detector) recipeStatus(ctx context.Context, r *Recipe, role string) Sta
 		}
 	}
 
+	if r.Detect.Dir != "" {
+		if d.ListDir == nil {
+			st.Evidence = append(st.Evidence, "跳过目录判据："+r.Detect.Dir+"（没有注入目录探针）")
+		} else {
+			judged = true
+			names, err := d.ListDir(d.expand(r.Detect.Dir))
+			min := r.Detect.DirMinFiles
+			if min <= 0 {
+				min = 1
+			}
+			switch {
+			case err != nil:
+				st.Evidence = append(st.Evidence, "目录 "+r.Detect.Dir+" 不存在或不可读")
+			default:
+				n := 0
+				for _, name := range names {
+					if strings.HasPrefix(name, ".") {
+						continue // 隐藏目录（.obsidian 等）不算内容
+					}
+					if r.Detect.DirSuffix == "" || strings.HasSuffix(name, r.Detect.DirSuffix) {
+						n++
+					}
+				}
+				if n >= min {
+					installed = true
+					st.Evidence = append(st.Evidence, fmt.Sprintf("目录 %s 里有 %d 个%s文件", r.Detect.Dir, n, r.Detect.DirSuffix))
+				} else {
+					st.Evidence = append(st.Evidence, fmt.Sprintf("目录 %s 里只有 %d 个%s文件（至少要 %d 个）", r.Detect.Dir, n, r.Detect.DirSuffix, min))
+				}
+			}
+		}
+	}
+
 	if r.Detect.Port != 0 {
 		addr := fmt.Sprintf("127.0.0.1:%d", r.Detect.Port)
 		if err := d.Dial("tcp", addr, d.timeout()); err == nil {
@@ -223,47 +244,6 @@ func (d *Detector) recipeStatus(ctx context.Context, r *Recipe, role string) Sta
 	}
 	st.Installed = installed
 	return st
-}
-
-// candidatePath 把配方里的候选展开成可查的目标：`~/…` 和任何含 / 的都算路径，
-// 其余算 PATH 里的名字。返回 expandable=false 表示 ~ 展不开（不知道 HOME）。
-func (d *Detector) candidatePath(cand string) (path string, isPath, expandable bool) {
-	switch {
-	case cand == "~":
-		if d.Home == "" {
-			return "", true, false
-		}
-		return d.Home, true, true
-	case strings.HasPrefix(cand, "~/"):
-		if d.Home == "" {
-			return "", true, false
-		}
-		return filepath.Join(d.Home, cand[2:]), true, true
-	case strings.ContainsRune(cand, '/'):
-		return cand, true, true
-	default:
-		return cand, false, true
-	}
-}
-
-// locate 找出候选到底在哪：正路径走 Stat（不需要可执行位，存在即算装过；
-// 本机的 orca-ide 就是 2 KB 启动器 + 符号链接），裸名字走 PATH 查找并拿回绝对路径。
-// 返回的 resolved 用于取证与取版本，所以不能把裸名字原样当路径用。
-func (d *Detector) locate(path string, isPath bool) (string, bool) {
-	if isPath && d.Stat != nil {
-		if err := d.Stat(path); err != nil {
-			return "", false
-		}
-		return path, true
-	}
-	if d.LookPath == nil {
-		return "", false
-	}
-	resolved, err := d.LookPath(path)
-	if err != nil {
-		return "", false
-	}
-	return resolved, true
 }
 
 func (d *Detector) timeout() time.Duration {

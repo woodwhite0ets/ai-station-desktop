@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "claude",
+  "title": "Claude Code",
+  "desc": "Anthropic 官方 CLI。它认 ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN 两个环境变量，所以接线方式是往 settings.json 的 env 里塞两个键。",
+  "detect": { "binary": "claude", "binaries": ["/usr/local/bin/claude", "~/.local/bin/claude"] },
+  "configure": {
+    "format": "json-merge",
+    "path": "~/.claude/settings.json",
+    "set": {
+      "env.ANTHROPIC_BASE_URL": "{{gateway.baseUrl}}",
+      "env.ANTHROPIC_AUTH_TOKEN": "{{gateway.key}}"
+    }
+  },
+  "verify": [ { "kind": "command", "argv": ["claude", "--version"], "expectExit": 0 } ],
+  "notes": "只改 env 里的这两个键，settings.json 里原有的 permissions / modelSettings 一律不动。"
+}
