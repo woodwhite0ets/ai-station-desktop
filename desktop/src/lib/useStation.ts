@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { StationClient, loadSettings, type Settings } from '../api/client'
+import { ApiError, StationClient, loadSettings, type Settings } from '../api/client'
+import { explainFailure, type FailureKind } from '../api/failures'
 import { mockHealth, mockLinks, mockOverview, mockSelftest, mockServices, mockWireguard } from '../api/mock'
+import { activeStationId } from './stations'
 import type {
+  DoctorResponse,
   Health,
   LinksFile,
   Overview,
@@ -12,6 +15,24 @@ import type {
 
 export type StationMode = 'live' | 'mock' | 'local'
 
+/* 请求失败的原因：分类一律复用 failures.ts 的口径（401 = 鉴权，而不是「连不上」），
+   只有体检的 404 单独认作 old-daemon（接口不存在 ≠ 地址填错）。 */
+export type FailureReport = {
+  kind: FailureKind | 'old-daemon'
+  title: string
+  hints: string[]
+  /** 原始错误文案：排查时有用，界面小字显示 */
+  message: string
+}
+
+export type DoctorState = {
+  data: DoctorResponse | null
+  loading: boolean
+  failure: FailureReport | null
+  /** 冷却期内重复点击的说明，下一次真正请求后清空 */
+  notice: string | null
+}
+
 export type StationState = {
   mode: StationMode
   health: Health
@@ -20,6 +41,9 @@ export type StationState = {
   wireguard: WireguardStatus
   selftest: SelftestResult
   links: LinksFile
+  doctor: DoctorState
+  /** 站级请求失败的原因（401 / 连不上 / 403 …），按它决定界面怎么说 */
+  failure: FailureReport | null
   error: string | null
   loading: boolean
   lastSync: number | null
@@ -44,6 +68,38 @@ function writeLocalLinks(file: LinksFile) {
 
 const emptyLinks: LinksFile = { groups: [{ id: 'local', title: '本机入口', items: [] }] }
 
+const emptyDoctor: DoctorState = {
+  data: null,
+  loading: false,
+  failure: null,
+  notice: null,
+}
+
+/** daemon 侧缓存 10 秒：这期间重复点「重新体检」不会拿到新结论，前端就别再发请求 */
+const DOCTOR_MIN_INTERVAL_MS = 10_000
+
+/* 失败原因：404 是「旧 daemon 没这个接口」，其余一律复用 failures.ts 的口径，
+   不要把「daemon 版本旧」报成「加载失败」，也不要把「token 不对」报成「连不上」。 */
+function describeFailure(err: unknown, settings: Settings): FailureReport {
+  const message = err instanceof Error ? err.message : String(err)
+  if (err instanceof ApiError && err.status === 404) {
+    return {
+      kind: 'old-daemon',
+      title: 'daemon 版本较旧，没有体检接口',
+      hints: [
+        '这台 daemon 不认识 GET /api/doctor（返回 404）：它还没升级到带体检的版本',
+        '升级后这一屏就有内容：重跑 scripts/bootstrap.sh，或换上新的 ai-stationd 二进制再 systemctl restart ai-stationd',
+      ],
+      message,
+    }
+  }
+  const guidance = explainFailure(err, {
+    baseUrl: settings.baseUrl,
+    pageProtocol: typeof window === 'undefined' ? undefined : window.location.protocol,
+  })
+  return { kind: guidance.kind, title: guidance.title, hints: guidance.hints, message }
+}
+
 const initial: StationState = {
   mode: 'mock',
   health: mockHealth,
@@ -52,6 +108,8 @@ const initial: StationState = {
   wireguard: mockWireguard,
   selftest: mockSelftest,
   links: mockLinks,
+  doctor: emptyDoctor,
+  failure: null,
   error: null,
   loading: true,
   lastSync: null,
@@ -63,10 +121,75 @@ const initial: StationState = {
 export function useStation() {
   const [state, setState] = useState<StationState>(initial)
   const inFlight = useRef(false)
+  const doctorRef = useRef<{ fetchedAt: number | null; inFlight: boolean }>({
+    fetchedAt: null,
+    inFlight: false,
+  })
+  const stationKeyRef = useRef<string | null>(activeStationId())
+
+  /* 体检**不挂在 15 秒轮询上**：它每跑一遍都是真探测（读 PATH / /proc / 配置），
+     第 15 条 sudo-rule 还会起一个 `sudo -n -l` 子进程。所以只在三处请求：
+     ① 进入体检页（reloadDoctor）；② 点「重新体检」（checkDoctor，带 10 秒闸门）；
+     ③ 一次动作执行成功之后（actions 界面调 reloadDoctor）。
+     掉线、切站都不请求，且旧的结论一律作废——不拿上一台的结论糊这一台。 */
+  const loadDoctor = useCallback(async (opts: { manual?: boolean } = {}) => {
+    const settings = loadSettings()
+    if (settings.localOnly || settings.forceMock) {
+      doctorRef.current.fetchedAt = null
+      setState((s) => ({ ...s, doctor: emptyDoctor }))
+      return
+    }
+    const now = Date.now()
+    const last = doctorRef.current.fetchedAt
+    // daemon 侧 10 秒缓存：冷却期内再点一次拿到的还是同一份结论，说清楚，别假装在转圈
+    if (opts.manual && last !== null && now - last < DOCTOR_MIN_INTERVAL_MS) {
+      const waitSec = Math.ceil((DOCTOR_MIN_INTERVAL_MS - (now - last)) / 1000)
+      setState((s) => ({
+        ...s,
+        doctor: { ...s.doctor, notice: `10 秒内刚查过，结论不会变；${waitSec} 秒后再点会真的重新探测` },
+      }))
+      return
+    }
+    if (doctorRef.current.inFlight) return
+    doctorRef.current.inFlight = true
+    setState((s) => ({ ...s, doctor: { ...s.doctor, loading: true, notice: null } }))
+    try {
+      const data = await new StationClient(settings).doctor()
+      doctorRef.current.fetchedAt = Date.now()
+      setState((s) => ({
+        ...s,
+        doctor: { data, loading: false, failure: null, notice: null },
+      }))
+    } catch (err) {
+      // 复查失败就不留旧结论：宁愿这一屏空着说清原因，也不能让总览继续显示「还差 4 项」
+      setState((s) => ({
+        ...s,
+        doctor: { data: null, loading: false, failure: describeFailure(err, settings), notice: null },
+      }))
+    } finally {
+      doctorRef.current.inFlight = false
+    }
+  }, [])
+
+  /** 进页面 / 动作执行成功后调用：不看 10 秒闸门，直接取一份新的 */
+  const reloadDoctor = useCallback(() => void loadDoctor(), [loadDoctor])
+  /** 手动「重新体检」：10 秒内重复点击只提示、不重复请求 */
+  const checkDoctor = useCallback(() => void loadDoctor({ manual: true }), [loadDoctor])
+  /** 切站 / 掉线：结论与 10 秒窗口一起作废 */
+  const resetDoctor = useCallback(() => {
+    doctorRef.current.fetchedAt = null
+    setState((s) => ({ ...s, doctor: emptyDoctor }))
+  }, [])
 
   const refresh = useCallback(async () => {
     if (inFlight.current) return
     const settings = loadSettings()
+    // 切到另一台工作站：体检结论与 10 秒窗口都属于上一台，直接作废（不发请求）
+    const stationKey = activeStationId()
+    if (stationKey !== stationKeyRef.current) {
+      stationKeyRef.current = stationKey
+      resetDoctor()
+    }
     // 本机模式：只当启动台，不发任何请求，也不显示样例指标（避免假数据）
     if (settings.localOnly) {
       setState((s) => ({
@@ -77,12 +200,24 @@ export function useStation() {
         loading: false,
         lastSync: Date.now(),
         services: { items: [] },
+        doctor: emptyDoctor,
+        failure: null,
         links: s.mode === 'local' ? s.links : (readLocalLinks() ?? emptyLinks),
       }))
       return
     }
     if (settings.forceMock) {
-      setState((s) => ({ ...s, settings, mode: 'mock', loading: false, error: null, lastSync: Date.now() }))
+      setState((s) => ({
+        ...s,
+        settings,
+        mode: 'mock',
+        loading: false,
+        error: null,
+        failure: null,
+        // 离线预览不保留任何体检结论：那是另一台机器的、另一段时间的
+        doctor: emptyDoctor,
+        lastSync: Date.now(),
+      }))
       return
     }
     inFlight.current = true
@@ -107,6 +242,7 @@ export function useStation() {
         wireguard,
         links,
         error: null,
+        failure: null,
         loading: false,
         lastSync: Date.now(),
         settings,
@@ -115,12 +251,17 @@ export function useStation() {
         if (!selftest) return
         setState((s) => (s.mode === 'live' ? { ...s, selftest } : s))
       })
+      // 这里**不**取体检：它要真探测，不能跟着 15 秒轮询跑（见 loadDoctor 注释）
     } catch (err) {
       setState((s) => ({
         ...s,
         settings,
         mode: 'mock',
         error: err instanceof Error ? err.message : '未知错误',
+        // 401 说的是「token 不对」，不是「连不上」：分类结果一起存下来，界面按它措辞
+        failure: describeFailure(err, settings),
+        // 掉线后旧的体检结论一律作废：不能让总览继续显示「还差 4 项」
+        doctor: emptyDoctor,
         loading: false,
         lastSync: Date.now(),
         links: s.mode === 'live' ? mockLinks : readLocalLinks(),
@@ -128,7 +269,7 @@ export function useStation() {
     } finally {
       inFlight.current = false
     }
-  }, [])
+  }, [resetDoctor])
 
   useEffect(() => {
     void refresh()
@@ -167,5 +308,5 @@ export function useStation() {
     }
   }, [state.mode])
 
-  return { ...state, refresh, runSelftest, saveLinks }
+  return { ...state, refresh, runSelftest, saveLinks, checkDoctor, reloadDoctor }
 }

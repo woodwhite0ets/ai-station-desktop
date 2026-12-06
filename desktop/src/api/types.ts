@@ -106,6 +106,64 @@ export type LinkGroup = { id: string; title: string; items: LinkItem[] }
 
 export type LinksFile = { groups: LinkGroup[] }
 
+/* ---------- 体检（GET /api/doctor，契约 §10） ----------
+   只读：daemon 不执行 fix.command，那份命令只是给用户复制的文本。 */
+
+/** 单条检查的结论。skip = 本机没有这个前提（detail 必须解释），不算缺口 */
+export type DoctorStatus = 'ok' | 'warn' | 'fail' | 'skip'
+
+/** 检查分组：前端按这三组显示，组内顺序沿用 daemon 给的顺序（契约固定 15 条顺序） */
+export type DoctorGroup = 'platform' | 'deps' | 'config'
+
+/** 怎么补。summary 有 fix 就一定有；command 缺省 = 没有一条命令能代劳，不要渲染空代码框 */
+export type DoctorFix = {
+  summary: string
+  command?: string
+}
+
+export type DoctorCheck = {
+  id: string
+  group: DoctorGroup
+  title: string
+  status: DoctorStatus
+  /** daemon 写给人看的原话，界面必须原样显示（skip 项靠它说明为什么不适用） */
+  detail: string
+  /** 给程序用的细分结论（可选）。目前只有 `sudo-rule` 给：
+      installed（已装且与当前生成一致）/ wider（比需要的更宽）/ stale（内容不一致或没生效）/
+      missing（没装或生成不出来）。动作目录据此决定「需要 root 的动作」能不能亮。 */
+  code?: string
+  fix?: DoctorFix
+}
+
+/** 四态计数；ready = fail 与 warn 都为 0 */
+export type DoctorSummary = {
+  ok: number
+  warn: number
+  fail: number
+  skip: number
+  ready: boolean
+}
+
+/** 本机平台画像；探测不到的字段留空字符串或 false，不编造 */
+export type DoctorPlatform = {
+  os: string
+  distro: string
+  kernel: string
+  arch: string
+  systemd: boolean
+  container: boolean
+  wsl: boolean
+  user: string
+  isRoot: boolean
+}
+
+export type DoctorResponse = {
+  generatedAt: string
+  platform: DoctorPlatform
+  summary: DoctorSummary
+  checks: DoctorCheck[]
+}
+
 /* ---------- 服务清单（GET/PUT /api/manifest） ----------
    字段名与 daemon 契约逐字对齐；这里既是最新读到的清单，也是 PUT 的入参形状。 */
 
