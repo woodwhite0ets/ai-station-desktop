@@ -164,6 +164,92 @@ export type DoctorResponse = {
   checks: DoctorCheck[]
 }
 
+/* ---------- 受控执行动作（GET /api/actions & POST /api/actions/{id}/run，契约 §11） ----------
+   字段名逐字对齐契约，界面不自创字段，也不在前端重算「能不能跑」：
+   available / blockedReason 全部由 daemon 按 §11 的四条推导给出，前端只负责显示。 */
+
+/** 提权状态（只有 needsRoot 的动作带 privilege）。四种取值就是契约 §11 的全部可能 */
+export type ActionPrivilegeMode =
+  /** daemon 本身以 root 运行 */
+  | 'root'
+  /** 装了提权规则且与当前生成一致，走 sudo -n */
+  | 'installed'
+  /** 这台机器的用户本来就能免密跑更多东西；最小规则不带来额外限制 */
+  | 'wider'
+  /** 没有可用规则：只能给出命令 */
+  | 'missing'
+
+export type ActionPrivilege = { mode: ActionPrivilegeMode; detail: string }
+
+/** 动作目录里的一项。注意：契约没有给 argv——命令全部编译进 daemon 二进制，界面无法预览或传参 */
+export type StationAction = {
+  id: string
+  title: string
+  summary: string
+  group: 'deps' | 'config'
+  needsRoot: boolean
+  undoable: boolean
+  requiresRestart: boolean
+  /** v1 恒为 []，契约保留给后续版本；界面不依赖它非空 */
+  dependsOn: string[]
+  /** 动作跑完自动复检的那条检查（必须是 §10 的 check id） */
+  verifyCheckId: string
+  available: boolean
+  /** available=false 时的人话原因，直接显示，不塞 tooltip */
+  blockedReason: string
+  privilege?: ActionPrivilege
+}
+
+/** 正在跑的动作；非 null 时目录里所有按钮都要禁用 */
+export type ActionRunning = { id: string; startedAt: string }
+
+export type ActionsResponse = { running: ActionRunning | null; actions: StationAction[] }
+
+/** 一步的执行事实。argv 为空数组 = 这一步不是子进程，而是 daemon 自己做的文件操作 */
+export type ActionStepResult = {
+  title: string
+  argv: string[]
+  exitCode: number
+  durationMs: number
+  /** 尾部最多 8 KiB（daemon 上限），truncated 标记被截断 */
+  output: string
+  truncated: boolean
+}
+
+/** 执行后自动重跑的体检结论：界面据此直接刷新那一行，不用用户再点体检 */
+export type ActionVerify = { checkId: string; status: string; detail: string }
+
+/** enable.privileged 的产物：只生成、不写盘、不安装 */
+export type PreparedSudoRule = {
+  path: string
+  mode: string
+  content: string
+  sha256: string
+  /** 单行 printf | sudo tee，需要用户自己以管理员权限执行 */
+  installCommand: string
+  /** sudo rm -f …，删掉即收回授权 */
+  revertCommand: string
+  /** 解析不到可信路径、没能进规则的动作及原因 */
+  omitted: string[]
+}
+
+/** POST /api/actions/{id}/run 的响应。失败也是 200 + ok:false */
+export type ActionRunResult = {
+  id: string
+  ok: boolean
+  skipped: boolean
+  skipReason?: string
+  startedAt: string
+  finishedAt: string
+  steps: ActionStepResult[]
+  verify?: ActionVerify
+  error?: string
+  /** set.token 成功时一次性返回的明文 token；只显示这一次 */
+  secret?: string
+  /** enable.privileged 成功时出现 */
+  prepared?: PreparedSudoRule
+}
+
 /* ---------- 服务清单（GET/PUT /api/manifest） ----------
    字段名与 daemon 契约逐字对齐；这里既是最新读到的清单，也是 PUT 的入参形状。 */
 

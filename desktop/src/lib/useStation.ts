@@ -1,10 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiError, StationClient, loadSettings, type Settings } from '../api/client'
+import { explainActionFailure, type ActionFailure } from '../api/actionErrors'
 import { explainFailure, type FailureKind } from '../api/failures'
 import { mockHealth, mockLinks, mockOverview, mockSelftest, mockServices, mockWireguard } from '../api/mock'
 import { activeStationId } from './stations'
 import type {
+  ActionRunResult,
+  ActionVerify,
+  ActionsResponse,
   DoctorResponse,
+  DoctorStatus,
   Health,
   LinksFile,
   Overview,
@@ -33,6 +38,19 @@ export type DoctorState = {
   notice: string | null
 }
 
+/** 动作目录（GET /api/actions）的状态 */
+export type ActionsState = {
+  data: ActionsResponse | null
+  loading: boolean
+  /** 拉不到目录的原因：旧 daemon（404）与连不上要分开说 */
+  failure: FailureReport | null
+}
+
+/** 一次执行的去向：拿到响应，或者拿不到（状态码类错误已翻成人话） */
+export type ActionOutcome =
+  | { ok: true; result: ActionRunResult }
+  | { ok: false; failure: ActionFailure }
+
 export type StationState = {
   mode: StationMode
   health: Health
@@ -44,6 +62,7 @@ export type StationState = {
   doctor: DoctorState
   /** 站级请求失败的原因（401 / 连不上 / 403 …），按它决定界面怎么说 */
   failure: FailureReport | null
+  actions: ActionsState
   error: string | null
   loading: boolean
   lastSync: number | null
@@ -75,8 +94,13 @@ const emptyDoctor: DoctorState = {
   notice: null,
 }
 
+const emptyActions: ActionsState = { data: null, loading: false, failure: null }
+
 /** daemon 侧缓存 10 秒：这期间重复点「重新体检」不会拿到新结论，前端就别再发请求 */
 const DOCTOR_MIN_INTERVAL_MS = 10_000
+
+/** 动作的 verify 覆盖体检缓存的时间窗：daemon 缓存 10 秒，留一点余量 */
+const VERIFY_OVERRIDE_MS = 12_000
 
 /* 失败原因：404 是「旧 daemon 没这个接口」，其余一律复用 failures.ts 的口径，
    不要把「daemon 版本旧」报成「加载失败」，也不要把「token 不对」报成「连不上」。 */
@@ -110,10 +134,59 @@ const initial: StationState = {
   links: mockLinks,
   doctor: emptyDoctor,
   failure: null,
+  actions: emptyActions,
   error: null,
   loading: true,
   lastSync: null,
   settings: loadSettings(),
+}
+
+/* 动作目录拉不到的原因。同样不能把「旧 daemon 没这个接口」报成「加载失败」：
+   后者会让人误以为要查网络，实际要做的是升级 daemon。 */
+function describeActionsFailure(err: unknown, settings: Settings): FailureReport {
+  const message = err instanceof Error ? err.message : String(err)
+  if (err instanceof ApiError && err.status === 404) {
+    return {
+      kind: 'old-daemon',
+      title: 'daemon 版本较旧，没有受控执行接口',
+      hints: [
+        '这台 daemon 不认识 GET /api/actions（返回 404）：它还没升级到带体检与动作的版本',
+        '升级后体检页才会出现「立即修复」按钮：换上新的 ai-stationd 二进制，再 systemctl restart ai-stationd',
+      ],
+      message,
+    }
+  }
+  const guidance = explainFailure(err, {
+    baseUrl: settings.baseUrl,
+    pageProtocol: typeof window === 'undefined' ? undefined : window.location.protocol,
+  })
+  return { kind: guidance.kind, title: guidance.title, hints: guidance.hints, message }
+}
+
+const DOCTOR_STATUSES: DoctorStatus[] = ['ok', 'warn', 'fail', 'skip']
+
+/* 动作的 verify 回来后直接改那一行的体检结论（契约 §11：成功后自动重跑并回填，
+   用户不用再点一次体检）。四态计数一起重算，否则会出现「行是绿的、计数还是红的」。 */
+function applyVerify(state: StationState, verify: ActionVerify): StationState {
+  const report = state.doctor.data
+  if (!report) return state
+  const status = DOCTOR_STATUSES.find((s) => s === verify.status)
+  if (!status) return state
+  const checks = report.checks.map((c) =>
+    c.id === verify.checkId ? { ...c, status, detail: verify.detail } : c,
+  )
+  const count = (s: DoctorStatus) => checks.filter((c) => c.status === s).length
+  const ok = count('ok')
+  const warn = count('warn')
+  const fail = count('fail')
+  const skip = count('skip')
+  return {
+    ...state,
+    doctor: {
+      ...state.doctor,
+      data: { ...report, checks, summary: { ok, warn, fail, skip, ready: fail === 0 && warn === 0 } },
+    },
+  }
 }
 
 /* 站点数据源：优先连 daemon；连不上就整站落到离线 Mock，界面照常可用。
@@ -129,6 +202,9 @@ export function useStation() {
   /* 这一会话里已经替哪几台工作站主动取过体检（首屏那次）。
      同一站不重复补发；切到新站才允许再取一次。 */
   const primedStationsRef = useRef<Set<string>>(new Set())
+  /** 刚执行过动作的那一条 verify：daemon 的体检缓存有 10 秒，这段时间内再拉体检
+      拿到的是「动之前」的结论；用 verify 覆盖它，别让刚打上的勾又翻回黄的。 */
+  const recentVerify = useRef<{ at: number; verify: ActionVerify } | null>(null)
 
   /* 体检**不挂在 15 秒轮询上**：它每跑一遍都是真探测（读 PATH / /proc / 配置），
      第 15 条 sudo-rule 还会起一个 `sudo -n -l` 子进程。只有四个触发点：
@@ -160,10 +236,12 @@ export function useStation() {
     try {
       const data = await new StationClient(settings).doctor()
       doctorRef.current.fetchedAt = Date.now()
-      setState((s) => ({
-        ...s,
-        doctor: { data, loading: false, failure: null, notice: null },
-      }))
+      const rv = recentVerify.current
+      const fresh = rv && Date.now() - rv.at < VERIFY_OVERRIDE_MS ? rv.verify : null
+      setState((s) => {
+        const next = { ...s, doctor: { data, loading: false, failure: null, notice: null } }
+        return fresh ? applyVerify(next, fresh) : next
+      })
     } catch (err) {
       // 复查失败就不留旧结论：宁愿这一屏空着说清原因，也不能让总览继续显示「还差 4 项」
       setState((s) => ({
@@ -200,6 +278,53 @@ export function useStation() {
     void loadDoctor()
   }, [loadDoctor])
 
+  /* 动作目录：和体检一样只在真 daemon 下拉取。它决定「哪几项能当场补上」，
+     所以宁可没有按钮，也不编一份可用性出来。 */
+  const loadActions = useCallback(async () => {
+    const settings = loadSettings()
+    if (settings.localOnly || settings.forceMock) {
+      setState((s) => ({ ...s, actions: emptyActions }))
+      return
+    }
+    setState((s) => ({ ...s, actions: { ...s.actions, loading: true } }))
+    try {
+      const data = await new StationClient(settings).actions()
+      setState((s) => ({ ...s, actions: { data, loading: false, failure: null } }))
+    } catch (err) {
+      setState((s) => ({
+        ...s,
+        actions: { ...s.actions, loading: false, failure: describeActionsFailure(err, settings) },
+      }))
+    }
+  }, [])
+
+  /* 执行一个动作：请求体只有 {"confirm": true}。
+     结果拿回来后做两件事：verify 回填那一行、目录重拉一次（available 与 running 都变了）。 */
+  const runAction = useCallback(
+    async (id: string): Promise<ActionOutcome> => {
+      const settings = loadSettings()
+      try {
+        const result = await new StationClient(settings).runAction(id)
+        if (result.verify) {
+          // 刚跑过的这一项不再是「检查缓存里 10 秒前的结论」：允许手动重体检立刻生效
+          doctorRef.current.fetchedAt = null
+          recentVerify.current = { at: Date.now(), verify: result.verify }
+          setState((s) => applyVerify(s, result.verify as ActionVerify))
+        }
+        void loadActions()
+        return { ok: true, result }
+      } catch (err) {
+        void loadActions()
+        const daemonOld = state.actions.failure?.kind === 'old-daemon' || state.doctor.failure?.kind === 'old-daemon'
+        return {
+          ok: false,
+          failure: explainActionFailure(err, { daemonOld, baseUrl: settings.baseUrl }),
+        }
+      }
+    },
+    [loadActions, state.actions.failure, state.doctor.failure],
+  )
+
   const refresh = useCallback(async () => {
     if (inFlight.current) return
     const settings = loadSettings()
@@ -221,6 +346,7 @@ export function useStation() {
         services: { items: [] },
         doctor: emptyDoctor,
         failure: null,
+        actions: emptyActions,
         links: s.mode === 'local' ? s.links : (readLocalLinks() ?? emptyLinks),
       }))
       return
@@ -272,6 +398,7 @@ export function useStation() {
       })
       // 首屏那一次体检：primeDoctor 自己会挡住「同一站第二次」与 15 秒轮询（见它的注释）
       primeDoctor()
+      void loadActions()
     } catch (err) {
       setState((s) => ({
         ...s,
@@ -289,7 +416,7 @@ export function useStation() {
     } finally {
       inFlight.current = false
     }
-  }, [resetDoctor, primeDoctor])
+  }, [resetDoctor, primeDoctor, loadActions])
 
   useEffect(() => {
     void refresh()
@@ -328,5 +455,14 @@ export function useStation() {
     }
   }, [state.mode])
 
-  return { ...state, refresh, runSelftest, saveLinks, checkDoctor, reloadDoctor }
+  return {
+    ...state,
+    refresh,
+    runSelftest,
+    saveLinks,
+    checkDoctor,
+    reloadDoctor,
+    runAction,
+    refreshActions: loadActions,
+  }
 }
