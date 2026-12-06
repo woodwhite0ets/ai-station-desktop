@@ -4,7 +4,8 @@ name: release
 #   git tag v0.3.4 && git push origin v0.3.4
 # 产出：
 #   - ai-stationd-linux-{amd64,arm64}（CGO_ENABLED=0 静态二进制，约 7 MB）
-#   - AI Station_<version>_x64-setup.exe（NSIS 安装包，Windows 原生编译）
+#   - AI Station_<version>_x64-setup.exe（NSIS 安装包，Windows 原生编译；上传到 Release 后
+#     GitHub 会把名字里的空格换成点，线上实际叫 AI.Station_<version>_x64-setup.exe）
 #   - SHA256SUMS.txt（上面全部可下载资产的校验和，`sha256sum -c` 可直接验）
 # 也支持手动触发（Actions → release → Run workflow），用于演练流水线。
 
@@ -29,6 +30,11 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
+          # 关掉模块缓存：Go 模块根在 daemon/ 且本项目零外部依赖（没有 go.sum），
+          # setup-go 默认在仓库根找 go.mod / go.sum，找不到就每跑一次报一条
+          # “Restore cache failed: Dependencies file is not found” 告警；这里也没有任何
+          # 模块可缓存，关掉比指到 daemon/ 更准确（指过去同样找不到 go.sum）。
+          cache: false
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -114,10 +120,21 @@ jobs:
         run: |
           # 只用 runner 自带的 sha256sum，不引第三方 action。
           # 文件名只取 basename：下载到同一目录后 `sha256sum -c SHA256SUMS.txt` 直接通过。
+          #
+          # 为什么要把文件名里的空格换成点：GitHub 上传资产时会把空格换成点
+          # （线上实际是 AI.Station_0.6.0_x64-setup.exe），而本地构建产物叫
+          # AI Station_0.6.0_x64-setup.exe。清单里若照抄本地名，用户下完资产跑
+          # `sha256sum -c` 会报“找不到文件”——哈希是对的，但名字对不上，校验和等于失效。
+          # 所以清单里一律写 GitHub 存储时用的名字。
+          # 注意顺序：**先对磁盘上的真实文件算哈希**，改名只发生在写进清单的那个字符串上，
+          # 不要反过来先改名再算（那样哈希要么算不到文件，要么算错对象）。
           set -euo pipefail
           : > SHA256SUMS.txt
           while IFS= read -r -d '' f; do
-            printf '%s  %s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$(basename "$f")" >> SHA256SUMS.txt
+            # GitHub 的资产名规则：空格 → 点（本仓只有 Windows 安装包会带上空格）
+            asset_name="$(basename "$f")"
+            asset_name="${asset_name// /.}"
+            printf '%s  %s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$asset_name" >> SHA256SUMS.txt
           done < <(find . -type f \
                    \( -name 'ai-stationd-linux-*' -o -name '*.exe' -o -name '*.msi' \) \
                    -print0 | sort -z)
