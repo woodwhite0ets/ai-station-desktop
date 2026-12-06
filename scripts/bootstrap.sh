@@ -112,6 +112,108 @@ probe_health() {
   fi
 }
 
+# 把 addr 拆成 host / port（IPv6 写 [::1]:7777 也能拆）
+split_addr() {
+  local addr="$1"
+  ADDR_PORT="${addr##*:}"
+  ADDR_HOST="${addr%:*}"
+  ADDR_HOST="${ADDR_HOST#[}"
+  ADDR_HOST="${ADDR_HOST%]}"
+  if [ -z "$ADDR_HOST" ]; then ADDR_HOST="127.0.0.1"; fi
+}
+
+# 这些监听地址在本机做连接测试时一律折算成 127.0.0.1
+connect_host() {
+  case "$1" in
+    0.0.0.0|""|"*"|"[::]"|::) printf '127.0.0.1\n' ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
+# 端口上是否已经有人在 listen：/dev/tcp 是 bash 内建，不依赖 ss / nc / curl
+port_connectable() {
+  local host port
+  host="$(connect_host "$1")"
+  port="$2"
+  (exec 3<>"/dev/tcp/$host/$port") >/dev/null 2>&1
+}
+
+# 只有真的 daemon 才返回 "ok":true；静态站、反代 404 页、别人的服务一律不算探活成功
+health_ok() {
+  local body
+  body="$(probe_health "$1" 2>/dev/null)" || return 1
+  case "$body" in
+    *'"ok":true'*|*'"ok": true'*) return 0 ;;
+  esac
+  return 1
+}
+
+# 占用者线索：有 ss 就贴一行出来，没有就说清楚查不到
+port_occupant_hint() {
+  local port="$1" line=""
+  if command -v ss >/dev/null 2>&1; then
+    line="$(ss -ltnp "sport = :$port" 2>/dev/null | sed -n '2p')" || true
+    if [ -z "$line" ]; then
+      line="$(ss -ltnp 2>/dev/null | awk -v p=":$port" '$4 ~ p"$" {print; exit}')" || true
+    fi
+  elif command -v lsof >/dev/null 2>&1; then
+    line="$(lsof -nP -iTCP:"$port" -sTCP:LISTEN 2>/dev/null | sed -n '2p')" || true
+  fi
+  if [ -n "$line" ]; then
+    printf '%s\n' "$line"
+  else
+    printf '未查出（本机没有 ss 也没有 lsof，或该进程属于别的用户）\n'
+  fi
+}
+
+# 前台跑一小段，把 daemon 自己的输出（stdout+stderr）抓回来。
+# 没有 systemd 的机器上这是唯一能看到它日志的办法：journalctl 在那里根本跑不了。
+# 结果放 FG_OUT；返回 0 = 它起来了并一直在跑（被 timeout 到点杀掉也给 124），非 0 = 它自己退出了。
+FG_OUT=""
+capture_foreground_run() {
+  local secs="${1:-3}" rc=0 pid="" log
+  FG_OUT=""
+  if command -v timeout >/dev/null 2>&1; then
+    FG_OUT="$(timeout "$secs" "$BIN_DST" --config "$CONFIG_DIR/config.json" 2>&1)" || rc=$?
+  else
+    log="/tmp/aistd-fg.$$"
+    "$BIN_DST" --config "$CONFIG_DIR/config.json" >"$log" 2>&1 &
+    pid=$!
+    sleep 2
+    if kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+      rc=124
+    else
+      wait "$pid" 2>/dev/null || rc=$?
+    fi
+    wait "$pid" 2>/dev/null || true
+    FG_OUT="$(cat "$log" 2>/dev/null)" || true
+    rm -f "$log"
+  fi
+  [ "$rc" -eq 124 ] || [ "$rc" -eq 0 ]
+}
+
+# 探活失败时把 daemon 自己的话说出来：有 systemd 看 journalctl，
+# 没有 systemd（journalctl 跑不了）就现抓一次前台输出
+print_daemon_diagnostics() {
+  if command -v journalctl >/dev/null 2>&1 && [ "$SYSTEMD_READY" -eq 1 ]; then
+    say "  daemon 的实际输出（有 systemd 时）：" >&2
+    systemctl --no-pager -l status ai-stationd 2>&1 | tail -n 8 | sed 's/^/    /' >&2 || true
+    journalctl -u ai-stationd -n 30 --no-pager 2>&1 | sed 's/^/    /' >&2 || true
+    say "    手动重试：sudo systemctl restart ai-stationd，再用 journalctl -u ai-stationd -n 50 --no-pager 看日志" >&2
+    return 0
+  fi
+  say "  本机没有 systemd（journalctl 用不了），现抓一次 daemon 的前台输出：" >&2
+  if capture_foreground_run 3; then
+    if [ -n "$FG_OUT" ]; then printf '%s\n' "$FG_OUT" | sed 's/^/    /' >&2; fi
+    say "    它自己能起来：问题不在二进制或配置，多半是服务没被拉起来——sudo systemctl status ai-stationd / sudo systemctl restart ai-stationd" >&2
+  else
+    if [ -n "$FG_OUT" ]; then printf '%s\n' "$FG_OUT" | sed 's/^/    /' >&2; fi
+    say "    上面是它自己打印的错误：按提示修（端口 / 配置）后再重跑" >&2
+  fi
+  say "    手动前台启动就能看到它的完整输出：sudo $BIN_DST --config $CONFIG_DIR/config.json" >&2
+}
+
 TOKEN_GH="${AI_STATION_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}"
 
 # 下载：curl 优先，其次 wget。公开 Release 匿名可下；
@@ -271,14 +373,78 @@ JSON
   chmod 600 "$path"
 }
 
+# 配置目录（第 1 步的端口预检提示也要用，所以提前算好）
+CONFIG_DIR="/home/$USER_NAME/.config/ai-station"
+if [ "$USER_NAME" = "root" ]; then CONFIG_DIR="/root/.config/ai-station"; fi
+
+# daemon 是否该由 systemd 拉起：第 4/5 步、探活判定与收尾文案都按它分支
+SYSTEMD_READY=0
+if [ "$NO_SERVICE" -eq 0 ] && command -v systemctl >/dev/null 2>&1; then SYSTEMD_READY=1; fi
+
+# 已装过时 daemon 实际用的监听地址来自配置文件（脚本不覆盖已有配置），
+# --addr 只在首次生成配置时生效 —— 两者不一致时按配置里的来，免得探错了端口。
+CFG_ADDR=""
+CONFIG_EXISTS=0
+if [ -f "$CONFIG_DIR/config.json" ]; then
+  CONFIG_EXISTS=1
+  CFG_ADDR="$(sed -n 's/.*"addr"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CONFIG_DIR/config.json" 2>/dev/null | head -1)" || true
+fi
+if [ -n "$CFG_ADDR" ] && [ "$CFG_ADDR" != "$ADDR" ]; then
+  ADDR_KEPT="$ADDR"
+  ADDR="$CFG_ADDR"
+fi
+
 step "1/5 环境检查"
 say "  用户       : $USER_NAME"
 say "  监听地址   : $ADDR$([ "$ADDR" = "127.0.0.1:7777" ] && echo '（默认：仅本机可访问）')"
 say "  令牌       : $([ -n "$TOKEN" ] && echo '已提供（写入配置，权限 0600）' || echo '未提供 → 首次生成配置时自动生成 32 字节随机串，只打印一次')"
 say "  二进制目标 : $BIN_DST"
 say "  参考清单   : ${STACK:-未指定（自动发现本机服务）}"
-say "  systemd    : $(command -v systemctl >/dev/null 2>&1 && echo '可用' || echo '不可用（将跳过服务注册）')"
+say "  systemd    : $([ "$SYSTEMD_READY" -eq 1 ] && echo '可用' || echo '不可用（跳过服务注册；daemon 需要你手动启动，见第 4 步）')"
+if [ -n "${ADDR_KEPT:-}" ]; then
+  say "  注意       : 已存在配置，实际监听地址以配置为准：$ADDR（--addr $ADDR_KEPT 只在首次生成配置时生效）"
+  say "               要改就编辑 $CONFIG_DIR/config.json 的 addr，或先删掉该文件再重跑"
+fi
 [ "$DRY_RUN" -eq 1 ] || need_root
+
+# 端口预检：daemon 要自己 bind 这个地址。端口被别的进程占着时 bind 会失败，
+# 而脚本以前到第 5 步只打个警告就打印「完成」+ exit 0 —— 用户以为装好了，
+# 连上去却是别人的页面。这里在动手之前就判定：自己人（已有 ai-stationd）算幂等，别人就算失败。
+split_addr "$ADDR"
+PORT_BUSY=0
+PORT_OURS=0
+PORT_OCCUPANT=""
+if port_connectable "$ADDR_HOST" "$ADDR_PORT"; then
+  PORT_BUSY=1
+  if health_ok "http://$(connect_host "$ADDR_HOST"):$ADDR_PORT/api/health"; then
+    PORT_OURS=1
+  fi
+fi
+if [ "$PORT_BUSY" -eq 0 ]; then
+  say "  端口预检   : $ADDR 空闲"
+elif [ "$PORT_OURS" -eq 1 ]; then
+  say "  端口预检   : $ADDR 上已有 ai-stationd 在应答（幂等重跑，不会重复启动）"
+elif ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+  # 无法确认占用者是谁：既不误判别人的服务，也不把重跑当失败
+  say "  端口预检   : ⚠ $ADDR 已在监听，但本机没有 curl/wget，无法确认是不是 ai-stationd 自己"
+  say "               按已在运行处理；若实际是别的服务占用，请换端口：--addr 127.0.0.1:<另一个端口>"
+else
+  PORT_OCCUPANT="$(port_occupant_hint "$ADDR_PORT")"
+  say "  端口预检   : ✗ $ADDR 已被别的进程占用" >&2
+  say "    占用者     : $PORT_OCCUPANT" >&2
+  say "    处理办法：" >&2
+  say "      · 先停掉上面那个服务，再重跑本脚本（幂等，不会重复装）" >&2
+  if [ "$CONFIG_EXISTS" -eq 1 ]; then
+    say "      · 或换端口：改 $CONFIG_DIR/config.json 里的 addr 后重启 daemon（已有配置时 --addr 不生效）" >&2
+  else
+    say "      · 或换端口：加 --addr 127.0.0.1:<另一个端口> 重跑" >&2
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    say "    [dry-run] 真跑时会在这里中止（exit 1）" >&2
+  else
+    exit 1
+  fi
+fi
 
 step "2/5 安装二进制"
 SRC_BIN="$(pick_binary)"
@@ -293,8 +459,6 @@ case "$SRC_BIN" in
 esac
 
 step "3/5 生成配置"
-CONFIG_DIR="/home/$USER_NAME/.config/ai-station"
-[ "$USER_NAME" = "root" ] && CONFIG_DIR="/root/.config/ai-station"
 PROFILE_DST=""
 if [ -n "$STACK" ] && [ "$STACK" != "none" ]; then
   if ! PROFILE_SRC="$(find_stack_profile "$STACK")"; then
@@ -307,9 +471,7 @@ if [ -n "$STACK" ] && [ "$STACK" != "none" ]; then
   say "  已放置参考清单：$PROFILE_DST"
 fi
 
-CONFIG_EXISTS=0
 TOKEN_GENERATED=0
-[ -f "$CONFIG_DIR/config.json" ] && CONFIG_EXISTS=1
 # 不给令牌就自己造一个：公开仓的默认路径不该要求用户手搓随机串
 if [ "$CONFIG_EXISTS" -eq 0 ] && [ -z "$TOKEN" ]; then
   TOKEN="$(gen_token)"
@@ -348,11 +510,23 @@ TOKENBOX
 fi
 
 step "4/5 注册系统服务"
-if [ "$NO_SERVICE" -eq 1 ] || ! command -v systemctl >/dev/null 2>&1; then
-  say "  跳过（--no-service 或本机无 systemd）。手动前台启动："
+if [ "$SYSTEMD_READY" -eq 0 ]; then
+  if [ "$NO_SERVICE" -eq 1 ]; then
+    say "  跳过（--no-service）：daemon 不会自动启动，需要你手动前台运行："
+  else
+    say "  跳过（本机没有 systemd）：daemon 不会自动启动，需要你手动前台运行："
+  fi
   say "    sudo $BIN_DST --config $CONFIG_DIR/config.json"
+  say "  （前台运行，Ctrl-C 停止；开机自启需要你自己写 init / 守护脚本，见 docs/BOOTSTRAP.md）"
 elif [ -f "$UNIT_PATH" ]; then
-  say "  服务已存在，跳过：$UNIT_PATH"
+  say "  服务已存在：$UNIT_PATH"
+  run systemctl daemon-reload
+  if [ "$PORT_OURS" -eq 1 ]; then
+    say "  $ADDR 上已有 ai-stationd 在应答，本次不再启动（幂等）"
+    run systemctl enable ai-stationd
+  else
+    run systemctl enable --now ai-stationd
+  fi
 else
   if [ "$DRY_RUN" -eq 1 ]; then
     printf '  [dry-run] 写入 %s 并 enable --now ai-stationd\n' "$UNIT_PATH"
@@ -380,36 +554,77 @@ UNIT
     say "  已写入：$UNIT_PATH"
   fi
   run systemctl daemon-reload
-  run systemctl enable --now ai-stationd
-fi
-
-step "5/5 探活"
-PROBE_HOST="${ADDR%:*}"
-[ "$PROBE_HOST" = "0.0.0.0" ] && PROBE_HOST="127.0.0.1"
-PROBE_PORT="${ADDR##*:}"
-PROBED=0
-if [ "$DRY_RUN" -eq 1 ]; then
-  say "  [dry-run] 请求 http://$PROBE_HOST:$PROBE_PORT/api/health"
-else
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
-    if probe_health "http://$PROBE_HOST:$PROBE_PORT/api/health" >/tmp/aistd-health.$$ 2>/dev/null; then
-      say "  ✅ $(cat /tmp/aistd-health.$$)"
-      rm -f /tmp/aistd-health.$$
-      PROBED=1
-      break
-    fi
-    sleep 1
-  done
-  if [ "$PROBED" -eq 0 ]; then
-    if command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; then
-      say "  ⚠️ 探活未通过：journalctl -u ai-stationd -n 50 --no-pager"
-    else
-      say "  ⚠️ 本机既没有 curl 也没有 wget，跳过探活；用浏览器打开 http://$PROBE_HOST:$PROBE_PORT/api/health 自行确认"
-    fi
+  if [ "$PORT_OURS" -eq 1 ]; then
+    # 已有实例在跑（手工起的）：只装 unit 保证下次开机自启，不动正在跑的那个
+    say "  $ADDR 上已有 ai-stationd 在应答，本次不再启动（幂等）"
+    run systemctl enable ai-stationd
+  else
+    run systemctl enable --now ai-stationd
   fi
 fi
 
-step "完成"
+step "5/5 探活"
+PROBE_HOST="$(connect_host "$ADDR_HOST")"
+PROBE_PORT="$ADDR_PORT"
+HEALTH_URL="http://$PROBE_HOST:$PROBE_PORT/api/health"
+PROBE_STATE="skipped"
+if [ "$DRY_RUN" -eq 1 ]; then
+  say "  [dry-run] 请求 $HEALTH_URL"
+  PROBE_STATE="dry-run"
+elif ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+  say "  ⚠️ 本机既没有 curl 也没有 wget，跳过探活；用浏览器打开 $HEALTH_URL 自行确认"
+  PROBE_STATE="skipped-no-tool"
+else
+  PROBE_BODY=""
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    PROBE_BODY="$(probe_health "$HEALTH_URL" 2>/dev/null)" || PROBE_BODY=""
+    case "$PROBE_BODY" in
+      *'"ok":true'*|*'"ok": true'*) PROBE_STATE="passed"; break ;;
+    esac
+    sleep 1
+  done
+  if [ "$PROBE_STATE" = "passed" ]; then
+    say "  ✅ $PROBE_BODY"
+  elif [ "$SYSTEMD_READY" -eq 0 ] && [ "$PORT_OURS" -eq 0 ]; then
+    # 本机没有 systemd（或 --no-service），脚本本来就不负责启动 daemon：这不是失败，
+    # 但也不能叫「完成」—— 把还差的那一条命令给全，并当场冒烟验一次二进制。
+    PROBE_STATE="not-started"
+    say "  跳过：daemon 本次没有被启动（$([ "$NO_SERVICE" -eq 1 ] && echo '--no-service' || echo '本机没有 systemd')）"
+    say "  先启动再回来验证："
+    say "    sudo $BIN_DST --config $CONFIG_DIR/config.json    # 前台运行，Ctrl-C 停止"
+    say "    curl -s $HEALTH_URL                            # 应返回 {\"ok\":true,...}"
+    say ""
+    say "  顺便冒烟测试一下：前台跑 3 秒，看它能不能真的监听 $ADDR"
+    if capture_foreground_run 3; then
+      if [ -n "$FG_OUT" ]; then printf '%s\n' "$FG_OUT" | sed 's/^/    /'; fi
+      say "  ✓ 冒烟测试通过：daemon 能正常启动监听 $ADDR（3 秒后已停止，正式运行用上面那条命令）"
+    else
+      if [ -n "$FG_OUT" ]; then printf '%s\n' "$FG_OUT" | sed 's/^/    /' >&2; fi
+      say "  ✗ 冒烟测试失败：daemon 起不来（见上面它自己的输出）" >&2
+      PROBE_STATE="failed"
+    fi
+  else
+    # 应该由 systemd 拉起却没拿到 ok:true（包括「服务已注册但停着」的重跑）——
+    # 这就是失败：把 daemon 自己的话说出来，然后非零退出
+    PROBE_STATE="failed"
+    say "  ✗ 探活失败：$HEALTH_URL 没有返回 {\"ok\":true}" >&2
+    print_daemon_diagnostics
+  fi
+fi
+
+if [ "$PROBE_STATE" = "failed" ]; then
+  say "" >&2
+  say "✗ 安装没有完成：daemon 未能提供服务（见上面的实际输出）。 检查完后再重跑本脚本，幂等可重入。" >&2
+  exit 1
+fi
+
+case "$PROBE_STATE" in
+  passed) step "完成" ;;
+  dry-run) step "完成（dry-run，未改动系统）" ;;
+  not-started) step "装好，但 daemon 还没在跑（最后一步需要你手动启动）" ;;
+  skipped-no-tool) step "装好（本机没有 curl/wget，未能自动探活）" ;;
+  *) step "装好" ;;
+esac
 # 取内网 IP：hostname -I 不是所有系统都支持（Arch 的 inetutils 就没有 -I），
 # 失败时退回 ip route，再不行就留占位符。赋值本身绝不能把脚本带崩（set -e）。
 LAN_IP=""
@@ -417,9 +632,14 @@ LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}')" || true
 if [ -z "$LAN_IP" ]; then
   LAN_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')" || true
 fi
+if [ "$PROBE_STATE" = "not-started" ]; then
+  NEXT_TITLE="下一步：先启动 daemon（上面第 5 步那条命令），再在桌面端 AI Station 里点："
+else
+  NEXT_TITLE="下一步（都在桌面端 AI Station 里点，不用再敲命令）："
+fi
 cat <<NEXT
 
-下一步（都在桌面端 AI Station 里点，不用再敲命令）：
+$NEXT_TITLE
 
   1. 工作站地址填：
      · http://${LAN_IP:-<这台机器内网IP>}:${PROBE_PORT}
@@ -429,7 +649,9 @@ if is_loopback_addr "$ADDR"; then
      · 当前监听 $ADDR：只有本机（或同机反代）能连，别的机器连不上
      · 要让局域网里的桌面端连上（进阶）：
          sudo bash $0 --addr 0.0.0.0:${PROBE_PORT}
-       已装过就先在 $CONFIG_DIR/config.json 把 addr 改掉，再 systemctl restart ai-stationd
+       已装过就先在 $CONFIG_DIR/config.json 把 addr 改掉，然后重启 daemon：
+         · 有 systemd 时：sudo systemctl restart ai-stationd
+         · 没有 systemd 时：Ctrl-C 停掉前台那个 ai-stationd，用同样的命令重新启动
      · 更推荐：反代成 https 域名后填域名（反代把 /api 转给 127.0.0.1:${PROBE_PORT}）
 NEXT
 else

@@ -12,18 +12,37 @@
 
 ## 最快上手
 
-**1. Linux 工作站** —— 在要当工作站的那台 Linux 上（需要 `curl` 或 `wget`、`git`）：
+**1. Linux 工作站** —— 在要当工作站的那台 Linux 上（需要 `curl` 或 `wget`、`git`、`sudo`；Debian/Ubuntu 上是 `sudo apt-get update && sudo apt-get install -y curl git sudo`）：
 
 ```bash
 git clone https://github.com/woodwhite0ets/ai-station-desktop.git && cd ai-station-desktop
 sudo bash scripts/bootstrap.sh --from-github woodwhite0ets/ai-station-desktop
 #   默认只监听 127.0.0.1:7777（仅本机可访问）；要让另一台机器上的客户端连上，
 #   第一次装就加上 --addr 0.0.0.0:7777，见下面「进阶：跨机访问」
-curl -s 127.0.0.1:7777/api/health      # {"ok":true,...}
 ```
 
 下载静态二进制 → 装到 `/usr/local/bin/ai-stationd` → 生成配置 → 注册 systemd → 探活，全程幂等。
 **访问令牌自动生成（32 字节随机），脚本只打印这一次，请立刻存好** —— 客户端连接时要用。
+
+**如果这台机器没有 systemd**（容器、WSL 默认、部分精简发行版），bootstrap 第 4 步会跳过服务注册 —— **daemon 不会自动跑起来**，需要你手动启动（前台运行，Ctrl-C 停止；日志就打在这个终端里）：
+
+```bash
+sudo /usr/local/bin/ai-stationd --config ~/.config/ai-station/config.json
+```
+
+再开一个终端（或把它放到后台 `&`），然后验证：
+
+```bash
+curl -s 127.0.0.1:7777/api/health      # {"ok":true,...}
+```
+
+有 systemd 的机器上跳过手动启动这一步，直接把最后一条 `curl` 敲下去即可。没有 systemd 时 bootstrap 收尾会前台跑 3 秒做冒烟测试（确认二进制真能监听，你会先看到一段 daemon 日志），然后明说「装好，但 daemon 还没在跑」——不会把没起来的情况报成「完成」。
+
+**装完连不上时**：
+
+- **有 systemd 时**看服务日志：`sudo journalctl -u ai-stationd -n 50 --no-pager`（`sudo systemctl status ai-stationd --no-pager` 看进程状态）。
+- **没有 systemd 时**没有 `journalctl`：直接看上面手动启动那条命令的终端输出，daemon 的日志全打在那里。
+- **端口被占用**：bootstrap 会当场报出占用者并以非零码退出；先停掉占着 7777 的服务，或换端口（首次安装加 `--addr 127.0.0.1:<另一个端口>`；已装过就改 `~/.config/ai-station/config.json` 的 `addr` 再重启）。
 
 **2. Windows 客户端** —— 打开 [Releases](../../releases) 页面，下载最新的
 `AI Station_<version>_x64-setup.exe`（NSIS 安装包，< 10 MB，注意产品名里的空格）装上。
@@ -54,7 +73,7 @@ sudo bash scripts/bootstrap.sh --from-github woodwhite0ets/ai-station-desktop --
 ```
 
 **开全网卡就必须有令牌** —— 不带 `--token` 时脚本会自动生成一个 32 字节随机令牌并写进配置（0600），只打印这一次。
-配置已存在时脚本不覆盖它；想改监听地址，编辑 `~/.config/ai-station/config.json` 的 `addr` 后 `sudo systemctl restart ai-stationd`。
+配置已存在时脚本不覆盖它；想改监听地址，编辑 `~/.config/ai-station/config.json` 的 `addr` 后重启 daemon：有 systemd 时 `sudo systemctl restart ai-stationd`，没有 systemd 时 Ctrl-C 停掉前台那个 `ai-stationd` 再用同样的命令启动。
 
 防火墙只放行你自己的网段：
 
