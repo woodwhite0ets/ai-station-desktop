@@ -4,12 +4,12 @@ import { explainActionFailure, type ActionFailure } from '../api/actionErrors'
 import { explainFailure, type FailureKind } from '../api/failures'
 import { mockHealth, mockLinks, mockOverview, mockSelftest, mockServices, mockWireguard } from '../api/mock'
 import { activeStationId } from './stations'
+import { applyVerify as applyVerifyToReport, freshVerify, verifyStationKey, type RecentVerify } from './verifyGuard'
 import type {
   ActionRunResult,
   ActionVerify,
   ActionsResponse,
   DoctorResponse,
-  DoctorStatus,
   Health,
   LinksFile,
   Overview,
@@ -99,9 +99,6 @@ const emptyActions: ActionsState = { data: null, loading: false, failure: null }
 /** daemon 侧缓存 10 秒：这期间重复点「重新体检」不会拿到新结论，前端就别再发请求 */
 const DOCTOR_MIN_INTERVAL_MS = 10_000
 
-/** 动作的 verify 覆盖体检缓存的时间窗：daemon 缓存 10 秒，留一点余量 */
-const VERIFY_OVERRIDE_MS = 12_000
-
 /* 失败原因：404 是「旧 daemon 没这个接口」，其余一律复用 failures.ts 的口径，
    不要把「daemon 版本旧」报成「加载失败」，也不要把「token 不对」报成「连不上」。 */
 function describeFailure(err: unknown, settings: Settings): FailureReport {
@@ -163,30 +160,13 @@ function describeActionsFailure(err: unknown, settings: Settings): FailureReport
   return { kind: guidance.kind, title: guidance.title, hints: guidance.hints, message }
 }
 
-const DOCTOR_STATUSES: DoctorStatus[] = ['ok', 'warn', 'fail', 'skip']
-
-/* 动作的 verify 回来后直接改那一行的体检结论（契约 §11：成功后自动重跑并回填，
-   用户不用再点一次体检）。四态计数一起重算，否则会出现「行是绿的、计数还是红的」。 */
+/* 把一条 verify 写进当前这份体检报告（契约 §11：动作成功后自动重跑并回填）。
+   判断「该不该套」与「怎么写」都在 verifyGuard 里：换站、过期、报告更新、来源不明的 verify
+   一律不动，免得把别台机器的结论糊到这一台的体检行上。 */
 function applyVerify(state: StationState, verify: ActionVerify): StationState {
   const report = state.doctor.data
-  if (!report) return state
-  const status = DOCTOR_STATUSES.find((s) => s === verify.status)
-  if (!status) return state
-  const checks = report.checks.map((c) =>
-    c.id === verify.checkId ? { ...c, status, detail: verify.detail } : c,
-  )
-  const count = (s: DoctorStatus) => checks.filter((c) => c.status === s).length
-  const ok = count('ok')
-  const warn = count('warn')
-  const fail = count('fail')
-  const skip = count('skip')
-  return {
-    ...state,
-    doctor: {
-      ...state.doctor,
-      data: { ...report, checks, summary: { ok, warn, fail, skip, ready: fail === 0 && warn === 0 } },
-    },
-  }
+  const next = report ? applyVerifyToReport(report, verify) : null
+  return next ? { ...state, doctor: { ...state.doctor, data: next } } : state
 }
 
 /* 站点数据源：优先连 daemon；连不上就整站落到离线 Mock，界面照常可用。
@@ -203,8 +183,9 @@ export function useStation() {
      同一站不重复补发；切到新站才允许再取一次。 */
   const primedStationsRef = useRef<Set<string>>(new Set())
   /** 刚执行过动作的那一条 verify：daemon 的体检缓存有 10 秒，这段时间内再拉体检
-      拿到的是「动之前」的结论；用 verify 覆盖它，别让刚打上的勾又翻回黄的。 */
-  const recentVerify = useRef<{ at: number; verify: ActionVerify } | null>(null)
+      拿到的是「动之前」的结论；用 verify 覆盖它，别让刚打上的勾又翻回黄的。
+      记录里带站点键与动作 id：换站之后它就不再算数（见 resetDoctor）。 */
+  const recentVerify = useRef<RecentVerify | null>(null)
 
   /* 体检**不挂在 15 秒轮询上**：它每跑一遍都是真探测（读 PATH / /proc / 配置），
      第 15 条 sudo-rule 还会起一个 `sudo -n -l` 子进程。只有四个触发点：
@@ -232,12 +213,18 @@ export function useStation() {
     }
     if (doctorRef.current.inFlight) return
     doctorRef.current.inFlight = true
+    // 请求发出时是哪台站，回包就只能算哪台站（中途切站时这份报告已经不属于当前站）
+    const stationKey = verifyStationKey(activeStationId())
     setState((s) => ({ ...s, doctor: { ...s.doctor, loading: true, notice: null } }))
     try {
       const data = await new StationClient(settings).doctor()
       doctorRef.current.fetchedAt = Date.now()
-      const rv = recentVerify.current
-      const fresh = rv && Date.now() - rv.at < VERIFY_OVERRIDE_MS ? rv.verify : null
+      // 缓存期内的报告比 verify 旧，允许 verify 压过它；更旧的记录（换站、过期、报告更新）一律不套用
+      const fresh = freshVerify(recentVerify.current, {
+        stationKey,
+        reportGeneratedAt: data.generatedAt,
+        now: Date.now(),
+      })
       setState((s) => {
         const next = { ...s, doctor: { data, loading: false, failure: null, notice: null } }
         return fresh ? applyVerify(next, fresh) : next
@@ -257,9 +244,11 @@ export function useStation() {
   const reloadDoctor = useCallback(() => void loadDoctor(), [loadDoctor])
   /** 手动「重新体检」：10 秒内重复点击只提示、不重复请求 */
   const checkDoctor = useCallback(() => void loadDoctor({ manual: true }), [loadDoctor])
-  /** 切站 / 掉线：结论与 10 秒窗口一起作废 */
+  /** 切站 / 掉线：结论、10 秒窗口、以及那条等着回填的 verify 一起作废 */
   const resetDoctor = useCallback(() => {
     doctorRef.current.fetchedAt = null
+    // 上一台的 verify 绝不能跨站生效：A 站装上的 node 不是 B 站的事实
+    recentVerify.current = null
     setState((s) => ({ ...s, doctor: emptyDoctor }))
   }, [])
 
@@ -303,13 +292,19 @@ export function useStation() {
   const runAction = useCallback(
     async (id: string): Promise<ActionOutcome> => {
       const settings = loadSettings()
+      // 动作是发给「此刻这台站」的：请求发出前先记下站点键，跑的过程中切站了就不回填
+      const stationKey = verifyStationKey(activeStationId())
       try {
         const result = await new StationClient(settings).runAction(id)
         if (result.verify) {
           // 刚跑过的这一项不再是「检查缓存里 10 秒前的结论」：允许手动重体检立刻生效
           doctorRef.current.fetchedAt = null
-          recentVerify.current = { at: Date.now(), verify: result.verify }
-          setState((s) => applyVerify(s, result.verify as ActionVerify))
+          recentVerify.current = { stationKey, actionId: id, at: Date.now(), verify: result.verify }
+          const fresh = freshVerify(recentVerify.current, {
+            stationKey: verifyStationKey(activeStationId()),
+            now: Date.now(),
+          })
+          if (fresh) setState((s) => applyVerify(s, fresh))
         }
         void loadActions()
         return { ok: true, result }

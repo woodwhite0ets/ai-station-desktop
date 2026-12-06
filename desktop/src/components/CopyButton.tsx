@@ -1,8 +1,9 @@
 import { useState } from 'react'
 import { Check, Copy } from 'lucide-react'
 
-/* 复制按钮：复制成功才敢说「已复制」；剪贴板不可用时如实说「手动复制」，
-   并让命令块整块可选（select-all），用户仍然能 Ctrl+C。 */
+/* 复制按钮：复制成功才敢说「已复制」；剪贴板不可用时只能说「复制失败」并要求手动选中。
+   这个组件拿不到被复制的 DOM 节点，所以它无法替用户选中任何东西——
+   不能写「已为你选中」，那句话说出去就是假的。 */
 export function CopyButton({
   value,
   label = '复制',
@@ -31,11 +32,11 @@ export function CopyButton({
   return (
     <button
       onClick={copy}
-      title={state === 'fail' ? '剪贴板不可用：内容已整块选中，按 Ctrl+C 复制' : '复制到剪贴板'}
+      title={state === 'fail' ? '剪贴板不可用：复制失败，请手动选中内容后按 Ctrl+C' : '复制到剪贴板'}
       className={`cut flex shrink-0 items-center gap-1 border border-line-2 px-2 py-1 text-[11px] text-muted transition-colors hover:border-line-3 hover:text-ink ${className}`}
     >
       {state === 'ok' ? <Check size={10} className="text-ok" /> : <Copy size={10} />}
-      {state === 'idle' ? label : state === 'ok' ? '已复制' : '手动复制'}
+      {state === 'idle' ? label : state === 'ok' ? '已复制' : '复制失败'}
     </button>
   )
 }

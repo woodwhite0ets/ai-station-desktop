@@ -1,6 +1,6 @@
 name: ci
 
-# PR 门：与本地 `just check` 同样三条命令（样例一致性 → daemon 测试 → 前端构建），
+# PR 门：与本地 `just check` 同样几条命令（样例一致性 → daemon 测试 → 前端单测与构建），
 # Go / Node 版本与 release.yml 保持一致，不引入第三种口径。
 # 每条命令一个 job，失败红灯直接落在对应区域；用 needs 保持 just check 的顺序。
 # 这里只做检查：不构建、不发版、不上传任何产物。
@@ -55,3 +55,6 @@ jobs:
           cache-dependency-path: desktop/package-lock.json
       - name: 前端构建
         run: cd desktop && npm ci --no-audit --no-fund && npm run build
+      - name: 前端单测
+        # 只用 node 内置 test runner + 类型擦除，不引测试框架
+        run: cd desktop && npm test

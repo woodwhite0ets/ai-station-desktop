@@ -61,6 +61,8 @@ export function ActionDialog({
 }) {
   const [outcome, setOutcome] = useState<ActionOutcome | null>(null)
   const [submitting, setSubmitting] = useState(false)
+  /** 目录刷新后这条动作已经不是打开时的样子：点下去时才发现，就不发请求 */
+  const [stale, setStale] = useState(false)
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -70,10 +72,19 @@ export function ActionDialog({
     return () => window.removeEventListener('keydown', onKey)
   }, [onClose])
 
+  /* 弹窗里的 action 是打开那一刻的快照，而目录每 15 秒（以及每次动作之后）会重拉：
+     available / blockedReason / 提权状态都可能变。所以真发请求前按 id 回最新目录里再取一次，
+     取不到或已经不可用就明说「状态已变化」，不照旧发——界面不替 daemon 保证一件过时的事。 */
   const submit = () => {
+    const latest = catalog?.actions.find((a) => a.id === action.id) ?? null
+    if (!latest || !latest.available) {
+      setStale(true)
+      return
+    }
+    setStale(false)
     setSubmitting(true)
     void (async () => {
-      const res = await onRun(action.id)
+      const res = await onRun(latest.id)
       setOutcome(res)
       setSubmitting(false)
     })()
@@ -120,6 +131,13 @@ export function ActionDialog({
         </header>
 
         <div className="max-h-[calc(100vh-14rem)] overflow-y-auto px-4 py-4">
+          {stale ? (
+            <p className="mb-3 border border-warn/30 bg-warn-dim px-3.5 py-2 text-[11.5px] leading-relaxed text-warn">
+              <span className="mono mr-2 text-[9.5px] tracking-[0.14em]">STALE</span>
+              动作状态已变化，请关闭重试：最新目录里 {action.id}{' '}
+              {catalog?.actions.some((a) => a.id === action.id) ? '已经不可执行' : '已经没有这一条'}，刚才没有发出任何请求。
+            </p>
+          ) : null}
           {outcome ? (
             outcome.ok ? (
               <ResultBody action={action} result={outcome.result} privilege={privilege} />
@@ -382,7 +400,9 @@ function ResultBody({
         </div>
       ) : (
         <p className="border border-line px-3.5 py-2.5 text-[11.5px] leading-relaxed text-faint">
-          daemon 没有返回任何步骤：幂等跳过就是跳过，不假装执行过。
+          {result.ok
+            ? 'daemon 没有返回任何步骤：幂等跳过就是跳过，不假装执行过。'
+            : '没有执行任何步骤（可能在准备阶段就被拒绝），原因见上方错误信息。'}
         </p>
       )}
 
@@ -527,6 +547,22 @@ function PreparedBlock({
           </div>
           <p className="mt-1 text-[11px] leading-relaxed text-faint">
             daemon 绝不自己写 /etc/sudoers.d：这条命令只给你复制，装不装由你决定。
+          </p>
+        </div>
+
+        {/* 确定性摘要：同一环境两次生成内容一致，是事后核对「盘上那份是不是这里生成的」的唯一凭据 */}
+        <div>
+          <div className="flex items-baseline justify-between gap-2">
+            <p className="meta text-[9.5px] tracking-[0.12em] text-line-3">内容摘要 · sha256</p>
+            <CopyButton value={prepared.sha256} label="复制摘要" />
+          </div>
+          <pre className="mono mt-1 select-all overflow-x-auto whitespace-pre border border-line bg-ground px-2.5 py-2 text-[11px] leading-relaxed text-muted">
+            {prepared.sha256}
+          </pre>
+          <p className="mt-1 text-[11px] leading-relaxed text-faint">
+            同一台机器同一环境下两次生成的内容一致：装好之后跑一次{' '}
+            <span className="mono text-accent">sha256sum {prepared.path}</span>
+            {' '}对一下，就知道盘上那份是不是这里生成的这份。
           </p>
         </div>
 
