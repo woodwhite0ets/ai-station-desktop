@@ -13,7 +13,7 @@ AI Station 现在的边界是「只读观测 + 白名单动作」：装完只得
 ```
 
 目标一句话：**让一个陌生人在一台干净的 Linux 上，从「什么都没有」到「Orca 能连、模型能答、
-知识库能查」**，中途不需要自己拼 7 个组件的安装命令。
+知识库能查」**，中途不需要自己拼一串组件的安装命令。
 
 非目标（明确不做）：
 
@@ -24,19 +24,34 @@ AI Station 现在的边界是「只读观测 + 白名单动作」：装完只得
 
 ## 1. 默认档位：`orca`
 
-产品默认档是 `recipes/stacks/orca.json`（`--stack orca`，也是不传参数时的默认）：
+产品默认档是 `recipes/stacks/orca.json`（`--stack orca`，也是不传参数时的默认）。
+三件套一条线：**工作台 + 模型网关 + 知识库**，再加本产品自己的控制面。
 
 | # | 组件 | 角色 | 形态 | 端口 | 一句话 |
 | --- | --- | --- | --- | --- | --- |
 | 1 | `ai-stationd` | 必需 | system | 7777 | 本控制面：探活、日志、体检、入口 |
 | 2 | `orca` | 必需 | user | 6768 | 工作台 host：仓库 / worktree / 终端 / agent 会话 |
-| 3 | `ollama` | 建议 | system | 11434 | 本地模型 + embedding |
-| 4 | `qdrant` | 建议 | docker | 6333 | 向量库（知识检索的底座） |
-| 5 | `litellm` | 可选 | docker | 4000 | 模型网关：客户端只认一个地址 |
-| 6 | `caddy` | 可选 | system | 443 | 反代 + 泛域名 HTTPS（跨机访问进阶项） |
-| 7 | `restic` | 可选 | system | — | 加密备份：仓库与知识数据最贵 |
+| 3 | `magpie` | 必需 | user | 3430 | 模型网关：客户端只认一个地址，知识库 embedding 也走它 |
+| 4 | `openviking` | 必需 | user | 1933 | 知识库 / 上下文库：文档、会话结论、项目决策都在这里 |
 
+**一句实话**：默认档四个组件里，**能自动装配的是 `ai-stationd` 与 `openviking`**；
+`orca` 与 `magpie` 由各自的官方渠道安装（Orca 桌面客户端自带 `orca-ide`；magpie 是单二进制），
+本产品只负责探测它们是否在位、以及把它们接起来。plan 里这两个组件标成「人工」，
+不要以为四件都能一键装。
+
+**想在本机跑模型**不是默认路径：那要 `--stack models`（Ollama / Qdrant / LiteLLM / Open WebUI），
+需要 GPU 或够用的内存。其余两个加项档：`expose`（Caddy 反代 + HTTPS）、`backup`（restic）。
 `minimal` 档只有 `ai-stationd`（先把仪表盘跑通）。
+
+档位一览：
+
+| 档位 | 组件 | 什么时候用 |
+| --- | --- | --- |
+| `orca`（默认） | ai-stationd / orca / magpie / openviking | 正常工作台：三件套 + 控制面 |
+| `minimal` | ai-stationd | 先把仪表盘跑通 |
+| `models` | ollama / qdrant / litellm / open-webui | 要在本机跑模型、有 GPU 或够用的内存 |
+| `expose` | caddy | 要从别的机器或公网访问 |
+| `backup` | restic | 数据比机器贵，要加密备份 |
 
 **用户搭配其他项目**：把配方文件放进自己的目录，用 `--recipes <dir>` 或环境变量
 `AI_STATION_RECIPES=<dir>` 追加；同 `id` 覆盖内置，`<dir>/stacks/*.json` 追加档位。
@@ -71,6 +86,7 @@ AI Station 现在的边界是「只读观测 + 白名单动作」：装完只得
 | 字段 | 含义 | 判定 |
 | --- | --- | --- |
 | `binary` | PATH 里的可执行名 | 找到 = 在位；`versionArgs` 给了就顺手取版本 |
+| `binaries` | 额外的候选可执行文件（可给绝对路径） | 任一找到 = 在位。用于上游不统一的情形：Orca 桌面端把 `orca-ide` 放在自己的 `resources/bin` 下，PATH 上不一定有 |
 | `unit` + `unitScope` | unit 名；`system`（默认）/ `user` | `systemctl [--user] is-active` = `active` 才算在位 |
 | `container` | docker 容器名 | `docker inspect -f {{.State.Running}}` = `true` |
 | `port` | 回环端口 | **只作证据，不作「已装」判据**（可能是别的进程） |
@@ -78,15 +94,19 @@ AI Station 现在的边界是「只读观测 + 白名单动作」：装完只得
 本机没有 systemd / docker 时，对应判据**如实说「跳过」**，不假装「未安装」——
 这与 `docs/API-CONTRACT.md` §10 的 `skip` 语义一致。
 
-### 2.3 `install` / `uninstall`：installer 枚举（v1 只有五种）
+### 2.3 `install` / `uninstall`：installer 枚举（v1 只有七种）
 
 | `installer` | 必填字段 | 说明 |
 | --- | --- | --- |
 | `package` | `apt` / `dnf` / `pacman` 至少一个 | 走发行版包管理器；缺该发行版的包名就报「本发行版无此包」 |
 | `release-binary` | `repo`、`asset`（含 `{arch}`）、`archMap`（必须覆盖 amd64/arm64）、`format`、`extractTo` 或 `link`；可选 `sha256Asset` | 从 GitHub Release 取。**下载必须带超时 / 重试 / `file://` 兜底**（v0.6.3 的口径），不许再出现静默挂住 |
 | `docker-image` | `image`、`container`（安装时两者都要；卸载只要 `container`）；可选 `ports` / `volumes` / `restart` | 单容器组件。没有 docker = 前提缺失，**不去替用户装 docker** |
+| `uv-tool` | `package` | 执行 `uv tool install <package>`（卸载是 `uv tool uninstall <package>`）。前提是本机已有 `uv`；没有 = 前提缺失，**不去替用户装 uv** |
+| `npm-global` | `package` | 执行 `npm i -g <package>`（卸载是 `npm rm -g <package>`）。前提是 `npm` 在 PATH 上；没有 = 前提缺失，**不去替用户装 node** |
 | `paths` | `paths` | 只用于卸载：删这些路径 |
 | `manual` | `doc` 或 `why` | 上游没有无人值守方式时如实标「人工」，plan 里单独计数，M6 不执行 |
+
+`uv-tool` 与 `npm-global` 都只吃结构化包名，**不带 shell**：没有 `sh -c`，包名不拼接、不经过 shell 解释。
 
 `format` 只能是 `bin` / `tar.gz` / `tar.zst` / `tar.xz`。`{arch}` 按 `archMap` 映射
 （Orca 用 `x64`、Ollama 用 `amd64`、Qdrant 用 `x86_64` —— 各家命名不统一，映射写在配方里）。
@@ -150,7 +170,7 @@ ai-stationd stack status [--stack orca] [--recipes DIR] [--json]
 
 | 阶段 | 内容 | 验收 |
 | --- | --- | --- |
-| **M5（已完成）** | 本文件 + `recipes/` + `stack list/plan/status` | 干净机器上 `plan` 出 7 步、`status` 如实报未安装；`go test ./...` 绿 |
+| **M5（已完成）** | 本文件 + `recipes/` + `stack list/plan/status` | 干净机器上 `plan` 出 4 步（ai-stationd → orca → magpie → openviking）、`status` 如实报未安装；`go test ./...` 绿 |
 | **M6** | `apply`：受控执行器逐 step 幂等安装、超时重试、日志落 `~/.local/state/ai-station/`、失败非零 | 干净 `ubuntu:24.04` 容器里从零装到 `status` 全 ✓ 且 `verify` 全过 |
 | **M7** | 桌面端「装配」页：选档 → plan 预览 → 复制那条 sudo 命令 → 回来刷状态 | 界面能跑完一次真实装配 |
 

@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "id": "openviking",
+  "title": "知识库 / 上下文库（OpenViking）",
+  "kind": "user",
+  "desc": "本机的知识与上下文库：文档、会话结论和项目决策都收在这里，agent 开工先查它。orca 档里唯一能自动装的第三方组件（uv tool）。",
+  "requiresRoot": false,
+  "sizeMB": 900,
+  "ports": [1933],
+  "dependsOn": ["ai-stationd"],
+  "detect": {
+    "binary": "ov",
+    "binaries": ["openviking-server"],
+    "port": 1933,
+    "versionArgs": ["--version"]
+  },
+  "install": [
+    {
+      "installer": "uv-tool",
+      "package": "openviking",
+      "notes": "uv tool install openviking，入口有 ov / openviking / openviking-server。前提是本机已有 uv；没有 uv 就是「前提缺失」，本产品不替用户装 uv。"
+    }
+  ],
+  "verify": [
+    {
+      "kind": "tcp",
+      "port": 1933
+    }
+  ],
+  "notes": "uv tool 装出来的 Python 环境含依赖，本机实测约 900 MB（不含知识库数据本身）；服务默认监听 1933。",
+  "uninstall": {
+    "installer": "uv-tool",
+    "package": "openviking"
+  }
+}

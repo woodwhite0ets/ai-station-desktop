@@ -150,6 +150,10 @@ func DescribeInstall(steps []Step) string {
 			parts = append(parts, fmt.Sprintf("release 二进制 %s ← %s", st.Repo, st.Asset))
 		case InstallerDockerImage:
 			parts = append(parts, "容器 "+st.Image+"（名字 "+st.Container+"）")
+		case InstallerUVTool:
+			parts = append(parts, "uv tool install "+st.Package)
+		case InstallerNpmGlobal:
+			parts = append(parts, "npm i -g "+st.Package)
 		case InstallerPaths:
 			parts = append(parts, "删除路径 "+strings.Join(st.Paths, " "))
 		case InstallerManual:

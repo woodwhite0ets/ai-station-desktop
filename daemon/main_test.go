@@ -1771,11 +1771,11 @@ func TestStackPlanEndpoint(t *testing.T) {
 	if got.Stack.ID != "orca" || got.Stack.Title == "" || got.Stack.Desc == "" {
 		t.Fatalf("stack 不对：%+v", got.Stack)
 	}
-	if len(got.Stack.Components) != 7 {
-		t.Fatalf("orca 档应有 7 个组件，实际 %d", len(got.Stack.Components))
+	if len(got.Stack.Components) != 4 {
+		t.Fatalf("orca 档应有 4 个组件，实际 %d", len(got.Stack.Components))
 	}
-	if len(got.Steps) != 7 {
-		t.Fatalf("orca 档应有 7 步，实际 %d", len(got.Steps))
+	if len(got.Steps) != 4 {
+		t.Fatalf("orca 档应有 4 步，实际 %d", len(got.Steps))
 	}
 	pos := map[string]int{}
 	for i, st := range got.Steps {
@@ -1793,11 +1793,14 @@ func TestStackPlanEndpoint(t *testing.T) {
 			t.Fatalf("%s 的空数组应是 [] 而不是 null：%+v", st.ComponentID, st)
 		}
 	}
+	wantOrder := []string{"ai-stationd", "orca", "magpie", "openviking"}
+	for i, id := range wantOrder {
+		if got.Steps[i].ComponentID != id {
+			t.Fatalf("第 %d 步应是 %s，实际 %s", i+1, id, got.Steps[i].ComponentID)
+		}
+	}
 	if pos["ai-stationd"] > pos["orca"] {
 		t.Fatalf("依赖必须排在依赖者之前：%v", pos)
-	}
-	if pos["ollama"] > pos["litellm"] {
-		t.Fatalf("ollama 应排在 litellm 之前：%v", pos)
 	}
 
 	// minimal 档只有一步，换档位走同一份查询参数。
@@ -1913,10 +1916,10 @@ func TestStackStatusEndpoint(t *testing.T) {
 	if first.Stack.ID != "orca" || first.Stack.Title == "" {
 		t.Fatalf("stack 不对：%+v", first.Stack)
 	}
-	if len(first.Components) != 7 {
-		t.Fatalf("orca 档应有 7 个组件，实际 %d", len(first.Components))
+	if len(first.Components) != 4 {
+		t.Fatalf("orca 档应有 4 个组件，实际 %d", len(first.Components))
 	}
-	if first.Summary.Present != 0 || first.Summary.Missing != 7 || first.Summary.RequiredMissing != 2 {
+	if first.Summary.Present != 0 || first.Summary.Missing != 4 || first.Summary.RequiredMissing != 4 {
 		t.Fatalf("替身里什么都没装：%+v", first.Summary)
 	}
 	for _, c := range first.Components {

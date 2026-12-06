@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "id": "magpie",
+  "title": "模型网关（magpie）",
+  "kind": "user",
+  "desc": "本机的模型网关：客户端只认一个地址，上游 provider、模型档位和 key 都由它管。orca 档里的模型入口；知识库的 embedding 也走它。",
+  "requiresRoot": false,
+  "sizeMB": 75,
+  "ports": [3430],
+  "dependsOn": ["ai-stationd"],
+  "detect": {
+    "binary": "magpie",
+    "port": 3430
+  },
+  "install": [
+    {
+      "installer": "manual",
+      "why": "单二进制，目前只从内部渠道分发，公网没有可校验的 release 资产，如实标人工：拿到 magpie 二进制后放进 PATH（本机参照是 ~/.local/bin/magpie），再按自己的 provider 配置起服务，监听 3430。"
+    }
+  ],
+  "verify": [
+    {
+      "kind": "tcp",
+      "port": 3430
+    }
+  ],
+  "notes": "key 与上游路由只进 magpie 自己的配置文件，不进配方、不进 plan/status 输出。magpie 没有干净的版本子命令（`--version` 先打一行带代理变量的启动日志），所以配方不取版本——状态里只按二进制与 3430 端口说话。"
+}

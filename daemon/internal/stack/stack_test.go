@@ -16,8 +16,14 @@ func TestBuiltinLoadsAndPlans(t *testing.T) {
 	if err != nil {
 		t.Fatalf("内置配方加载失败：%v", err)
 	}
-	if len(set.Recipes) < 8 {
-		t.Fatalf("内置配方数量不对：%d", len(set.Recipes))
+	// 默认档四件 + 非默认档的加项组件；少一份就说明内置资源没同步
+	for _, id := range []string{"ai-stationd", "orca", "magpie", "openviking", "ollama", "qdrant", "litellm", "open-webui", "caddy", "restic"} {
+		if _, ok := set.Recipes[id]; !ok {
+			t.Fatalf("内置配方缺 %s", id)
+		}
+	}
+	if len(set.Stacks) != 5 {
+		t.Fatalf("内置档位应有 5 个（orca / minimal / models / expose / backup），实际 %d：%v", len(set.Stacks), set.StackIDs())
 	}
 	plan, err := set.BuildPlan(DefaultStackID)
 	if err != nil {
@@ -26,8 +32,8 @@ func TestBuiltinLoadsAndPlans(t *testing.T) {
 	if plan.Stack != "orca" || plan.Title == "" {
 		t.Fatalf("档位信息不对：%+v", plan)
 	}
-	if len(plan.Steps) != 7 {
-		t.Fatalf("orca 档应有 7 步，实际 %d", len(plan.Steps))
+	if len(plan.Steps) != 4 {
+		t.Fatalf("orca 档应有 4 步，实际 %d", len(plan.Steps))
 	}
 	if plan.SizeMB <= 0 {
 		t.Fatalf("体积合计应为正数，实际 %d", plan.SizeMB)
@@ -43,14 +49,30 @@ func TestBuiltinLoadsAndPlans(t *testing.T) {
 			t.Fatalf("%s 没有验收判据", s.ID)
 		}
 	}
-	if pos["ai-stationd"] > pos["orca"] {
-		t.Fatalf("控制面应排在 orca 之前：%v", pos)
+	want := []string{"ai-stationd", "orca", "magpie", "openviking"}
+	for i, id := range want {
+		if plan.Steps[i].ID != id {
+			t.Fatalf("第 %d 步应是 %s，实际 %s", i+1, id, plan.Steps[i].ID)
+		}
 	}
-	if pos["ollama"] > pos["litellm"] {
-		t.Fatalf("ollama 应排在 litellm 之前：%v", pos)
+	for _, id := range []string{"orca", "magpie", "openviking"} {
+		if pos["ai-stationd"] > pos[id] {
+			t.Fatalf("控制面应排在 %s 之前：%v", id, pos)
+		}
 	}
-	if _, ok := pos["open-webui"]; ok {
-		t.Fatalf("open-webui 不在 orca 档里，不该被计划拉进来：%v", pos)
+	// 本机跑模型那一套不属于默认档，不该被计划拉进来
+	for _, id := range []string{"ollama", "qdrant", "litellm", "open-webui"} {
+		if _, ok := pos[id]; ok {
+			t.Fatalf("%s 不在 orca 档里，不该被计划拉进来：%v", id, pos)
+		}
+	}
+	// 默认档里 orca / magpie 只能人工，openviking 走 uv tool
+	manual := map[string]bool{}
+	for _, s := range plan.Steps {
+		manual[s.ID] = s.Manual
+	}
+	if !manual["orca"] || !manual["magpie"] || manual["openviking"] {
+		t.Fatalf("人工标记不对（orca/magpie 人工，openviking 可自动）：%v", manual)
 	}
 }
 
@@ -130,6 +152,10 @@ func TestValidationRejects(t *testing.T) {
 		  "install":[{"installer":"package","apt":"x"}],"verify":[{"kind":"tcp","port":1}]}`, "至少给一条判据"},
 		{"手动没说原因", `{"schemaVersion":1,"id":"x","title":"t","kind":"system","detect":{"binary":"x"},
 		  "install":[{"installer":"manual"}],"verify":[{"kind":"tcp","port":1}]}`, "manual 要给出处"},
+		{"uv-tool 缺包名", `{"schemaVersion":1,"id":"x","title":"t","kind":"user","detect":{"binary":"x"},
+		  "install":[{"installer":"uv-tool"}],"verify":[{"kind":"tcp","port":1}]}`, "uv-tool 要给出包名"},
+		{"npm-global 缺包名", `{"schemaVersion":1,"id":"x","title":"t","kind":"user","detect":{"binary":"x"},
+		  "install":[{"installer":"npm-global","package":"  "}],"verify":[{"kind":"tcp","port":1}]}`, "npm-global 要给出包名"},
 		{"http 判据不合法", `{"schemaVersion":1,"id":"x","title":"t","kind":"system","detect":{"binary":"x"},
 		  "install":[{"installer":"package","apt":"x"}],"verify":[{"kind":"http","url":"ftp://a","expectStatus":200}]}`, "http://"},
 	}
@@ -177,11 +203,13 @@ func TestDetectHonoursDetectors(t *testing.T) {
 	d := &Detector{
 		Timeout: 300 * time.Millisecond,
 		LookPath: func(name string) (string, error) {
-			if name == "orca" {
-				return "/opt/orca/bin/orca", nil
-			}
-			if name == "systemctl" || name == "docker" {
-				return "/usr/bin/" + name, nil
+			switch name {
+			case "orca-ide":
+				return "/opt/Orca/resources/bin/orca-ide", nil
+			case "ov":
+				return "/home/u/.local/bin/ov", nil
+			case "systemctl":
+				return "/usr/bin/systemctl", nil
 			}
 			return "", errors.New("not found")
 		},
@@ -190,10 +218,10 @@ func TestDetectHonoursDetectors(t *testing.T) {
 			switch {
 			case name == "systemctl" && strings.Contains(strings.Join(args, " "), "ai-stationd.service"):
 				return "active", nil
-			case name == "docker":
-				return "true", nil
-			case strings.HasSuffix(name, "/orca") || name == "orca":
-				return "orca 1.4.292", nil
+			case strings.HasSuffix(name, "/orca-ide"):
+				return "1.4.286", nil
+			case strings.HasSuffix(name, "/ov"):
+				return "openviking 0.5.6", nil
 			}
 			return "inactive", nil
 		},
@@ -213,22 +241,88 @@ func TestDetectHonoursDetectors(t *testing.T) {
 		byID[s.ID] = s
 	}
 	if !byID["orca"].Installed {
-		t.Fatalf("orca 二进制在、端口通，应判为已装：%+v", byID["orca"])
+		t.Fatalf("orca-ide 在 PATH 上，应判为已装：%+v", byID["orca"])
 	}
-	if byID["orca"].Version != "orca 1.4.292" {
+	if byID["orca"].Version != "1.4.286" {
 		t.Fatalf("版本没取到：%q", byID["orca"].Version)
 	}
 	if !byID["ai-stationd"].Installed {
-		t.Fatalf("unit active 应判为已装：%+v", byID["ai-stationd"])
+		t.Fatalf("unit active 应判为已装（二进制不在也得算）：%+v", byID["ai-stationd"])
 	}
-	if !byID["qdrant"].Installed {
-		t.Fatalf("容器 running 应判为已装：%+v", byID["qdrant"])
+	if !byID["openviking"].Installed || byID["openviking"].Version == "" {
+		t.Fatalf("ov 在、版本能取，应判为已装：%+v", byID["openviking"])
 	}
-	if byID["ollama"].Installed {
-		t.Fatalf("二进制不在、端口不通，不该判为已装：%+v", byID["ollama"])
+	if byID["magpie"].Installed {
+		t.Fatalf("二进制不在、端口不通，不该判为已装：%+v", byID["magpie"])
 	}
-	if _, ok := calls["systemctl --user is-active orca-serve.service"]; !ok {
-		t.Fatalf("user 级 unit 应带 --user 去查：%v", calls)
+	if !strings.Contains(strings.Join(byID["magpie"].Evidence, "；"), "magpie 不在 PATH") {
+		t.Fatalf("缺二进制时要点名：%+v", byID["magpie"])
+	}
+}
+
+// TestDetectFallsBackToAbsoluteBinary 守住「PATH 上没有、官方客户端目录里有」这种情形：
+// Orca 桌面端把自己的 orca-ide 放在 resources/bin 下，不一定被链进 PATH。
+func TestDetectFallsBackToAbsoluteBinary(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "x.json"), `{"schemaVersion":1,"id":"x","title":"X","kind":"user",
+	  "detect":{"binary":"x-cli","binaries":["/opt/X/bin/x-cli"]},
+	  "install":[{"installer":"manual","why":"x"}],"verify":[{"kind":"tcp","port":1}]}`)
+	writeFile(t, filepath.Join(dir, "stacks", "x.json"), `{"schemaVersion":1,"id":"x","title":"只有 X",
+	  "components":[{"id":"x","role":"required"}]}`)
+	set, err := Load(dir)
+	if err != nil {
+		t.Fatalf("加载失败：%v", err)
+	}
+	d := &Detector{
+		Timeout: 200 * time.Millisecond,
+		LookPath: func(name string) (string, error) {
+			if name == "/opt/X/bin/x-cli" {
+				return name, nil
+			}
+			return "", errors.New("not found")
+		},
+		Run:  func(context.Context, string, ...string) (string, error) { return "", errors.New("no") },
+		Dial: func(string, string, time.Duration) error { return errors.New("refused") },
+	}
+	list, err := set.Detect(context.Background(), "x", d)
+	if err != nil {
+		t.Fatalf("探测失败：%v", err)
+	}
+	if len(list) != 1 || !list[0].Installed {
+		t.Fatalf("绝对路径候选找到时就算在位：%+v", list)
+	}
+	if !strings.Contains(strings.Join(list[0].Evidence, "；"), "/opt/X/bin/x-cli") {
+		t.Fatalf("证据里要点名找到的路径：%+v", list[0])
+	}
+}
+
+// TestUVToolAndNpmGlobal 守住两种新 installer：结构化包名、无人值守、卸载同一包名。
+func TestUVToolAndNpmGlobal(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "uvx.json"), `{"schemaVersion":1,"id":"uvx","title":"uv 装的","kind":"user",
+	  "detect":{"binary":"uvx"},
+	  "install":[{"installer":"uv-tool","package":"openviking"}],
+	  "uninstall":{"installer":"uv-tool","package":"openviking"},
+	  "verify":[{"kind":"tcp","port":1}]}`)
+	writeFile(t, filepath.Join(dir, "npmx.json"), `{"schemaVersion":1,"id":"npmx","title":"npm 装的","kind":"user",
+	  "detect":{"binary":"npmx"},
+	  "install":[{"installer":"npm-global","package":"@scope/name"}],
+	  "verify":[{"kind":"tcp","port":2}]}`)
+	set, err := Load(dir)
+	if err != nil {
+		t.Fatalf("加载失败：%v", err)
+	}
+	if got := DescribeInstall(set.Recipes["uvx"].Install); !strings.Contains(got, "uv tool install openviking") {
+		t.Fatalf("uv-tool 的人话不对：%s", got)
+	}
+	if got := DescribeInstall(set.Recipes["npmx"].Install); !strings.Contains(got, "npm i -g @scope/name") {
+		t.Fatalf("npm-global 的人话不对：%s", got)
+	}
+	if allManual(set.Recipes["uvx"].Install) {
+		t.Fatalf("uv-tool 不是人工，应能无人值守")
+	}
+	if set.Recipes["uvx"].Uninstall == nil || set.Recipes["uvx"].Uninstall.Package != "openviking" {
+		t.Fatalf("卸载要按同一个包名：%+v", set.Recipes["uvx"].Uninstall)
 	}
 }
 
@@ -268,7 +362,7 @@ func TestCLIPlanJSONAndStatusCodes(t *testing.T) {
 	if err := json.Unmarshal([]byte(out.String()), &plan); err != nil {
 		t.Fatalf("plan --json 不是合法 JSON：%v\n%s", err, out.String())
 	}
-	if plan.Stack != DefaultStackID || len(plan.Steps) != 7 {
+	if plan.Stack != DefaultStackID || len(plan.Steps) != 4 {
 		t.Fatalf("JSON 计划内容不对：%+v", plan)
 	}
 
@@ -306,10 +400,75 @@ func TestPlanTextMentionsManualAndNoExecution(t *testing.T) {
 	if !strings.Contains(text, "这是计划，不是执行") {
 		t.Fatalf("人读计划必须明说本版不执行：%s", text)
 	}
-	for _, id := range []string{"ai-stationd", "orca", "ollama", "qdrant"} {
+	for _, id := range []string{"ai-stationd", "orca", "magpie", "openviking"} {
 		if !strings.Contains(text, id) {
 			t.Fatalf("计划里缺组件 %s", id)
 		}
+	}
+	// 默认档里 orca / magpie 只能人工，计划必须明说（用户不能以为四件都能一键装）
+	if !strings.Contains(text, "人工") {
+		t.Fatalf("计划里要标出人工安装的组件：%s", text)
+	}
+	for _, id := range []string{"ollama", "qdrant", "open-webui"} {
+		if strings.Contains(text, id) {
+			t.Fatalf("本机跑模型那一套不属于默认档，不该出现在计划里：%s", id)
+		}
+	}
+}
+
+// TestBuiltinStacksMatchDirection 钉住「默认档就是三件套 + 控制面」这个产品方向：
+// 默认档不再带本机跑模型那一套，加项档各自只装自己该装的东西，且 models 的说明本分。
+func TestBuiltinStacksMatchDirection(t *testing.T) {
+	set, err := Load()
+	if err != nil {
+		t.Fatalf("加载失败：%v", err)
+	}
+	if got := set.StackIDs(); strings.Join(got, ",") != "backup,expose,minimal,models,orca" {
+		t.Fatalf("内置档位应为 backup/expose/minimal/models/orca，实际 %v", got)
+	}
+
+	ids := func(stack string) []string {
+		t.Helper()
+		out := []string{}
+		for _, c := range set.Stacks[stack].Components {
+			out = append(out, c.ID)
+		}
+		return out
+	}
+	cases := map[string]string{
+		"orca":    "ai-stationd,orca,magpie,openviking",
+		"minimal": "ai-stationd",
+		"models":  "ollama,qdrant,litellm,open-webui",
+		"expose":  "caddy",
+		"backup":  "restic",
+	}
+	for stack, want := range cases {
+		if got := strings.Join(ids(stack), ","); got != want {
+			t.Fatalf("%s 档组件不对：想要 %s，实际 %s", stack, want, got)
+		}
+	}
+
+	// 默认档四件都算必需：缺任何一个这套工作站就不完整
+	for _, c := range set.Stacks["orca"].Components {
+		if c.Role != "required" {
+			t.Fatalf("orca 档的 %s 应是 required，实际 %s", c.ID, c.Role)
+		}
+	}
+
+	// 想在本机跑模型必须标明「这不是默认路径」
+	if !strings.Contains(set.Stacks["models"].Desc, "这不是默认路径") {
+		t.Fatalf("models 档的 desc 必须写清这不是默认路径：%q", set.Stacks["models"].Desc)
+	}
+
+	// 安装方式：orca / magpie 只能人工，openviking 唯一能自动装
+	for _, id := range []string{"orca", "magpie"} {
+		if !allManual(set.Recipes[id].Install) {
+			t.Fatalf("%s 没有公开的无人值守方式，必须如实标 manual：%+v", id, set.Recipes[id].Install)
+		}
+	}
+	ov := set.Recipes["openviking"].Install
+	if len(ov) != 1 || ov[0].Installer != InstallerUVTool || ov[0].Package != "openviking" {
+		t.Fatalf("openviking 应走 uv-tool 装 openviking：%+v", ov)
 	}
 }
 

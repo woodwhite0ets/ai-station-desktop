@@ -105,18 +105,25 @@ func (d *Detector) recipeStatus(ctx context.Context, r *Recipe, role string) Sta
 	installed := false
 	judged := false // 有没有一条能判定「装没装」的判据真的成立
 
-	if r.Detect.Binary != "" {
-		if path, err := d.LookPath(r.Detect.Binary); err == nil {
-			installed, judged = true, true
+	if cands := r.Detect.Candidates(); len(cands) > 0 {
+		judged = true
+		for _, cand := range cands {
+			path, err := d.LookPath(cand)
+			if err != nil {
+				continue
+			}
+			installed = true
 			st.Evidence = append(st.Evidence, "二进制 "+path)
 			if len(r.Detect.VersionArgs) > 0 {
 				if out, err := d.Run(ctx, path, r.Detect.VersionArgs...); err == nil && out != "" {
 					st.Version = firstLine(out)
 				}
 			}
-		} else {
-			judged = true
-			st.Evidence = append(st.Evidence, "二进制 "+r.Detect.Binary+" 不在 PATH")
+			break
+		}
+		if !installed {
+			// 候选全不在：逐个点名，别只说「没找到」——用户要知道查了哪些名字
+			st.Evidence = append(st.Evidence, "二进制 "+strings.Join(cands, " / ")+" 不在 PATH")
 		}
 	}
 

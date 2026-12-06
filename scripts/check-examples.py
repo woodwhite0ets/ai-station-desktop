@@ -20,15 +20,20 @@ RECIPE_FILES = [
     "recipes/ai-stationd.json",
     "recipes/caddy.json",
     "recipes/litellm.json",
+    "recipes/magpie.json",
     "recipes/ollama.json",
     "recipes/open-webui.json",
+    "recipes/openviking.json",
     "recipes/orca.json",
     "recipes/qdrant.json",
     "recipes/restic.json",
+    "recipes/stacks/backup.json",
+    "recipes/stacks/expose.json",
     "recipes/stacks/minimal.json",
+    "recipes/stacks/models.json",
     "recipes/stacks/orca.json",
 ]
-INSTALLERS = ("package", "release-binary", "docker-image", "paths", "manual")
+INSTALLERS = ("package", "release-binary", "docker-image", "uv-tool", "npm-global", "paths", "manual")
 
 JSON_FILES = [
     "config/config.example.json",
@@ -117,6 +122,13 @@ def main() -> int:
             if step.get("installer") not in INSTALLERS:
                 print(f"❌ {rel}: install[{i}].installer 非法 {step.get('installer')!r}（只能是 {'/'.join(INSTALLERS)}）")
                 failed = True
+            if step.get("installer") in ("uv-tool", "npm-global") and not str(step.get("package") or "").strip():
+                print(f"❌ {rel}: install[{i}].{step['installer']} 要给出包名（package）")
+                failed = True
+        uninstall = data.get("uninstall") or {}
+        if uninstall.get("installer") in ("uv-tool", "npm-global") and not str(uninstall.get("package") or "").strip():
+            print(f"❌ {rel}: uninstall.{uninstall['installer']} 要给出包名（package）")
+            failed = True
         if not data.get("verify"):
             print(f"❌ {rel}: 没有验收判据（verify）")
             failed = True

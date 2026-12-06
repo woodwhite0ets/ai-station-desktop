@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "id": "models",
+  "title": "在本机跑模型（加项档）",
+  "desc": "这不是默认路径；需要在本机跑模型、有 GPU 或够用的内存才选。默认档把模型交给 magpie 背后的上游，本档才把 Ollama、向量库、LiteLLM 和网页界面装到这台机器上。",
+  "components": [
+    { "id": "ollama", "role": "required" },
+    { "id": "qdrant", "role": "recommended" },
+    { "id": "litellm", "role": "recommended" },
+    { "id": "open-webui", "role": "optional" }
+  ]
+}
