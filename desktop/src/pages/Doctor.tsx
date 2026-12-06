@@ -1,13 +1,15 @@
 import { useState } from 'react'
-import { Copy, RefreshCw } from 'lucide-react'
-import type { DoctorCheck, DoctorGroup, DoctorStatus } from '../api/types'
+import { Copy, RefreshCw, Wrench } from 'lucide-react'
+import type { DoctorCheck, DoctorGroup, DoctorStatus, StationAction } from '../api/types'
+import { ActionDialog } from '../components/ActionDialog'
 import { PageHead, Panel } from '../components/Panel'
 import { StatusDot, type DotState } from '../components/StatusDot'
 import { formatRanAt } from '../lib/format'
-import type { DoctorState, StationMode } from '../lib/useStation'
+import type { ActionOutcome, ActionsState, DoctorState, StationMode } from '../lib/useStation'
 
-/* 体检页：只回答「要把这台机器装好配好，还差什么」。
-   一次只调 GET /api/doctor，不做任何动作；daemon 给的 fix.command 只是给用户复制的文本。 */
+/* 体检页：回答「要把这台机器装好配好，还差什么」，并让每一项能当场补上。
+   只调两个只读接口：GET /api/doctor 与 GET /api/actions；
+   真正改系统只在用户点了「立即修复」→ 确认弹窗 → POST /api/actions/{id}/run 之后发生。 */
 
 const GROUPS: { key: DoctorGroup; index: string; title: string; unit: string }[] = [
   { key: 'platform', index: '01', title: '平台环境', unit: 'PLATFORM' },
@@ -35,14 +37,22 @@ export function DoctorPage({
   stationError,
   doctor,
   onRecheck,
+  actions,
+  onRunAction,
 }: {
   mode: StationMode
   /** 离线预览时的原始错误，用来说明「为什么这屏是空的」 */
   stationError: string | null
   doctor: DoctorState
   onRecheck: () => void
+  /** 动作目录：verifyCheckId === check.id 的那条就能当场补上 */
+  actions: ActionsState
+  /** 执行动作：界面只发 {"confirm": true}，结果与错误都落在这个弹窗里 */
+  onRunAction: (id: string) => Promise<ActionOutcome>
 }) {
   const [copied, setCopied] = useState<{ id: string; ok: boolean } | null>(null)
+  /** 正在确认 / 正在看结果的那个动作 */
+  const [activeAction, setActiveAction] = useState<StationAction | null>(null)
 
   // 复制了才敢说「已复制」：没有剪贴板权限时告知手动选中（命令块本身整块可选）
   const copy = (id: string, command: string) => {
@@ -67,6 +77,16 @@ export function DoctorPage({
   const pending = summary ? summary.fail + summary.warn : 0
   const headline = !summary ? '' : summary.ready ? '就绪' : summary.fail > 0 ? `还有 ${pending} 项要处理` : '能用，建议改进'
 
+  /* 动作目录：按 verifyCheckId 挂到对应的检查项上。
+     能不能跑只看 daemon 给的 available（契约 §11 的四条推导），界面不自己猜：
+     已经 ok 的 install.* / set.* 在 daemon 侧就已经是 available:false，按钮不会出现；
+     只有 enable.autostart（availableWhen=check-present）会在对应的 systemd 项为 ok 时
+     可用——那正是它唯一可用的时机（是否已注册在 POST 时按幂等判定）。 */
+  const actionByCheck = new Map<string, StationAction>()
+  for (const action of actions.data?.actions ?? []) actionByCheck.set(action.verifyCheckId, action)
+  const running = actions.data?.running ?? null
+  const canFix = mode === 'live'
+
   // 平台画像：只显示 daemon 真探测到的字段，探测不到就留空不补
   const platformLine = platform
     ? [
@@ -85,7 +105,7 @@ export function DoctorPage({
         index="06"
         kicker="DOCTOR"
         title="体检"
-        lead="这一屏只回答一件事：要把这台机器装好配好，还差什么。只读，不改任何东西——给出的命令只是给你复制的。"
+        lead="这一屏回答一件事：要把这台机器装好配好，还差什么。只读体检，不改任何东西；缺的那几项能当场补上——点「立即修复」先看清要跑什么，确认后才动系统。"
         aside={
           <div className="crop relative flex items-center gap-3 border border-line-2 bg-panel/70 px-3.5 py-2.5">
             {report ? (
@@ -140,6 +160,30 @@ export function DoctorPage({
           title={doctor.failure.title}
           hints={[...doctor.failure.hints, `原始错误：${doctor.failure.message}`]}
         />
+      ) : null}
+
+      {/* 动作目录拉不到：只有体检本身能出结论时才单独提示，否则上面的块已经说清了 */}
+      {mode === 'live' && actions.failure && !doctor.failure ? (
+        <Degrade
+          tone={actions.failure.kind === 'old-daemon' ? 'warn' : 'err'}
+          tag={actions.failure.kind === 'old-daemon' ? 'OLD DAEMON' : 'ACTIONS ERROR'}
+          title={actions.failure.title}
+          hints={[...actions.failure.hints, `原始错误：${actions.failure.message}`]}
+        />
+      ) : null}
+
+      {/* running 非空：同一时刻只充一个动作（契约 §11），所有按钮禁用 */}
+      {running ? (
+        <p className="flex flex-wrap items-center gap-x-3 gap-y-1 border border-warn/30 bg-warn-dim px-3.5 py-2">
+          <StatusDot state="warn" />
+          <span className="text-[12px] text-ink">另一个动作正在执行</span>
+          <span className="mono text-[10px] text-faint">
+            {running.id} · 开始于 {formatRanAt(running.startedAt)}
+          </span>
+          <span className="text-[11px] text-muted">
+            这期间所有「立即修复」都禁用：daemon 同一时刻只允许一个动作
+          </span>
+        </p>
       ) : null}
 
       {doctor.notice ? (
@@ -221,6 +265,9 @@ export function DoctorPage({
                 check={check}
                 copyState={copied?.id === check.id ? copied.ok : null}
                 onCopy={() => copy(check.id, check.fix?.command ?? '')}
+                action={canFix ? (actionByCheck.get(check.id) ?? null) : null}
+                running={running !== null}
+                onFix={(action) => setActiveAction(action)}
               />
             ))}
           </Panel>
@@ -232,6 +279,21 @@ export function DoctorPage({
           daemon 返回的体检结果是空的（checks 为 0 条）：这是 daemon 侧的问题，不是界面没加载。
         </p>
       ) : null}
+
+      {activeAction ? (
+        <ActionDialog
+          key={activeAction.id}
+          action={activeAction}
+          catalog={actions.data}
+          busy={running !== null}
+          onClose={() => setActiveAction(null)}
+          onRun={onRunAction}
+          onPick={(id) => {
+            const next = actions.data?.actions.find((a) => a.id === id)
+            if (next) setActiveAction(next)
+          }}
+        />
+      ) : null}
     </div>
   )
 }
@@ -240,11 +302,19 @@ function CheckRow({
   check,
   copyState,
   onCopy,
+  action,
+  running,
+  onFix,
 }: {
   check: DoctorCheck
   /** null = 没点过；true = 复制成功，false = 剪贴板不可用 */
   copyState: boolean | null
   onCopy: () => void
+  /** verifyCheckId === check.id 的那个动作；没有就是 null（这一项不能当场补） */
+  action: StationAction | null
+  /** 目录里 running 非空：所有按钮禁用 */
+  running: boolean
+  onFix: (action: StationAction) => void
 }) {
   const neutral = check.status === 'skip'
   return (
@@ -284,6 +354,34 @@ function CheckRow({
                   </button>
                 </div>
               ) : null}
+            </div>
+          ) : null}
+
+          {action ? (
+            <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
+              {action.available ? (
+                <button
+                  onClick={() => onFix(action)}
+                  disabled={running}
+                  className="cut flex shrink-0 items-center gap-1.5 border border-accent/40 bg-panel-2 px-2.5 py-1 text-[11.5px] text-ink transition-colors hover:border-accent hover:bg-panel disabled:opacity-40"
+                >
+                  <Wrench size={10} />
+                  立即修复
+                </button>
+              ) : null}
+              {/* 不可用时把 blockedReason 直接写出来，不藏进 tooltip */}
+              {!action.available && action.blockedReason ? (
+                <p className="min-w-0 flex-1 text-[11px] leading-relaxed text-line-3">{action.blockedReason}</p>
+              ) : null}
+              {!action.available ? (
+                <button
+                  onClick={() => onFix(action)}
+                  className="mono shrink-0 text-[10.5px] text-accent underline-offset-4 hover:underline"
+                >
+                  看怎么补 ›
+                </button>
+              ) : null}
+              <span className="mono ml-auto text-[9.5px] text-line-3">{action.id}</span>
             </div>
           ) : null}
         </div>

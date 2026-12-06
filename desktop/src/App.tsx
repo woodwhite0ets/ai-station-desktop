@@ -203,6 +203,8 @@ export default function App() {
               stationError={station.error}
               doctor={station.doctor}
               onRecheck={station.checkDoctor}
+              actions={station.actions}
+              onRunAction={station.runAction}
             />
           ) : null}
           {page === 'settings' ? (

@@ -1,5 +1,7 @@
 import { isTauri, nativeFetch } from '../lib/tauri'
 import type {
+  ActionRunResult,
+  ActionsResponse,
   DoctorResponse,
   Health,
   LinksFile,
@@ -81,6 +83,8 @@ export class ApiError extends Error {
     readonly status: number,
     /** 400 时后端会带 field（如 services[1].id），用来高亮具体输入框 */
     readonly field?: string,
+    /** 契约约定的 {"error":"一句话","detail":"为什么，怎么办"} 里那句人话 */
+    readonly detail?: string,
   ) {
     super(message)
     this.name = 'ApiError'
@@ -142,14 +146,16 @@ export class StationClient {
       if (!res.ok) {
         let message = `HTTP ${res.status}`
         let field: string | undefined
+        let detail: string | undefined
         try {
-          const body = (await res.json()) as { error?: string; field?: string }
+          const body = (await res.json()) as { error?: string; field?: string; detail?: string }
           if (body?.error) message = body.error
           if (typeof body?.field === 'string' && body.field) field = body.field
+          if (typeof body?.detail === 'string' && body.detail) detail = body.detail
         } catch {
           /* 保留状态码文案 */
         }
-        throw new ApiError(message, res.status, field)
+        throw new ApiError(message, res.status, field, detail)
       }
       return (await res.json()) as T
     } finally {
@@ -165,6 +171,22 @@ export class StationClient {
      慢机器的 /proc 与 PATH 扫描仍可能拖到几秒，给比默认宽松的上限。 */
   doctor() {
     return this.request<DoctorResponse>('/api/doctor', undefined, 20_000)
+  }
+
+  /* 动作目录（契约 §11）：只读、不产生子进程。running 非空时界面禁用所有按钮。 */
+  actions() {
+    return this.request<ActionsResponse>('/api/actions', undefined, 15_000)
+  }
+
+  /* 执行一个动作。请求体只能是 {"confirm": true}：契约原样只认这一个字段，其它一律忽略。
+     超时给到 320 秒——daemon 的动作总预算 300 秒、http.Server.WriteTimeout 320 秒，
+     客户端比服务端先放弃只会让界面「看不到结果」而 apt-get 还在跑。 */
+  runAction(id: string) {
+    return this.request<ActionRunResult>(
+      `/api/actions/${encodeURIComponent(id)}/run`,
+      { method: 'POST', body: JSON.stringify({ confirm: true }) },
+      320_000,
+    )
   }
 
   overview() {
