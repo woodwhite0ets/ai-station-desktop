@@ -37,6 +37,7 @@ import (
 	"ai-station-desktop/daemon/internal/selftest"
 	"ai-station-desktop/daemon/internal/services"
 	"ai-station-desktop/daemon/internal/settings"
+	"ai-station-desktop/daemon/internal/stack"
 	"ai-station-desktop/daemon/internal/sysinfo"
 	"ai-station-desktop/daemon/internal/toolchain"
 	"ai-station-desktop/daemon/internal/wireguard"
@@ -59,6 +60,11 @@ func buildVersion() string {
 }
 
 func main() {
+	// 子命令：装配计划的只读入口。放在 flag 解析之前，避免和 daemon 的启动参数混在一起。
+	if len(os.Args) > 1 && os.Args[1] == "stack" {
+		os.Exit(stack.RunCLI(os.Args[2:], os.Stdout, os.Stderr))
+	}
+
 	var (
 		addrFlag    = flag.String("addr", "", "监听地址，覆盖配置文件（默认 127.0.0.1:7777）")
 		configFlag  = flag.String("config", "", "配置文件路径（默认 $AI_STATION_CONFIG 或 ~/.config/ai-station/config.json）")

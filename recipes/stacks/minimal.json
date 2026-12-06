@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "minimal",
+  "title": "先把控制面跑通",
+  "desc": "只装守护进程，其余靠自动发现；适合只想先看到仪表盘的人。",
+  "components": [
+    { "id": "ai-stationd", "role": "required" }
+  ]
+}

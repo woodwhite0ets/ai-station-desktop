@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "qdrant",
+  "title": "向量库（Qdrant）",
+  "kind": "docker",
+  "desc": "文档与会议记录的检索底座。是「知识库」里最不好替换的那一层，所以单独成组件。",
+  "requiresRoot": true,
+  "sizeMB": 300,
+  "ports": [6333],
+  "dependsOn": [],
+  "detect": { "container": "qdrant", "port": 6333 },
+  "install": [
+    { "installer": "docker-image", "image": "qdrant/qdrant", "container": "qdrant", "ports": ["6333:6333"], "volumes": ["qdrant-storage:/qdrant/storage"], "restart": "unless-stopped", "notes": "镜像不锁版本（上游 latest 即可），回退靠卷里的数据不丢。" }
+  ],
+  "verify": [
+    { "kind": "tcp", "port": 6333 },
+    { "kind": "http", "url": "http://127.0.0.1:6333/healthz", "expectStatus": 200 }
+  ],
+  "notes": "没有 docker 的机器上这一档显示为「前提缺失」，不去尝试装 docker——那是发行版的事，不属于装配。",
+  "uninstall": { "installer": "docker-image", "container": "qdrant", "volumes": ["qdrant-storage"] }
+}

@@ -15,6 +15,21 @@ PAIRS = [
     ("config/config.example.json", "daemon/internal/settings/assets/config.example.json"),
     ("config/links.example.json", "daemon/internal/settings/assets/links.example.json"),
 ]
+# 装配配方：仓库根 recipes/ 是真源，daemon 内嵌副本必须一致（否则 --stack plan 与文档分叉）
+RECIPE_FILES = [
+    "recipes/ai-stationd.json",
+    "recipes/caddy.json",
+    "recipes/litellm.json",
+    "recipes/ollama.json",
+    "recipes/open-webui.json",
+    "recipes/orca.json",
+    "recipes/qdrant.json",
+    "recipes/restic.json",
+    "recipes/stacks/minimal.json",
+    "recipes/stacks/orca.json",
+]
+INSTALLERS = ("package", "release-binary", "docker-image", "paths", "manual")
+
 JSON_FILES = [
     "config/config.example.json",
     "config/links.example.json",
@@ -76,9 +91,42 @@ def main() -> int:
                     print(f"❌ {rel}: probe.type 只能是 http / tcp，实际 {probe.get('type')!r}（{item.get('id')}）")
                     failed = True
 
+    # 配方自检：真源里每份都要能解析，且内嵌副本一字不差（daemon 读的是内嵌那份）
+    for rel in RECIPE_FILES:
+        path = root / rel
+        if not path.exists():
+            print(f"❌ 缺配方：{rel}")
+            failed = True
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            print(f"❌ {rel} 不是合法 JSON：{exc}")
+            failed = True
+            continue
+        embedded = root / "daemon/internal/stack/assets" / rel
+        if not embedded.exists():
+            print(f"❌ 缺内嵌副本：{embedded.relative_to(root)}（跑 `just sync-recipes`）")
+            failed = True
+        elif embedded.read_bytes() != path.read_bytes():
+            print(f"❌ 内嵌配方与仓库配方不一致：{rel}\n   跑 `just sync-recipes` 后再提交")
+            failed = True
+        if "/stacks/" in rel:
+            continue
+        for i, step in enumerate(data.get("install", []) or []):
+            if step.get("installer") not in INSTALLERS:
+                print(f"❌ {rel}: install[{i}].installer 非法 {step.get('installer')!r}（只能是 {'/'.join(INSTALLERS)}）")
+                failed = True
+        if not data.get("verify"):
+            print(f"❌ {rel}: 没有验收判据（verify）")
+            failed = True
+        if not data.get("detect"):
+            print(f"❌ {rel}: 没有探测判据（detect）")
+            failed = True
+
     if failed:
         return 1
-    print("✅ 样例 JSON 合法，且内嵌副本与仓库样例一致")
+    print("✅ 样例与配方 JSON 合法，内嵌副本与仓库真源一致")
     return 0
 
 
